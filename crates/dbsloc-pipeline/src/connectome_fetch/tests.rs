@@ -435,6 +435,17 @@ fn discovery_orders_roots_and_marks_duplicates() {
     assert_eq!(g.tag.as_deref(), Some("GSP1000v2"));
     assert_eq!(g.subsets, vec!["Full Set"]);
     assert_eq!(g.class, ConnectomeClass::Fmri);
+
+    put(
+        primary.join("fMRI/SingleSubset/dataset_info.json"),
+        br#"{"name":"SingleSubset","tag":"SGL","type":"fMRI_timecourses","subsets":{"name":"First Subject","subs":1}}"#,
+    );
+    let found_single = discover_connectomes(&roots);
+    let s = found_single
+        .iter()
+        .find(|c| c.name == "SingleSubset")
+        .unwrap();
+    assert_eq!(s.subsets, vec!["First Subject"]);
     assert_eq!(
         by("MGH-USC HCP 32 (Horn 2017)", RootKind::External).catalogue_id,
         Some("horn2017-mghusc-hcp32")

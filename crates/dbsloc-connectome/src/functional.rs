@@ -31,11 +31,30 @@ pub(crate) fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMany<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+fn de_one_or_many<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    match OneOrMany::<T>::deserialize(deserializer)? {
+        OneOrMany::One(v) => Ok(vec![v]),
+        OneOrMany::Many(vs) => Ok(vs),
+    }
+}
+
 /// A named subset: 1-based indices into the connectome's subjects.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Subset {
     pub name: String,
-    #[serde(default)]
+    // MATLAB's jsonencode emits a single-element vector as a scalar number (e.g. GSP 1000 v2 "First Subject").
+    #[serde(default, deserialize_with = "de_one_or_many")]
     pub subs: Vec<usize>,
 }
 
@@ -47,7 +66,7 @@ struct InfoJson {
     tag: String,
     #[serde(default, rename = "type")]
     kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_one_or_many")]
     subsets: Vec<Subset>,
     #[serde(default)]
     citation: Option<serde_json::Value>,
@@ -497,6 +516,33 @@ mod tests {
         assert_eq!(c.runs_of_subset("all").unwrap(), vec![0, 1]);
         assert_eq!(c.runs_of_subset("first").unwrap(), vec![0, 1]);
         assert!(c.runs_of_subset("none").is_none());
+    }
+
+    #[test]
+    fn scalar_subs_and_single_subset_object_parse() {
+        let d = fixture(
+            br#"{"name":"GSP 1000 v2","tag":"GSP1000v2","type":"fMRI_timecourses","subsets":[{"name":"Full Set","subs":[1,2]},{"name":"First Subject","subs":1}]}"#,
+        );
+        let c = FunctionalConnectome::open(d.path()).unwrap();
+        assert_eq!(c.subsets[0].subs, vec![1, 2]);
+        assert_eq!(c.subsets[1].subs, vec![1]);
+        assert_eq!(c.runs_of_subset("First Subject").unwrap(), vec![0, 1]);
+
+        let d_single = fixture(
+            br#"{"name":"Single","tag":"SGL","type":"fMRI_timecourses","subsets":{"name":"First Subject","subs":1}}"#,
+        );
+        let c_single = FunctionalConnectome::open(d_single.path()).unwrap();
+        assert_eq!(c_single.subsets.len(), 1);
+        assert_eq!(c_single.subsets[0].subs, vec![1]);
+
+        let d_bad_range = fixture(br#"{"name":"F","subsets":[{"name":"x","subs":3}]}"#);
+        assert!(FunctionalConnectome::open(d_bad_range.path()).is_err());
+
+        let d_bad_zero = fixture(br#"{"name":"F","subsets":[{"name":"x","subs":0}]}"#);
+        assert!(FunctionalConnectome::open(d_bad_zero.path()).is_err());
+
+        let d_bad_type = fixture(br#"{"name":"F","subsets":[{"name":"x","subs":"1"}]}"#);
+        assert!(FunctionalConnectome::open(d_bad_type.path()).is_err());
     }
 
     #[test]

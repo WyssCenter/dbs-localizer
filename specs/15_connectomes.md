@@ -207,7 +207,7 @@ fMRI/<name>/
 | `name` | string | Display name, equals the folder name. |
 | `tag` | string | Label for output names (`GSP1000v2`, `PPMI74P15C`, `MGHUSCHCP32`). |
 | `type` | `"fMRI_timecourses"` \| `"fMRI_matrix"` | Only the first is supported in v1. |
-| `subsets` | array of `{ "name": string, "subs": [int, …] }` | 1-based indices into `vol.subIDs`. |
+| `subsets` | array (or single object) of `{ "name": string, "subs": int \| [int, …] }` | 1-based indices into `vol.subIDs`; MATLAB's `jsonencode` writes a single-element vector as a bare integer (e.g. GSP 1000 v2's *First Subject* has `"subs": 1`) and a 1-element struct array as a single object. |
 | `citation` | `{ "name"?, "short", "long": string \| [string] }` | Shown in the GUI and sidecars. |
 | `formatversion` | number, optional (1.0 when absent) | 1.0: `gmtc` is N_vox × T; 1.1: T × N_vox. **Absent in both files inspected**. |
 
