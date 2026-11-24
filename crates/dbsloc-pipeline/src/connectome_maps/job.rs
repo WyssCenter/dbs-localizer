@@ -416,7 +416,10 @@ pub fn find_side_files(
         for (side, tail) in [(Side::Right, "_hemi-R"), (Side::Left, "_hemi-L")] {
             for (ext, gz) in [(".nii", false), (".nii.gz", true)] {
                 if let Some(m) = rest.strip_suffix(&format!("{tail}{ext}")) {
-                    found.push((m.to_owned(), side, e.path(), gz));
+                    // Reject files carrying extra BIDS entities (e.g. `_seed-dMRI_hemi-R.nii`).
+                    if !m.is_empty() && !m.contains('_') {
+                        found.push((m.to_owned(), side, e.path(), gz));
+                    }
                 }
             }
         }

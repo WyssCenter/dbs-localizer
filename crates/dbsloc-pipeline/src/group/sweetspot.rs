@@ -1684,6 +1684,9 @@ fn find_field(
         let Some(m) = stem.strip_suffix(&tail) else {
             continue;
         };
+        if m.is_empty() || m.contains('_') {
+            continue;
+        }
         if model.is_some_and(|want| want != m) {
             continue;
         }

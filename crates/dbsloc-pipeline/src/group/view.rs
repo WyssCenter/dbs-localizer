@@ -567,19 +567,26 @@ fn vta_files(dir: &Path, subject_id: &str) -> VtaFiles {
     names.sort();
     let prefix = format!("sub-{subject_id}_sim-binary_model-");
     for name in names {
-        if !name.starts_with(&prefix) {
+        let Some(rest) = name.strip_prefix(&prefix) else {
             continue;
-        }
+        };
         for side in Side::ALL {
             let i = side.index();
             let l = side.letter();
-            if name.ends_with(&format!("_hemi-{l}.nii")) && original[i].is_none() {
+            if rest
+                .strip_suffix(&format!("_hemi-{l}.nii"))
+                .is_some_and(|m| !m.is_empty() && !m.contains('_'))
+                && original[i].is_none()
+            {
                 original[i] = Some(dir.join(&name));
             }
-            if name.ends_with(&format!(
-                "_hemi-{l}_hemidesc-FlippedFrom{}.nii",
-                other_side(side)
-            )) && flipped[i].is_none()
+            if rest
+                .strip_suffix(&format!(
+                    "_hemi-{l}_hemidesc-FlippedFrom{}.nii",
+                    other_side(side)
+                ))
+                .is_some_and(|m| !m.is_empty() && !m.contains('_'))
+                && flipped[i].is_none()
             {
                 flipped[i] = Some(dir.join(&name));
             }

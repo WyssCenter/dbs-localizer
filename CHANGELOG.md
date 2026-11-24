@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Connectivity seed hemisphere files (`_seed-dMRI_hemi-{R,L}.nii` and `_seed-fMRI_hemi-{R,L}.nii`) written into a stimulation folder are no longer mistaken for a second stimulation model (for example `simbio_seed-dMRI`) when running another connectivity job, sweet-spot analysis, group 3D view or stimulation check on the same stimulation folder.
+
 ## [0.2.0] - 2026-11-16
 
 ### Added

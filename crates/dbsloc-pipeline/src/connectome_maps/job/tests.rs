@@ -476,3 +476,25 @@ fn a_cancelled_load_returns_cancelled() {
         }
     });
 }
+
+#[test]
+fn connectivity_seed_splits_do_not_break_subsequent_jobs() {
+    let d = tempfile::tempdir().unwrap();
+    let conn = structural_connectome(&d.path().join("connectomes"));
+    write_vta(d.path(), "R", [0.0, 0.0, 0.0]);
+    let engine = StructuralEngine::load(&conn).unwrap();
+    let cancel = AtomicBool::new(false);
+    run_structural(&engine, &request(d.path(), &conn), &cancel, &no_progress).unwrap();
+    let dir = stim_dir(d.path());
+    assert!(dir
+        .join("sub-01_sim-binary_model-kuncel_seed-dMRI_hemi-R.nii")
+        .is_file());
+    assert!(dir
+        .join("sub-01_sim-binary_model-kuncel_seed-dMRI_hemi-L.nii")
+        .is_file());
+    let sides = find_side_files(&dir, "01", SeedKind::Binary, None).unwrap();
+    assert_eq!(sides.model, "kuncel");
+    assert_eq!(sides.files.len(), 1);
+    assert_eq!(sides.files[0].0, Side::Right);
+    run_structural(&engine, &request(d.path(), &conn), &cancel, &no_progress).unwrap();
+}

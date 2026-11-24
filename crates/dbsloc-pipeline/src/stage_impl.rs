@@ -3990,7 +3990,9 @@ fn scene_vta_entries(sub: &Subject, space: &str) -> Vec<Value> {
             };
             let found = files.filter_map(Result::ok).find(|f| {
                 let n = f.file_name().to_string_lossy().into_owned();
-                n.contains("_sim-binary_model-") && n.ends_with(&suffix)
+                n.split_once("_sim-binary_model-")
+                    .and_then(|(_, rest)| rest.strip_suffix(&suffix))
+                    .is_some_and(|m| !m.is_empty() && !m.contains('_'))
             });
             if let Some(f) = found {
                 if let Ok(t) = f.metadata().and_then(|m| m.modified()) {

@@ -328,7 +328,11 @@ pub fn computed_files(dir: &Path) -> Vec<(Side, PathBuf)> {
         let suffix = format!("_hemi-{}.nii", side.letter());
         let mut found: Vec<&(String, PathBuf)> = names
             .iter()
-            .filter(|(n, _)| n.contains("_sim-binary_model-") && n.ends_with(&suffix))
+            .filter(|(n, _)| {
+                n.split_once("_sim-binary_model-")
+                    .and_then(|(_, rest)| rest.strip_suffix(&suffix))
+                    .is_some_and(|m| !m.is_empty() && !m.contains('_'))
+            })
             .collect();
         found.sort();
         if let Some((_, p)) = found.first() {
@@ -2765,19 +2769,28 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         for name in [
             "sub-01_sim-binary_model-simbio_hemi-R.nii",
-            "sub-01_sim-binary_model-simbio_hemi-L.nii",
+            "sub-01_sim-binary_model-simbio_seed-dMRI_hemi-R.nii",
+            "sub-01_sim-binary_model-simbio_seed-dMRI_hemi-L.nii",
+            "sub-01_sim-binary_model-simbio_seed-fMRI_hemi-L.nii",
             "sub-01_sim-efield_model-simbio_hemi-R.nii",
             "sub-01_sim-binary_model-simbio_hemi-R.mat",
         ] {
             std::fs::write(dir.join(name), b"").expect("file");
         }
         let found = computed_files(&dir);
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, Side::Right);
         assert!(found[0]
             .1
             .ends_with("sub-01_sim-binary_model-simbio_hemi-R.nii"));
+        std::fs::write(dir.join("sub-01_sim-binary_model-simbio_hemi-L.nii"), b"").expect("file");
+        let found = computed_files(&dir);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].0, Side::Right);
         assert_eq!(found[1].0, Side::Left);
+        assert!(found[1]
+            .1
+            .ends_with("sub-01_sim-binary_model-simbio_hemi-L.nii"));
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
