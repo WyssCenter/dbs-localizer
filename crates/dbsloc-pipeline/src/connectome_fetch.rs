@@ -396,15 +396,18 @@ fn describe(
         .as_ref()
         .and_then(|v| v["tag"].as_str())
         .map(str::to_owned);
-    let subsets = info
-        .as_ref()
-        .and_then(|v| v["subsets"].as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|s| s["name"].as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let subsets = match info.as_ref().map(|v| &v["subsets"]) {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|s| s["name"].as_str().map(str::to_owned))
+            .collect(),
+        Some(Value::Object(o)) => o
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|n| vec![n.to_owned()])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
     let fmri_type = info
         .as_ref()
         .and_then(|v| v["type"].as_str())
