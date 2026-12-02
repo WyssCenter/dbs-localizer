@@ -8,44 +8,38 @@ use std::path::Path;
 
 use crate::bids::{PostopModality, Subject};
 
-/// Reads `elmodel` from the MATLAB v7.3 or v5 file at `path`; `Ok(None)` when the variable is
-/// absent or empty.
-pub fn electrode_model_from_uiprefs(path: &Path) -> Result<Option<String>, String> {
-    let value = fastwarp_matfile::read_any_with(
+/// The variable `name` of the MATLAB v7.3 or v5 file at `path`; `Ok(None)` when it is absent.
+fn read_variable(path: &Path, name: &str) -> Result<Option<fastwarp_matfile::Mat5Value>, String> {
+    Ok(fastwarp_matfile::read_any_with(
         path,
         fastwarp_matfile::ReadOptions {
-            only: Some("elmodel"),
+            only: Some(name),
             skip_fields: &[],
         },
     )
     .map_err(|e| e.to_string())?
     .into_iter()
     .next()
-    .and_then(|(_, v)| match v {
-        fastwarp_matfile::Mat5Value::Char(s) if !s.is_empty() => Some(s),
+    .map(|(_, v)| v))
+}
+
+/// Reads `elmodel` from the MATLAB v7.3 or v5 file at `path`; `Ok(None)` when the variable is
+/// absent, empty or not text.
+pub fn electrode_model_from_uiprefs(path: &Path) -> Result<Option<String>, String> {
+    Ok(match read_variable(path, "elmodel")? {
+        Some(fastwarp_matfile::Mat5Value::Char(s)) if !s.is_empty() => Some(s),
         _ => None,
-    });
-    Ok(value)
+    })
 }
 
 /// Reads the stored post-op modality choice `modality` (1 = MR, 2 = CT, 3 = none;
 /// `specs/13` §6.2) from a MATLAB v7.3 or v5 file. `Ok(None)` when the variable is absent, empty,
 /// 3 or any other value.
 pub fn postop_modality_from_uiprefs(path: &Path) -> Result<Option<PostopModality>, String> {
-    let value = fastwarp_matfile::read_any_with(
-        path,
-        fastwarp_matfile::ReadOptions {
-            only: Some("modality"),
-            skip_fields: &[],
-        },
-    )
-    .map_err(|e| e.to_string())?
-    .into_iter()
-    .next()
-    .and_then(|(_, v)| match v {
-        fastwarp_matfile::Mat5Value::Double { data, .. } if data.len() == 1 => Some(data[0]),
+    let value = match read_variable(path, "modality")? {
+        Some(fastwarp_matfile::Mat5Value::Double { data, .. }) if data.len() == 1 => Some(data[0]),
         _ => None,
-    });
+    };
     Ok(match value {
         Some(1.0) => Some(PostopModality::Mri),
         Some(2.0) => Some(PostopModality::Ct),
