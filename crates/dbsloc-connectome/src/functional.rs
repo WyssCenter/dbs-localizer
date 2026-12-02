@@ -46,7 +46,7 @@ where
             f.write_str("a value or an array of values")
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<T>, A::Error> {
-            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            let mut out = Vec::new();
             while let Some(item) = seq.next_element()? {
                 out.push(item);
             }
