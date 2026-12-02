@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Connectivity seed hemisphere files (`_seed-dMRI_hemi-{R,L}.nii` and `_seed-fMRI_hemi-{R,L}.nii`) written into a stimulation folder are no longer mistaken for a second stimulation model (for example `simbio_seed-dMRI`) when running another connectivity job, sweet-spot analysis, group 3D view or stimulation check on the same stimulation folder.
 - Functional connectomes whose `dataset_info.json` encodes a single-subject subset as a bare integer (`"subs": 1`, as MATLAB's `jsonencode` writes for GSP 1000 v2's *First Subject*) or a single subset as an object now open instead of failing with `E_CONN_FORMAT`.
 - Reading the stored electrode model (`elmodel`) from a subject's `uiprefs.mat` now supports MATLAB v5 files in addition to MATLAB v7.3 (HDF5), matching `postop_modality_from_uiprefs`.
 

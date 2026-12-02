@@ -88,6 +88,15 @@ impl Names {
     }
 }
 
+/// The model slug of `rest`, the part of a stimulation file name after `_model-`, when `rest` is
+/// `<slug><tail>`. `None` when `rest` does not end in `tail`, or when the slug is empty or holds
+/// further entities, as the connectivity seed splits `…_model-<slug>_seed-dMRI_hemi-R.nii` do
+/// (`specs/15` §5.1).
+pub fn model_slug<'a>(rest: &'a str, tail: &str) -> Option<&'a str> {
+    rest.strip_suffix(tail)
+        .filter(|slug| !slug.is_empty() && !slug.contains('_'))
+}
+
 /// NIfTI orientation codes copied from a reference image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Codes {
@@ -391,6 +400,24 @@ pub fn space_dir(stim_root: &Path, space: &str, label: &str) -> PathBuf {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_slug_rejects_seed_splits_and_empty_slugs() {
+        assert_eq!(
+            model_slug("simbio_hemi-R.nii", "_hemi-R.nii"),
+            Some("simbio")
+        );
+        assert_eq!(
+            model_slug("simbio_seed-dMRI_hemi-R.nii", "_hemi-R.nii"),
+            None
+        );
+        assert_eq!(
+            model_slug("simbio_seed-fMRI_hemi-L.nii", "_hemi-L.nii"),
+            None
+        );
+        assert_eq!(model_slug("_hemi-R.nii", "_hemi-R.nii"), None);
+        assert_eq!(model_slug("simbio_hemi-L.nii", "_hemi-R.nii"), None);
+    }
 
     #[test]
     fn names_follow_the_lead_dbs_pattern() {

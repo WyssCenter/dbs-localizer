@@ -542,3 +542,43 @@ fn binomial_and_proportion_maps() {
     let r = compute_map(&m, &cov, &outcome, &[1.0; 6], &q, &s, true);
     assert!(r.values[0] > 0.0);
 }
+
+#[test]
+fn seed_hemisphere_splits_are_ignored_as_models() {
+    let c = cohort(37, 8, true, false);
+    let mut s = settings(2.0);
+    s.permutations = 10;
+    s.cv = CvStrategy::LeaveNothingOut;
+    let d = tempfile::tempdir().unwrap();
+    let record = write_group(d.path(), &c, false);
+    let first = &c.inputs[0];
+    let sid = first.subject.trim_start_matches("sub-");
+    let stim_dir = d
+        .path()
+        .join("derivatives")
+        .join("leaddbs")
+        .join(&first.subject)
+        .join("stimulations")
+        .join("MNI152NLin2009bAsym")
+        .join("gs_g1");
+    let img = first.fields[0].as_ref().unwrap();
+    for seed_kind in ["dMRI", "fMRI"] {
+        for side in ["R", "L"] {
+            let name =
+                format!("sub-{sid}_sim-binary_model-simbio_seed-{seed_kind}_hemi-{side}.nii");
+            std::fs::write(stim_dir.join(name), encode_nii(&img.volume)).unwrap();
+        }
+    }
+    let options = SweetspotOptions {
+        group_folder: d.path().join("group"),
+        variable: "score".to_owned(),
+        covariates: Vec::new(),
+        settings: s,
+        space: "MNI152NLin2009bAsym".to_owned(),
+        model: None,
+        patients: None,
+    };
+    let cancel = AtomicBool::new(false);
+    let report = run_sweetspot(&record, &options, &cancel, &|_| {}).unwrap();
+    assert_eq!(report.id, "g1");
+}

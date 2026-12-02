@@ -23,6 +23,7 @@ use crate::outputs::write_replacing;
 use crate::paths::absolute;
 use crate::reg_backend::RegBackend;
 use crate::template_catalog::REFERENCE_SPACE;
+use crate::vat::outputs::model_slug;
 use crate::vat::settings::{label_dir, load as load_stimulation, Side, Stimulation};
 
 /// `manifest_version` of a group scene.
@@ -567,19 +568,21 @@ fn vta_files(dir: &Path, subject_id: &str) -> VtaFiles {
     names.sort();
     let prefix = format!("sub-{subject_id}_sim-binary_model-");
     for name in names {
-        if !name.starts_with(&prefix) {
+        let Some(rest) = name.strip_prefix(&prefix) else {
             continue;
-        }
+        };
         for side in Side::ALL {
             let i = side.index();
             let l = side.letter();
-            if name.ends_with(&format!("_hemi-{l}.nii")) && original[i].is_none() {
+            if model_slug(rest, &format!("_hemi-{l}.nii")).is_some() && original[i].is_none() {
                 original[i] = Some(dir.join(&name));
             }
-            if name.ends_with(&format!(
-                "_hemi-{l}_hemidesc-FlippedFrom{}.nii",
-                other_side(side)
-            )) && flipped[i].is_none()
+            if model_slug(
+                rest,
+                &format!("_hemi-{l}_hemidesc-FlippedFrom{}.nii", other_side(side)),
+            )
+            .is_some()
+                && flipped[i].is_none()
             {
                 flipped[i] = Some(dir.join(&name));
             }
