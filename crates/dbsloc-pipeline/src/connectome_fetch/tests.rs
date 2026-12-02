@@ -455,6 +455,34 @@ fn discovery_orders_roots_and_marks_duplicates() {
 }
 
 #[test]
+fn discovery_lists_a_scalar_subs_subset_and_a_single_subset_object() {
+    let d = tempfile::tempdir().unwrap();
+    let primary = d.path().join("p");
+    for (name, info) in [
+        (
+            "GSP",
+            br#"{"name":"GSP","tag":"GSP1000v2","type":"fMRI_timecourses","subsets":[{"name":"Full Set","subs":[1,2]},{"name":"First Subject","subs":1}]}"#.as_slice(),
+        ),
+        (
+            "Single",
+            br#"{"name":"Single","tag":"SGL","type":"fMRI_timecourses","subsets":{"name":"First Subject","subs":1}}"#.as_slice(),
+        ),
+    ] {
+        let dir = primary.join("fMRI").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dataset_info.json"), info).unwrap();
+    }
+    let roots = ConnectomeRoots {
+        primary,
+        external: None,
+    };
+    let found = discover_connectomes(&roots);
+    let subsets = |n: &str| &found.iter().find(|c| c.name == n).unwrap().subsets;
+    assert_eq!(subsets("GSP"), &vec!["Full Set", "First Subject"]);
+    assert_eq!(subsets("Single"), &vec!["First Subject"]);
+}
+
+#[test]
 fn registry_round_trip_and_forget() {
     let d = tempfile::tempdir().unwrap();
     let folder = d.path().join("F");
