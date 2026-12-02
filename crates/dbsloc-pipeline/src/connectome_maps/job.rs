@@ -33,6 +33,7 @@ use crate::connectome_fetch::{
 };
 use crate::outputs::partial_of;
 use crate::sha256::{file_sha256_hex, sha256_hex, Sha256};
+use crate::vat::outputs::model_slug;
 use crate::version::{utc_now_rfc3339, version_string};
 use dbsloc_connectome::{FibreIndex, FibreSet};
 
@@ -415,7 +416,7 @@ pub fn find_side_files(
         };
         for (side, tail) in [(Side::Right, "_hemi-R"), (Side::Left, "_hemi-L")] {
             for (ext, gz) in [(".nii", false), (".nii.gz", true)] {
-                if let Some(m) = rest.strip_suffix(&format!("{tail}{ext}")) {
+                if let Some(m) = model_slug(rest, &format!("{tail}{ext}")) {
                     found.push((m.to_owned(), side, e.path(), gz));
                 }
             }

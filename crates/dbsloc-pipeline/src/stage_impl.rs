@@ -3990,7 +3990,9 @@ fn scene_vta_entries(sub: &Subject, space: &str) -> Vec<Value> {
             };
             let found = files.filter_map(Result::ok).find(|f| {
                 let n = f.file_name().to_string_lossy().into_owned();
-                n.contains("_sim-binary_model-") && n.ends_with(&suffix)
+                n.split_once("_sim-binary_model-")
+                    .and_then(|(_, rest)| crate::vat::outputs::model_slug(rest, &suffix))
+                    .is_some()
             });
             if let Some(f) = found {
                 if let Ok(t) = f.metadata().and_then(|m| m.modified()) {
@@ -4231,6 +4233,31 @@ mod tests {
 
     fn opts_without_model() -> RunOptions {
         RunOptions::new("/data", "1")
+    }
+
+    #[test]
+    fn scene_vtas_skip_connectivity_seed_splits() {
+        let (d, sub) = scratch("scene_vta_seed");
+        let dir = crate::vat::settings::stimulations_dir(&sub.subj_dir)
+            .join("MNI152NLin2009bAsym")
+            .join("one");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "sub-1_sim-binary_model-kuncel_seed-dMRI_hemi-R.nii",
+            "sub-1_sim-binary_model-kuncel_seed-dMRI_hemi-L.nii",
+            "sub-1_sim-binary_model-kuncel_seed-fMRI_hemi-L.nii",
+            "sub-1_sim-binary_model-kuncel_hemi-R.nii",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let entries = scene_vta_entries(&sub, "MNI152NLin2009bAsym");
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["side"], "right");
+        assert!(entries[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("sub-1_sim-binary_model-kuncel_hemi-R.nii"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

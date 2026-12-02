@@ -500,6 +500,40 @@ fn flipped_vta_files_are_listed_and_swap_for_the_copy() {
 }
 
 #[test]
+fn seed_hemisphere_splits_are_not_mistaken_for_vtas() {
+    let fx = fixture("seed_splits", &["01"]);
+    let dir = label_dir(&fx.deriv.join("sub-01"), SPACE, &format!("gs_{GUID}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let aff: fastwarp_core::Mat4 = [
+        [1.0, 0.0, 0.0, 2.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let write = |n: &str| {
+        crate::vat::outputs::write_binary_nii(
+            &dir.join(n),
+            [4, 2, 2],
+            &[1; 16],
+            &aff,
+            crate::vat::outputs::Codes::default(),
+        )
+        .unwrap();
+    };
+    write("sub-01_sim-binary_model-kuncel_hemi-R.nii");
+    write("sub-01_sim-binary_model-kuncel_seed-dMRI_hemi-R.nii");
+    write("sub-01_sim-binary_model-kuncel_seed-dMRI_hemi-L.nii");
+    let report = write_group_view(&fx.record, &fx.folder, &options(&fx)).unwrap();
+    let m = read_manifest(&report.manifest);
+    let s = &m["group"]["subjects"][0];
+    assert!(s["vta"]["1"]
+        .as_str()
+        .unwrap()
+        .ends_with("sub-01_sim-binary_model-kuncel_hemi-R.nii"));
+    assert!(s["vta"]["2"].is_null());
+}
+
+#[test]
 fn a_subject_in_another_space_needs_the_reference_block() {
     let fx = fixture("space", &["01"]);
     let path = fx
