@@ -978,6 +978,10 @@ fn breakable_text(ui: &egui::Ui, text: &str) -> egui::text::LayoutJob {
     job
 }
 
+fn ctrl_panel_max_width(available_width: f32, unit: f32) -> f32 {
+    (available_width * 0.45).max(unit * 10.0)
+}
+
 fn fitted_slider(ui: &mut egui::Ui, slider: egui::Slider, widest_value: &str) -> egui::Response {
     let em = ui.text_style_height(&egui::TextStyle::Body);
     let font = ui.style().drag_value_text_style.resolve(ui.style());
@@ -5216,9 +5220,12 @@ impl eframe::App for Scene3DEframeApp {
         let slice_before = (sh.sagittal_i, sh.coronal_j, sh.axial_k);
         let world_before = sh.slice_world;
         let mut backdrop_pick: Option<BackdropPick> = None;
+        let min_panel = unit * 10.0;
+        let max_panel = ctrl_panel_max_width(ui.available_width(), unit);
         egui::Panel::right("ctrl_v3")
-            .default_size(unit * 15.0)
-            .min_size(unit * 10.0)
+            .default_size((unit * 15.0).min(max_panel))
+            .min_size(min_panel)
+            .max_size(max_panel)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -5496,17 +5503,22 @@ changed |= labelled_slider(
                                 )
                                 .changed();
                             let loaded = self.payload.vta_labels();
-                            ui.label(
-                                egui::RichText::new(if loaded.is_empty() {
-                                    "No stimulation loaded".to_owned()
-                                } else {
-                                    let sides: Vec<&str> =
-                                        loaded.iter().map(|(side, _)| side.as_str()).collect();
-                                    format!("{}: {}", loaded[0].1, sides.join(", "))
-                                })
-                                .small()
-                                .color(muted),
+                            let stim_text = if loaded.is_empty() {
+                                "No stimulation loaded".to_owned()
+                            } else {
+                                let sides: Vec<&str> =
+                                    loaded.iter().map(|(side, _)| side.as_str()).collect();
+                                format!("{}: {}", loaded[0].1, sides.join(", "))
+                            };
+                            let mut stim_job = egui::text::LayoutJob::simple(
+                                stim_text.clone(),
+                                egui::TextStyle::Small.resolve(ui.style()),
+                                muted,
+                                f32::INFINITY,
                             );
+                            stim_job.wrap.break_anywhere = true;
+                            ui.add(egui::Label::new(stim_job).wrap())
+                                .on_hover_text(stim_text);
                         });
 
                         changed |= layer_controls(ui, &self.payload, muted);
@@ -6478,8 +6490,14 @@ fn layer_controls(ui: &mut egui::Ui, payload: &Scene3DPayload, muted: egui::Colo
             .default_open(true)
             .show(ui, |ui| {
                 for row in &mut fibres {
-                    ui.checkbox(&mut row.setting.visible, row.label.as_str())
-                        .on_hover_text("Show or hide the fibres of this layer.");
+                    ui.checkbox(
+                        &mut row.setting.visible,
+                        breakable_text(ui, row.label.as_str()),
+                    )
+                    .on_hover_text(format!(
+                        "{}\nShow or hide the fibres of this layer.",
+                        row.label
+                    ));
                     indented(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             if row.uniform {
@@ -6514,6 +6532,7 @@ fn layer_controls(ui: &mut egui::Ui, payload: &Scene3DPayload, muted: egui::Colo
                         RowLabel::new("Width", col).named("Fibre width", f64::from(width)),
                         egui::Slider::new(&mut width, 1.0..=6.0)
                             .step_by(1.0)
+                            .fixed_decimals(0)
                             .suffix(" px"),
                         "6 px",
                         "Width of every fibre on screen, in pixels.",
@@ -6548,8 +6567,11 @@ fn layer_controls(ui: &mut egui::Ui, payload: &Scene3DPayload, muted: egui::Colo
             .default_open(true)
             .show(ui, |ui| {
                 for row in &mut maps {
-                    ui.checkbox(&mut row.setting.visible, row.label.as_str())
-                        .on_hover_text("Show or hide this map.");
+                    ui.checkbox(
+                        &mut row.setting.visible,
+                        breakable_text(ui, row.label.as_str()),
+                    )
+                    .on_hover_text(format!("{}\nShow or hide this map.", row.label));
                     indented(ui, |ui| {
                         egui::ComboBox::from_id_salt(("dbsloc_map_mode", row.id.as_str()))
                             .selected_text(match row.setting.mode {
@@ -6582,13 +6604,14 @@ fn layer_controls(ui: &mut egui::Ui, payload: &Scene3DPayload, muted: egui::Colo
                         if max_abs > 0.0 {
                             let col = label_column(ui, &[("Threshold", false)]);
                             let name = format!("Threshold of {}", row.label);
+                            let widest = format!("{max_abs:.4}");
                             labelled_slider(
                                 ui,
                                 RowLabel::new("Threshold", col)
                                     .named(&name, f64::from(row.setting.threshold)),
                                 egui::Slider::new(&mut row.setting.threshold, 0.0..=max_abs)
                                     .max_decimals(4),
-                                "0.0000",
+                                &widest,
                                 "Values with a smaller absolute value are not shown.",
                             );
                         }
@@ -8174,6 +8197,121 @@ mod panel_width_tests {
         assert!(
             (widths[4] - widths[1]).abs() < 0.01,
             "panel width drifts: {widths:?}"
+        );
+    }
+
+    #[test]
+    fn layer_controls_with_long_fibre_label_never_widen_the_panel() {
+        let payload = super::atlas_data_tests::layer_payload("panel_width_fibres");
+        let mut layer = super::atlas_data_tests::bundle(
+            "stim:sub-01:20250923_left_2.5mA_right_2.0mA:dMRI_MultiTract_Petersen_2019",
+            10,
+        );
+        layer.label = "20250923_left_2.5mA_right_2.0mA · dMRI_MultiTract_Petersen_2019_HCP_PPMI_74_subcortical_pathways_v2".to_owned();
+        payload.upsert_fibre_layer(layer);
+
+        let ctx = egui::Context::default();
+        let mut widths = Vec::new();
+        let mut central_widths = Vec::new();
+        for _ in 0..8 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                egui::Panel::right("panel_width_fibres_test")
+                    .default_size(210.0)
+                    .min_size(140.0)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                layer_controls(ui, &payload, egui::Color32::GRAY);
+                            });
+                    });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    central_widths.push(ui.available_width());
+                });
+            })
+            .textures_delta
+            .clear();
+            let state = egui::containers::panel::PanelState::load(
+                &ctx,
+                egui::Id::new("panel_width_fibres_test"),
+            )
+            .expect("panel state stored");
+            widths.push(state.outer_rect.width());
+        }
+        assert!(
+            widths[7] <= 210.0 + 1.0,
+            "fibre controls widened the panel to {} px: {widths:?}",
+            widths[7]
+        );
+        assert!(
+            (widths[7] - widths[1]).abs() < 0.01,
+            "fibre panel width drifts across frames: {widths:?}"
+        );
+        assert!(
+            central_widths[7] >= 400.0,
+            "central 3D viewport squeezed to {} px: {central_widths:?}",
+            central_widths[7]
+        );
+    }
+
+    #[test]
+    fn ctrl_panel_max_width_clamps_oversized_panel_and_preserves_viewport() {
+        let ctx = egui::Context::default();
+        let mut central_width = 0.0_f32;
+        let mut panel_width = 0.0_f32;
+        for frame in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let unit = ui.text_style_height(&egui::TextStyle::Body);
+                let min_panel = unit * 10.0;
+                let max_panel = ctrl_panel_max_width(ui.available_width(), unit);
+                let mut panel = egui::Panel::right("panel_max_cap_test")
+                    .default_size(if frame == 0 {
+                        760.0
+                    } else {
+                        (unit * 15.0).min(max_panel)
+                    })
+                    .min_size(min_panel);
+                if frame > 0 {
+                    panel = panel.max_size(max_panel);
+                }
+                panel.show(ui, |ui| {
+                    ui.label("controls");
+                });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    central_width = ui.available_width();
+                });
+            })
+            .textures_delta
+            .clear();
+            panel_width = egui::containers::panel::PanelState::load(
+                &ctx,
+                egui::Id::new("panel_max_cap_test"),
+            )
+            .expect("panel state stored")
+            .outer_rect
+            .width();
+        }
+        assert!(
+            panel_width <= 800.0 * 0.45 + 1.0,
+            "panel width {panel_width} exceeded 45% cap"
+        );
+        assert!(
+            central_width >= 800.0 * 0.50,
+            "central 3D viewport width {central_width} was not preserved"
         );
     }
 }
