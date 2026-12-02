@@ -8,11 +8,24 @@ use std::path::Path;
 
 use crate::bids::{PostopModality, Subject};
 
-/// Reads `elmodel` from the file at `path`; `Ok(None)` when the variable is absent or empty.
+/// Reads `elmodel` from the MATLAB v7.3 or v5 file at `path`; `Ok(None)` when the variable is
+/// absent or empty.
 pub fn electrode_model_from_uiprefs(path: &Path) -> Result<Option<String>, String> {
-    fastwarp_reg::matv73::read_char_variable(path, "elmodel")
-        .map(|v| v.filter(|s| !s.is_empty()))
-        .map_err(|e| e.to_string())
+    let value = fastwarp_matfile::read_any_with(
+        path,
+        fastwarp_matfile::ReadOptions {
+            only: Some("elmodel"),
+            skip_fields: &[],
+        },
+    )
+    .map_err(|e| e.to_string())?
+    .into_iter()
+    .next()
+    .and_then(|(_, v)| match v {
+        fastwarp_matfile::Mat5Value::Char(s) if !s.is_empty() => Some(s),
+        _ => None,
+    });
+    Ok(value)
 }
 
 /// Reads the stored post-op modality choice `modality` (1 = MR, 2 = CT, 3 = none;
@@ -102,6 +115,49 @@ mod tests {
         let bad = dir.path().join("bad.mat");
         std::fs::write(&bad, b"not a mat file").unwrap();
         assert!(postop_modality_from_uiprefs(&bad).is_err());
+    }
+
+    #[test]
+    fn electrode_model_is_read_from_v5_files_and_empty_or_absent_yields_none() {
+        use fastwarp_matfile::mat5::{write_mat5_file, Mat5Value};
+        let dir = tempfile::tempdir().unwrap();
+        for (compressed, model) in [
+            (false, "Medtronic B33005"),
+            (true, "Boston Scientific Vercise Directed"),
+        ] {
+            let p = dir.path().join(format!("v5_{compressed}.mat"));
+            write_mat5_file(
+                &p,
+                &[
+                    ("elmodel".to_owned(), Mat5Value::char(model)),
+                    ("modality".to_owned(), Mat5Value::scalar(2.0)),
+                ],
+                compressed,
+            )
+            .unwrap();
+            assert_eq!(
+                electrode_model_from_uiprefs(&p).unwrap().as_deref(),
+                Some(model),
+                "compressed={compressed}"
+            );
+        }
+        let empty = dir.path().join("empty.mat");
+        write_mat5_file(
+            &empty,
+            &[("elmodel".to_owned(), Mat5Value::char(""))],
+            false,
+        )
+        .unwrap();
+        assert_eq!(electrode_model_from_uiprefs(&empty).unwrap(), None);
+
+        let absent = dir.path().join("absent_var.mat");
+        write_mat5_file(
+            &absent,
+            &[("modality".to_owned(), Mat5Value::scalar(2.0))],
+            true,
+        )
+        .unwrap();
+        assert_eq!(electrode_model_from_uiprefs(&absent).unwrap(), None);
     }
 
     #[test]

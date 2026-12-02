@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reading the stored electrode model (`elmodel`) from a subject's `uiprefs.mat` now supports MATLAB v5 files in addition to MATLAB v7.3 (HDF5), matching `postop_modality_from_uiprefs`.
+
 ## [0.2.0] - 2026-11-16
 
 ### Added
