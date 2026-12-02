@@ -1681,12 +1681,9 @@ fn find_field(
             .strip_suffix(".nii.gz")
             .or_else(|| rest.strip_suffix(".nii"));
         let Some(stem) = stem else { continue };
-        let Some(m) = stem.strip_suffix(&tail) else {
+        let Some(m) = crate::vat::outputs::model_slug(stem, &tail) else {
             continue;
         };
-        if m.is_empty() || m.contains('_') {
-            continue;
-        }
         if model.is_some_and(|want| want != m) {
             continue;
         }

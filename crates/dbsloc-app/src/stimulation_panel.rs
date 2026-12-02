@@ -330,8 +330,8 @@ pub fn computed_files(dir: &Path) -> Vec<(Side, PathBuf)> {
             .iter()
             .filter(|(n, _)| {
                 n.split_once("_sim-binary_model-")
-                    .and_then(|(_, rest)| rest.strip_suffix(&suffix))
-                    .is_some_and(|m| !m.is_empty() && !m.contains('_'))
+                    .and_then(|(_, rest)| dbsloc_pipeline::vat::outputs::model_slug(rest, &suffix))
+                    .is_some()
             })
             .collect();
         found.sort();
