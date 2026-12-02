@@ -23,13 +23,46 @@ fn read_variable(path: &Path, name: &str) -> Result<Option<fastwarp_matfile::Mat
     .map(|(_, v)| v))
 }
 
-/// Reads `elmodel` from the MATLAB v7.3 or v5 file at `path`; `Ok(None)` when the variable is
-/// absent, empty or not text.
+/// Whether `path` starts with a MATLAB Level-5 (v5 / v7) header: version 0x0100 and the endian
+/// indicator at bytes 124..128.
+fn is_level5(path: &Path) -> Result<bool, String> {
+    use std::io::Read;
+    let mut head = [0u8; 128];
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut got = 0;
+    while got < head.len() {
+        match file.read(&mut head[got..]).map_err(|e| e.to_string())? {
+            0 => return Ok(false),
+            n => got += n,
+        }
+    }
+    Ok(matches!(
+        &head[124..],
+        [0x00, 0x01, b'I', b'M'] | [0x01, 0x00, b'M', b'I']
+    ))
+}
+
+/// Reads `elmodel` from the MATLAB v5 or v7.3 file at `path`, as text up to the first NUL with
+/// trailing whitespace trimmed; `Ok(None)` when the variable is absent or blank.
 pub fn electrode_model_from_uiprefs(path: &Path) -> Result<Option<String>, String> {
-    Ok(match read_variable(path, "elmodel")? {
-        Some(fastwarp_matfile::Mat5Value::Char(s)) if !s.is_empty() => Some(s),
-        _ => None,
-    })
+    let text = if is_level5(path)? {
+        match read_variable(path, "elmodel")? {
+            None => None,
+            Some(fastwarp_matfile::Mat5Value::Char(s)) => Some(s),
+            Some(_) => return Err("elmodel is not text".to_owned()),
+        }
+    } else {
+        fastwarp_reg::matv73::read_char_variable(path, "elmodel").map_err(|e| e.to_string())?
+    };
+    Ok(text
+        .map(|s| {
+            s.split('\0')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_owned()
+        })
+        .filter(|s| !s.is_empty()))
 }
 
 /// Reads the stored post-op modality choice `modality` (1 = MR, 2 = CT, 3 = none;
@@ -152,6 +185,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(electrode_model_from_uiprefs(&absent).unwrap(), None);
+
+        let padded = dir.path().join("padded.mat");
+        write_mat5_file(
+            &padded,
+            &[(
+                "elmodel".to_owned(),
+                Mat5Value::char("Medtronic 3389  \0\0"),
+            )],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            electrode_model_from_uiprefs(&padded).unwrap().as_deref(),
+            Some("Medtronic 3389")
+        );
+        let blank = dir.path().join("blank.mat");
+        write_mat5_file(
+            &blank,
+            &[("elmodel".to_owned(), Mat5Value::char("   "))],
+            false,
+        )
+        .unwrap();
+        assert_eq!(electrode_model_from_uiprefs(&blank).unwrap(), None);
+        let number = dir.path().join("number.mat");
+        write_mat5_file(
+            &number,
+            &[("elmodel".to_owned(), Mat5Value::scalar(3.0))],
+            false,
+        )
+        .unwrap();
+        assert!(electrode_model_from_uiprefs(&number).is_err());
     }
 
     #[test]
