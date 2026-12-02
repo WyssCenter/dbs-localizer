@@ -244,6 +244,7 @@ fn settings_for(server: &Server) -> FetchSettings {
         figshare_base_url: format!("{}/files", server.base()),
         retry_delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
         disk_slack_bytes: 0,
+        progress_reset_bytes: 1,
         ..FetchSettings::default()
     }
 }
@@ -806,7 +807,78 @@ fn retry_after_is_honoured_once() {
 }
 
 #[test]
-fn forbidden_is_not_retried() {
+fn forbidden_resolver_is_fatal_without_retry() {
+    let server = Server::start(|_, _| Resp::new(403, Vec::new()));
+    let data = tor_zip();
+    let d = tempfile::tempdir().unwrap();
+    let roots = roots_in(d.path());
+    let s = settings_for(&server);
+    let e = zip_entry("t-403-resolver", &data, "Test Conn", true);
+    let mut retries = 0;
+    let err = fetch_connectome(&e, &roots, &accept(), &s, &no_cancel(), &mut |ev| {
+        if matches!(ev, ConnectomeEvent::Retry { .. }) {
+            retries += 1;
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Host);
+    assert!(err.message.contains("403"), "{err}");
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(retries, 0);
+}
+
+#[test]
+fn forbidden_direct_file_is_fatal_without_re_resolving() {
+    let data = tor_zip();
+    let body = data.clone();
+    let server = Server::start(move |_, i| {
+        if i == 0 {
+            Resp::new(200, body.clone())
+        } else {
+            Resp::new(403, Vec::new())
+        }
+    });
+    let d = tempfile::tempdir().unwrap();
+    let roots = roots_in(d.path());
+    let s = settings_for(&server);
+    let e = zip_entry("t-403-direct", &data, "Test Conn", true);
+    let err = fetch(&e, &roots, &s, &accept()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Host);
+    assert!(err.message.contains("403"), "{err}");
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn forbidden_redirect_target_is_re_resolved_and_finishes() {
+    let data = tor_zip();
+    let inner = lead_handler(data.clone(), true, false, None);
+    let hits = Arc::new(Mutex::new(0usize));
+    let server = Server::start(move |req, i| {
+        if req.path.starts_with("/files") {
+            let mut h = hits.lock().unwrap();
+            *h += 1;
+            if *h == 1 {
+                return Resp::new(403, Vec::new());
+            }
+        }
+        inner(req, i)
+    });
+    let d = tempfile::tempdir().unwrap();
+    let roots = roots_in(d.path());
+    let s = settings_for(&server);
+    let e = zip_entry("t-403-expired", &data, "Test Conn", true);
+    let out = fetch(&e, &roots, &s, &accept()).unwrap();
+    assert!(out.path.join("vol/a.mat").is_file());
+    let n_release = server
+        .requests()
+        .iter()
+        .filter(|r| r.path.starts_with("/release"))
+        .count();
+    assert_eq!(n_release, 2);
+}
+
+#[test]
+fn forbidden_redirect_target_twice_without_progress_is_fatal() {
     let server = Server::start(|req, _| {
         if req.path.starts_with("/release") {
             Resp::new(302, Vec::new()).header("Location", "/files/pack.zip")
@@ -822,7 +894,237 @@ fn forbidden_is_not_retried() {
     let err = fetch(&e, &roots, &s, &accept()).unwrap_err();
     assert_eq!(err.code, ErrorCode::Host);
     assert!(err.message.contains("403"), "{err}");
-    assert_eq!(server.requests().len(), 2);
+    assert_eq!(server.requests().len(), 4);
+}
+
+fn chunked_file_handler(
+    data: Vec<u8>,
+    chunk: usize,
+    plan: Vec<u16>,
+) -> impl Fn(&Req, usize) -> Resp + Send + Sync {
+    let file_hits = Arc::new(Mutex::new(0usize));
+    move |req, _| {
+        if req.path.starts_with("/release") {
+            return Resp::new(302, Vec::new()).header("Location", "/files/pack.zip");
+        }
+        let mut hits = file_hits.lock().unwrap();
+        *hits += 1;
+        let step = plan.get(*hits - 1).copied().unwrap_or(200);
+        if step == 403 {
+            return Resp::new(403, Vec::new());
+        }
+        let mut resp = serve_file(req, &data, true, None);
+        if step == 0 && resp.body.len() > chunk {
+            resp.declared_len = Some(resp.body.len());
+            resp.body.truncate(chunk);
+        }
+        resp
+    }
+}
+
+#[test]
+fn an_expired_link_is_re_resolved_again_after_progress() {
+    let data = tor_zip();
+    let chunk = data.len() / 4 + 1;
+    let server = Server::start(chunked_file_handler(
+        data.clone(),
+        chunk,
+        vec![0, 403, 0, 403, 200],
+    ));
+    let d = tempfile::tempdir().unwrap();
+    let roots = roots_in(d.path());
+    let s = settings_for(&server);
+    let e = zip_entry("t-expire-twice", &data, "Test Conn", true);
+    let out = fetch(&e, &roots, &s, &accept()).unwrap();
+    assert!(out.path.join("vol/a.mat").is_file());
+    let n_release = server
+        .requests()
+        .iter()
+        .filter(|r| r.path.starts_with("/release"))
+        .count();
+    assert_eq!(n_release, 3);
+}
+
+#[test]
+fn the_retry_budget_resets_after_progress() {
+    let data = tor_zip();
+    let chunk = data.len() / 6 + 1;
+    let server = Server::start(chunked_file_handler(
+        data.clone(),
+        chunk,
+        vec![0, 0, 0, 0, 200],
+    ));
+    let d = tempfile::tempdir().unwrap();
+    let roots = roots_in(d.path());
+    let s = settings_for(&server);
+    let e = zip_entry("t-budget", &data, "Test Conn", true);
+    let mut attempts = Vec::new();
+    let out = fetch_connectome(&e, &roots, &accept(), &s, &no_cancel(), &mut |ev| {
+        if let ConnectomeEvent::Retry { attempt, .. } = ev {
+            attempts.push(attempt);
+        }
+    })
+    .unwrap();
+    assert!(out.path.join("vol/a.mat").is_file());
+    assert_eq!(attempts, vec![1, 1, 1, 1]);
+}
+
+#[test]
+fn a_server_that_ignores_range_and_cuts_the_body_is_not_progress() {
+    let data = tor_zip();
+    let chunk = data.len() / 3;
+    let body = data.clone();
+    let server = Server::start(move |req, _| {
+        if req.path.starts_with("/release") {
+            return Resp::new(302, Vec::new()).header("Location", "/files/pack.zip");
+        }
+        let mut resp = Resp::new(200, body.clone());
+        resp.declared_len = Some(body.len());
+        resp.body.truncate(chunk);
+        resp
+    });
+    let d = tempfile::tempdir().unwrap();
+    let roots = roots_in(d.path());
+    let s = settings_for(&server);
+    let e = zip_entry("t-cut", &data, "Test Conn", true);
+    let err = fetch(&e, &roots, &s, &accept()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Host);
+    let files = server
+        .requests()
+        .iter()
+        .filter(|r| r.path.starts_with("/files"))
+        .count();
+    assert_eq!(files, 3);
+}
+
+#[test]
+fn progress_counts_again_from_the_size_after_a_restart() {
+    let data = tor_zip();
+    let c = data.len() / 4;
+    let body = data.clone();
+    let hits = Arc::new(Mutex::new(0usize));
+    let server = Server::start(move |req, _| {
+        if req.path.starts_with("/release") {
+            return Resp::new(302, Vec::new()).header("Location", "/files/pack.zip");
+        }
+        let mut h = hits.lock().unwrap();
+        *h += 1;
+        let cut = |mut resp: Resp, keep: usize| {
+            resp.declared_len = Some(resp.body.len());
+            resp.body.truncate(keep);
+            resp
+        };
+        match *h {
+            1 => cut(Resp::new(200, body.clone()), 2 * c),
+            2 => cut(Resp::new(200, body.clone()), c),
+            3 => cut(serve_file(req, &body, true, None), c),
+            _ => serve_file(req, &body, true, None),
+        }
+    });
+    let d = tempfile::tempdir().unwrap();
+    let roots = roots_in(d.path());
+    let s = settings_for(&server);
+    let e = zip_entry("t-restart-mark", &data, "Test Conn", true);
+    let out = fetch(&e, &roots, &s, &accept()).unwrap();
+    assert!(out.path.join("vol/a.mat").is_file());
+    let reqs = server.requests();
+    let files: Vec<&Req> = reqs
+        .iter()
+        .filter(|r| r.path.starts_with("/files"))
+        .collect();
+    assert_eq!(files.len(), 4);
+    assert_eq!(files[2].headers["range"], format!("bytes={c}-"));
+}
+
+#[test]
+fn small_gains_below_the_progress_threshold_do_not_reset_the_budget() {
+    let data = tor_zip();
+    let chunk = data.len() / 8 + 1;
+    let server = Server::start(chunked_file_handler(data.clone(), chunk, vec![0; 8]));
+    let d = tempfile::tempdir().unwrap();
+    let roots = roots_in(d.path());
+    let mut s = settings_for(&server);
+    s.progress_reset_bytes = PROGRESS_RESET_BYTES;
+    let e = zip_entry("t-trickle", &data, "Test Conn", true);
+    let err = fetch(&e, &roots, &s, &accept()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Host);
+    let files = server
+        .requests()
+        .iter()
+        .filter(|r| r.path.starts_with("/files"))
+        .count();
+    assert_eq!(files, 3);
+}
+
+#[test]
+fn the_attempt_cap_stops_a_file_and_names_the_host() {
+    let data = tor_zip();
+    let chunk = data.len() / 20 + 1;
+    let server = Server::start(chunked_file_handler(data.clone(), chunk, vec![0; 20]));
+    let d = tempfile::tempdir().unwrap();
+    let roots = roots_in(d.path());
+    let mut s = settings_for(&server);
+    s.max_attempts_per_file = 5;
+    let e = zip_entry("t-cap", &data, "Test Conn", true);
+    let err = fetch(&e, &roots, &s, &accept()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Host);
+    assert!(err.message.contains("after 5 attempts"), "{err}");
+    assert!(err.message.contains(&server.addr), "{err}");
+    let files = server
+        .requests()
+        .iter()
+        .filter(|r| r.path.starts_with("/files"))
+        .count();
+    assert_eq!(files, 5);
+}
+
+#[test]
+fn without_progress_the_retry_budget_is_three_attempts() {
+    let server = Server::start(|req, _| {
+        if req.path.starts_with("/release") {
+            Resp::new(302, Vec::new()).header("Location", "/files/pack.zip")
+        } else {
+            Resp::new(503, Vec::new())
+        }
+    });
+    let data = tor_zip();
+    let d = tempfile::tempdir().unwrap();
+    let roots = roots_in(d.path());
+    let s = settings_for(&server);
+    let e = zip_entry("t-503", &data, "Test Conn", true);
+    let err = fetch(&e, &roots, &s, &accept()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Host);
+    let files = server
+        .requests()
+        .iter()
+        .filter(|r| r.path.starts_with("/files"))
+        .count();
+    assert_eq!(files, 3);
+}
+
+#[test]
+fn an_unreachable_resolver_is_named_by_its_own_host() {
+    let dead = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("127.0.0.1:{}", l.local_addr().unwrap().port())
+    };
+    let info = br#"{"name":"x"}"#.to_vec();
+    let e = gsp_entry("t-gsp-dead", vec![("dataset_info.json", info, 11)]);
+    let d = tempfile::tempdir().unwrap();
+    let roots = roots_in(d.path());
+    let s = FetchSettings {
+        dataverse_base_url: format!("http://{dead}"),
+        retry_delays: vec![Duration::from_millis(5)],
+        disk_slack_bytes: 0,
+        ..FetchSettings::default()
+    };
+    let err = fetch(&e, &roots, &s, &accept()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Host);
+    assert!(
+        err.message.starts_with(&format!("cannot reach {dead}")),
+        "{err}"
+    );
+    assert!(!err.message.contains("lead-dbs"), "{err}");
 }
 
 #[test]

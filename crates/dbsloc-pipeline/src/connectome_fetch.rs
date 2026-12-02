@@ -26,6 +26,7 @@ use crate::connectome_catalog::{
 use crate::md5::Md5;
 use crate::sha1::Sha1;
 use crate::sha256::{hex, sha256_hex, Sha256};
+use crate::system_proxy::call_direct_fallback;
 use crate::template_catalog::user_data_dir;
 use crate::template_fetch::{
     download_agent_with, is_cancelled, replace_dir, AgentStyle, CHUNK, PROGRESS_STEP,
@@ -42,6 +43,8 @@ const PARTIAL_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 const RETRY_AFTER_CAP: Duration = Duration::from_secs(3600);
 const UNREADABLE_LOCK_GRACE: Duration = Duration::from_secs(10);
 const GB: u64 = 1_000_000_000;
+const PROGRESS_RESET_BYTES: u64 = 8 << 20;
+const MAX_ATTEMPTS_PER_FILE: usize = 30;
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Error codes of `specs/15` §11.
@@ -745,6 +748,8 @@ pub struct FetchSettings {
     pub user_agent: String,
     pub disk_slack_bytes: u64,
     pub free_space_override: Option<u64>,
+    pub progress_reset_bytes: u64,
+    pub max_attempts_per_file: usize,
 }
 
 impl Default for FetchSettings {
@@ -758,6 +763,8 @@ impl Default for FetchSettings {
             user_agent: user_agent(),
             disk_slack_bytes: GB,
             free_space_override: None,
+            progress_reset_bytes: PROGRESS_RESET_BYTES,
+            max_attempts_per_file: MAX_ATTEMPTS_PER_FILE,
         }
     }
 }
@@ -1076,9 +1083,14 @@ fn classify_status(
     status: u16,
     resp: &ureq::http::Response<ureq::Body>,
     url: &str,
+    redirected: bool,
 ) -> Option<DlError> {
     match status {
         404 | 410 => Some(DlError::Gone(format!("{url} answered HTTP {status}"))),
+        401 | 403 if redirected => Some(DlError::Gone(format!(
+            "{} answered HTTP {status}",
+            host_of(url)
+        ))),
         408 | 429 | 500 | 502 | 503 | 504 => Some(DlError::Retryable {
             message: format!("{} answered HTTP {status}", host_of(url)),
             retry_after: retry_after(resp),
@@ -1090,8 +1102,13 @@ fn classify_status(
     }
 }
 
-fn resolve_url(settings: &FetchSettings, source: &Source) -> Result<String, DlError> {
-    let url = match source {
+struct Resolved {
+    url: String,
+    redirected: bool,
+}
+
+fn resolver_url(settings: &FetchSettings, source: &Source) -> String {
+    match source {
         Source::LeadDbs { id } => format!("{}?id={id}", settings.leaddbs_release_url),
         Source::Dataverse { file_id } => format!(
             "{}/api/access/datafile/{file_id}",
@@ -1101,23 +1118,35 @@ fn resolve_url(settings: &FetchSettings, source: &Source) -> Result<String, DlEr
             "{}/{file_id}",
             settings.figshare_base_url.trim_end_matches('/')
         ),
-    };
-    let resp = download_agent_with(0, &style(settings))
-        .get(&url)
-        .header("Accept-Encoding", "identity")
-        .call()
-        .map_err(|e| net_err(&e, &url))?;
+    }
+}
+
+fn resolve_url(settings: &FetchSettings, source: &Source) -> Result<Resolved, DlError> {
+    let url = resolver_url(settings, source);
+    let resp = call_direct_fallback(&url, |_| {
+        download_agent_with(&url, 0, &style(settings))
+            .get(&url)
+            .header("Accept-Encoding", "identity")
+            .call()
+    })
+    .map_err(|e| net_err(&e, &url))?;
     let status = resp.status().as_u16();
-    if let Some(err) = classify_status(status, &resp, &url) {
+    if let Some(err) = classify_status(status, &resp, &url, false) {
         return Err(err);
     }
     if (300..400).contains(&status) {
         let loc = header(&resp, "location").ok_or_else(|| {
             DlError::Fatal(host_err(format!("{url} redirected without a Location")))
         })?;
-        return absolute_location(&url, &loc);
+        return Ok(Resolved {
+            url: absolute_location(&url, &loc)?,
+            redirected: true,
+        });
     }
-    Ok(url)
+    Ok(Resolved {
+        url,
+        redirected: false,
+    })
 }
 
 struct Job<'a> {
@@ -1208,15 +1237,18 @@ fn changed(file: &ConnectomeFile, what: &str) -> DlError {
 fn attempt(
     job: &mut Job<'_>,
     file: &ConnectomeFile,
-    url: &str,
+    target: &Resolved,
     part: &Path,
     meta: &Path,
+    restarted: &mut bool,
 ) -> Result<Digests, DlError> {
+    let url = target.url.as_str();
     let mut hashers = Hashers::new(file.source_digest);
     let mut existing = std::fs::metadata(part).map_or(0, |m| m.len());
     if existing > file.bytes {
         remove_part(part, meta);
         existing = 0;
+        *restarted = true;
     }
     if existing > 0 {
         hash_existing(part, &mut hashers, job.cancel)?;
@@ -1224,21 +1256,26 @@ fn attempt(
             return Ok(hashers.finish());
         }
     }
-    let agent = download_agent_with(file.bytes, &style(job.settings));
-    let mut req = agent.get(url).header("Accept-Encoding", "identity");
-    if existing > 0 {
-        req = req.header("Range", format!("bytes={existing}-"));
-        if let Some(v) = sidecar_validator(meta) {
-            req = req.header("If-Range", v);
+    let validator = sidecar_validator(meta);
+    let resp = call_direct_fallback(url, |_| {
+        let agent = download_agent_with(url, file.bytes, &style(job.settings));
+        let mut req = agent.get(url).header("Accept-Encoding", "identity");
+        if existing > 0 {
+            req = req.header("Range", format!("bytes={existing}-"));
+            if let Some(v) = &validator {
+                req = req.header("If-Range", v);
+            }
         }
-    }
-    let resp = req.call().map_err(|e| net_err(&e, url))?;
+        req.call()
+    })
+    .map_err(|e| net_err(&e, url))?;
     let status = resp.status().as_u16();
     if status == 416 {
         remove_part(part, meta);
+        *restarted = true;
         return Err(DlError::Restart);
     }
-    if let Some(err) = classify_status(status, &resp, url) {
+    if let Some(err) = classify_status(status, &resp, url, target.redirected) {
         return Err(err);
     }
     if status != 200 && status != 206 {
@@ -1263,6 +1300,7 @@ fn attempt(
     if status == 200 {
         if existing > 0 {
             existing = 0;
+            *restarted = true;
             hashers = Hashers::new(file.source_digest);
         }
         if let Some(len) = resp.body().content_length() {
@@ -1386,24 +1424,53 @@ fn fetch_file(job: &mut Job<'_>, file: &ConnectomeFile, dir: &Path) -> Res<FileR
     std::fs::create_dir_all(dir).map_err(|e| io_fail("cannot create the partial folder", &e))?;
     let part = dir.join(format!("{}.part", file.file_name));
     let meta = dir.join(format!("{}.part.json", file.file_name));
-    let mut url: Option<String> = None;
+    let mut url: Option<Resolved> = None;
     let mut retries = 0usize;
     let mut restarts = 0usize;
     let mut re_resolved = false;
+    let mut attempts = 0usize;
+    let mut progress_mark = part_len(&part);
     loop {
         if is_cancelled(job.cancel) {
             return Err(ConnectomeError::cancelled());
         }
+        let mut restarted = false;
         let step = match &url {
-            Some(u) => attempt(job, file, u, &part, &meta),
+            Some(target) => {
+                attempts += 1;
+                attempt(job, file, target, &part, &meta, &mut restarted)
+            }
             None => match resolve_url(job.settings, &file.source) {
-                Ok(u) => {
-                    url = Some(u);
+                Ok(r) => {
+                    url = Some(r);
                     continue;
                 }
                 Err(e) => Err(e),
             },
         };
+        let size = part_len(&part);
+        if restarted {
+            progress_mark = size;
+        } else if size >= progress_mark.saturating_add(job.settings.progress_reset_bytes.max(1)) {
+            progress_mark = size;
+            retries = 0;
+            re_resolved = false;
+        }
+        let host = || {
+            url.as_ref().map_or_else(
+                || host_of(&resolver_url(job.settings, &file.source)).to_owned(),
+                |r| host_of(&r.url).to_owned(),
+            )
+        };
+        if step.is_err() && attempts >= job.settings.max_attempts_per_file.max(1) {
+            if let Err(DlError::Retryable { message, .. } | DlError::Gone(message)) = &step {
+                return Err(host_err(format!(
+                    "giving up on {} after {attempts} attempts at {}: {message}",
+                    file.file_name,
+                    host()
+                )));
+            }
+        }
         match step {
             Ok(d) => {
                 (job.on_event)(ConnectomeEvent::Verifying);
@@ -1429,11 +1496,7 @@ fn fetch_file(job: &mut Job<'_>, file: &ConnectomeFile, dir: &Path) -> Res<FileR
                 retry_after,
             }) => {
                 let Some(base) = job.settings.retry_delays.get(retries) else {
-                    let host = url.as_deref().map_or_else(
-                        || host_of(&job.settings.leaddbs_release_url).to_owned(),
-                        |u| host_of(u).to_owned(),
-                    );
-                    return Err(host_err(format!("cannot reach {host}: {message}")));
+                    return Err(host_err(format!("cannot reach {}: {message}", host())));
                 };
                 let wait = (*base)
                     .max(retry_after.unwrap_or_default())
@@ -1448,6 +1511,10 @@ fn fetch_file(job: &mut Job<'_>, file: &ConnectomeFile, dir: &Path) -> Res<FileR
             }
         }
     }
+}
+
+fn part_len(part: &Path) -> u64 {
+    std::fs::metadata(part).map_or(0, |m| m.len())
 }
 
 fn verify_file(file: &ConnectomeFile, part: &Path, meta: &Path, d: &Digests) -> Res<FileRecord> {
@@ -2301,13 +2368,14 @@ pub fn probe_remote(entry: &ConnectomeEntry, settings: &FetchSettings) -> Res<Ve
                 "{}/api/datasets/:persistentId/?persistentId={GSP_DOI}",
                 settings.dataverse_base_url.trim_end_matches('/')
             );
-            let agent = download_agent_with(0, &style(settings));
-            let mut resp = agent
-                .get(&url)
-                .call()
-                .map_err(|e| to_err(net_err(&e, &url)))?;
+            let mut resp = call_direct_fallback(&url, |_| {
+                download_agent_with(&url, 0, &style(settings))
+                    .get(&url)
+                    .call()
+            })
+            .map_err(|e| to_err(net_err(&e, &url)))?;
             let status = resp.status().as_u16();
-            if let Some(err) = classify_status(status, &resp, &url) {
+            if let Some(err) = classify_status(status, &resp, &url, false) {
                 return Err(to_err(err));
             }
             let text = resp
@@ -2319,14 +2387,16 @@ pub fn probe_remote(entry: &ConnectomeEntry, settings: &FetchSettings) -> Res<Ve
             Ok(compare_dataverse_metadata(entry, &meta))
         }
         Source::LeadDbs { .. } | Source::Figshare { .. } => {
-            let resolved = resolve_url(settings, &first.source).map_err(to_err)?;
-            let agent = download_agent_with(0, &style(settings));
-            let resp = agent
-                .head(&resolved)
-                .call()
-                .map_err(|e| to_err(net_err(&e, &resolved)))?;
+            let target = resolve_url(settings, &first.source).map_err(to_err)?;
+            let resolved = target.url;
+            let resp = call_direct_fallback(&resolved, |_| {
+                download_agent_with(&resolved, 0, &style(settings))
+                    .head(&resolved)
+                    .call()
+            })
+            .map_err(|e| to_err(net_err(&e, &resolved)))?;
             let status = resp.status().as_u16();
-            if let Some(err) = classify_status(status, &resp, &resolved) {
+            if let Some(err) = classify_status(status, &resp, &resolved, target.redirected) {
                 return Err(to_err(err));
             }
             let bytes = header(&resp, "content-length").and_then(|v| v.parse().ok());
