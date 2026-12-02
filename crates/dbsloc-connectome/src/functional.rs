@@ -31,30 +31,54 @@ pub(crate) fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OneOrMany<T> {
-    One(T),
-    Many(Vec<T>),
-}
-
-fn de_one_or_many<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+/// Reads a JSON array, or a single value as a one-element list: MATLAB's `jsonencode` writes a
+/// one-element vector as a bare number and a one-element struct array as a single object.
+fn one_or_many<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    match OneOrMany::<T>::deserialize(deserializer)? {
-        OneOrMany::One(v) => Ok(vec![v]),
-        OneOrMany::Many(vs) => Ok(vs),
+    use serde::de::{self, value::MapAccessDeserializer, IntoDeserializer, MapAccess, SeqAccess};
+    struct OneOrMany<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for OneOrMany<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a value or an array of values")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<T>, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(item) = seq.next_element()? {
+                out.push(item);
+            }
+            Ok(out)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Vec<T>, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map)).map(|one| vec![one])
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Vec<T>, E> {
+            T::deserialize(v.into_deserializer()).map(|one| vec![one])
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Vec<T>, E> {
+            T::deserialize(v.into_deserializer()).map(|one| vec![one])
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Vec<T>, E> {
+            T::deserialize(v.into_deserializer()).map(|one| vec![one])
+        }
+        fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Vec<T>, E> {
+            T::deserialize(v.into_deserializer()).map(|one| vec![one])
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Vec<T>, E> {
+            T::deserialize(v.into_deserializer()).map(|one| vec![one])
+        }
     }
+    deserializer.deserialize_any(OneOrMany(std::marker::PhantomData))
 }
 
-/// A named subset: 1-based indices into the connectome's subjects.
+/// A named subset: 1-based indices into the connectome's subjects (`"subs": 1` reads as `[1]`).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Subset {
     pub name: String,
-    // MATLAB's jsonencode emits a single-element vector as a scalar number (e.g. GSP 1000 v2 "First Subject").
-    #[serde(default, deserialize_with = "de_one_or_many")]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub subs: Vec<usize>,
 }
 
@@ -66,7 +90,7 @@ struct InfoJson {
     tag: String,
     #[serde(default, rename = "type")]
     kind: Option<String>,
-    #[serde(default, deserialize_with = "de_one_or_many")]
+    #[serde(default, deserialize_with = "one_or_many")]
     subsets: Vec<Subset>,
     #[serde(default)]
     citation: Option<serde_json::Value>,
@@ -519,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn scalar_subs_and_single_subset_object_parse() {
+    fn scalar_subs_reads_as_one_subject() {
         let d = fixture(
             br#"{"name":"GSP 1000 v2","tag":"GSP1000v2","type":"fMRI_timecourses","subsets":[{"name":"Full Set","subs":[1,2]},{"name":"First Subject","subs":1}]}"#,
         );
@@ -527,22 +551,51 @@ mod tests {
         assert_eq!(c.subsets[0].subs, vec![1, 2]);
         assert_eq!(c.subsets[1].subs, vec![1]);
         assert_eq!(c.runs_of_subset("First Subject").unwrap(), vec![0, 1]);
+    }
 
-        let d_single = fixture(
-            br#"{"name":"Single","tag":"SGL","type":"fMRI_timecourses","subsets":{"name":"First Subject","subs":1}}"#,
+    #[test]
+    fn single_subset_object_reads_as_one_subset() {
+        let d = fixture(
+            br#"{"name":"S","tag":"S","type":"fMRI_timecourses","subsets":{"name":"First Subject","subs":1}}"#,
         );
-        let c_single = FunctionalConnectome::open(d_single.path()).unwrap();
-        assert_eq!(c_single.subsets.len(), 1);
-        assert_eq!(c_single.subsets[0].subs, vec![1]);
+        let c = FunctionalConnectome::open(d.path()).unwrap();
+        assert_eq!(
+            c.subsets,
+            vec![Subset {
+                name: "First Subject".into(),
+                subs: vec![1]
+            }]
+        );
+        assert_eq!(c.runs_of_subset("First Subject").unwrap(), vec![0, 1]);
+    }
 
-        let d_bad_range = fixture(br#"{"name":"F","subsets":[{"name":"x","subs":3}]}"#);
-        assert!(FunctionalConnectome::open(d_bad_range.path()).is_err());
-
-        let d_bad_zero = fixture(br#"{"name":"F","subsets":[{"name":"x","subs":0}]}"#);
-        assert!(FunctionalConnectome::open(d_bad_zero.path()).is_err());
-
-        let d_bad_type = fixture(br#"{"name":"F","subsets":[{"name":"x","subs":"1"}]}"#);
-        assert!(FunctionalConnectome::open(d_bad_type.path()).is_err());
+    #[test]
+    fn bad_scalar_subs_and_subsets_are_format_errors() {
+        for (subsets, needle) in [
+            (r#"[{"name":"x","subs":3}]"#, "lists subject 3"),
+            (r#"[{"name":"x","subs":0}]"#, "lists subject 0"),
+            (r#"[{"name":"x","subs":"1"}]"#, "invalid type: string"),
+            (r#"[{"name":"x","subs":-1}]"#, "invalid value"),
+            (
+                r#"[{"name":"x","subs":1.5}]"#,
+                "invalid type: floating point",
+            ),
+            (r#"[{"name":"x","subs":[1,"2"]}]"#, "invalid type: string"),
+            (r#"{"subs":1}"#, "missing field `name`"),
+            (r#"7"#, "invalid type: integer"),
+            (r#"[{"name":"x","subs":null}]"#, "invalid type: null"),
+            (r#"null"#, "invalid type: null"),
+            (
+                r#"[{"name":"x","subs":[1,"2"]},{"name":"y","subs":[1]}]"#,
+                "line 1 column 48",
+            ),
+        ] {
+            let d = fixture(format!(r#"{{"name":"F","subsets":{subsets}}}"#).as_bytes());
+            match FunctionalConnectome::open(d.path()) {
+                Err(Error::Format(m)) => assert!(m.contains(needle), "{subsets}: {m}"),
+                other => panic!("{subsets}: {other:?}"),
+            }
+        }
     }
 
     #[test]
