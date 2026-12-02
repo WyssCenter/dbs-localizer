@@ -978,10 +978,6 @@ fn breakable_text(ui: &egui::Ui, text: &str) -> egui::text::LayoutJob {
     job
 }
 
-fn ctrl_panel_max_width(available_width: f32, unit: f32) -> f32 {
-    (available_width * 0.45).max(unit * 10.0)
-}
-
 fn fitted_slider(ui: &mut egui::Ui, slider: egui::Slider, widest_value: &str) -> egui::Response {
     let em = ui.text_style_height(&egui::TextStyle::Body);
     let font = ui.style().drag_value_text_style.resolve(ui.style());
@@ -5220,12 +5216,9 @@ impl eframe::App for Scene3DEframeApp {
         let slice_before = (sh.sagittal_i, sh.coronal_j, sh.axial_k);
         let world_before = sh.slice_world;
         let mut backdrop_pick: Option<BackdropPick> = None;
-        let min_panel = unit * 10.0;
-        let max_panel = ctrl_panel_max_width(ui.available_width(), unit);
         egui::Panel::right("ctrl_v3")
-            .default_size((unit * 15.0).min(max_panel))
-            .min_size(min_panel)
-            .max_size(max_panel)
+            .default_size(unit * 15.0)
+            .min_size(unit * 10.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -8258,60 +8251,6 @@ mod panel_width_tests {
             central_widths[7] >= 400.0,
             "central 3D viewport squeezed to {} px: {central_widths:?}",
             central_widths[7]
-        );
-    }
-
-    #[test]
-    fn ctrl_panel_max_width_clamps_oversized_panel_and_preserves_viewport() {
-        let ctx = egui::Context::default();
-        let mut central_width = 0.0_f32;
-        let mut panel_width = 0.0_f32;
-        for frame in 0..3 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(800.0, 600.0),
-                )),
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| {
-                let unit = ui.text_style_height(&egui::TextStyle::Body);
-                let min_panel = unit * 10.0;
-                let max_panel = ctrl_panel_max_width(ui.available_width(), unit);
-                let mut panel = egui::Panel::right("panel_max_cap_test")
-                    .default_size(if frame == 0 {
-                        760.0
-                    } else {
-                        (unit * 15.0).min(max_panel)
-                    })
-                    .min_size(min_panel);
-                if frame > 0 {
-                    panel = panel.max_size(max_panel);
-                }
-                panel.show(ui, |ui| {
-                    ui.label("controls");
-                });
-                egui::CentralPanel::default().show(ui, |ui| {
-                    central_width = ui.available_width();
-                });
-            })
-            .textures_delta
-            .clear();
-            panel_width = egui::containers::panel::PanelState::load(
-                &ctx,
-                egui::Id::new("panel_max_cap_test"),
-            )
-            .expect("panel state stored")
-            .outer_rect
-            .width();
-        }
-        assert!(
-            panel_width <= 800.0 * 0.45 + 1.0,
-            "panel width {panel_width} exceeded 45% cap"
-        );
-        assert!(
-            central_width >= 800.0 * 0.50,
-            "central 3D viewport width {central_width} was not preserved"
         );
     }
 }
