@@ -35,6 +35,7 @@ jobs:
       pull-requests: read
     outputs:
       code: ${{ steps.check.outputs.code }}
+      fastwarp: ${{ steps.check.outputs.fastwarp }}
     steps:
       - id: check
         env:
@@ -43,12 +44,17 @@ jobs:
           CHANGED: ${{ github.event.pull_request.changed_files }}
         run: |
           code=true
+          fastwarp=true
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$CHANGED" -le 3000 ]; then
+            if hits=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty) | select(test("\\Afastwarp/|\\Arust-toolchain\\.toml\\z|\\A\\.cargo/|\\A\\.config/|\\A\\.github/workflows/check\\.yml\\z|\\Aresources/atlases/leaddbs/"))') && [ -z "$hits" ]; then
+              fastwarp=false
+            fi
             if other=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty) | select(test("\\.md\\z|\\Adocs/|\\Aspecs/|\\A\\.claude/|\\A\\.vscode/|\\ALICENSE\\z|\\ANOTICE\\z") | not)') && [ -z "$other" ]; then
               code=false
             fi
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "fastwarp=$fastwarp" >> "$GITHUB_OUTPUT"
 
   python:
     name: Python lint and tests
@@ -114,13 +120,13 @@ jobs:
           cargo clippy --locked -p dbsloc-viz --all-targets --features checkreg-viewer -- -D warnings
           cargo clippy --locked -p dbsloc-viz --all-targets --features scene-viewer -- -D warnings
 
-  rust-tests:
-    name: Rust unit tests
-    needs: [changes, python, rust-lint]
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && needs.python.result == 'success' && needs.rust-lint.result == 'success' }}
+  rust-tests-workspace:
+    name: Rust tests (workspace)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
+    env: &rust-test-env
       DBSLOC_SKIP_EXT_BIN_PREREQ: "1"
       WGPU_FORCE_FALLBACK_ADAPTER: "1"
       DBSLOC_GPU_REQUIRE_ADAPTER: "1"
@@ -128,7 +134,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
-      - name: Free disk space
+      - &free-disk
+        name: Free disk space
         run: sudo nohup rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
@@ -139,18 +146,45 @@ jobs:
         with:
           shared-key: dev-test
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - &nextest
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest
 
-      - name: Install Mesa Vulkan software driver (lavapipe)
+      - &lavapipe
+        name: Install Mesa Vulkan software driver (lavapipe)
         run: |
           sudo apt-get update
           sudo apt-get install -y mesa-vulkan-drivers
 
       - name: Cargo test
         run: cargo nextest run --locked --workspace --profile ci
+
+  rust-tests-no-pacer:
+    name: Rust tests without PaCER
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: *rust-test-env
+    steps:
+      - *free-disk
+
+      - uses: actions/checkout@v7
+
+      - run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: dev-test-no-pacer
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - *nextest
+
+      - *lavapipe
 
       - name: Cargo test without PaCER (GPL-3.0-only build)
         shell: bash
@@ -163,7 +197,49 @@ jobs:
           cargo nextest run --locked --no-default-features --profile ci -p dbsloc-cli --test cli_run_options
           cargo nextest run --locked --no-default-features --profile ci -p dbsloc-server --test runs_api
 
+  rust-tests-fastwarp:
+    name: Rust tests (fastwarp)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && needs.changes.outputs.fastwarp != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env: *rust-test-env
+    steps:
+      - *free-disk
+
+      - uses: actions/checkout@v7
+
+      - run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: dev-test-fastwarp
+          workspaces: fastwarp -> ../target
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - *nextest
+
+      - *lavapipe
+
       - name: Cargo test fastwarp
         env:
           DBSLOC_ATLAS_INDEX_MAT: "${{ github.workspace }}/resources/atlases/leaddbs/DISTAL Minimal (Ewert 2017)/atlas_index.mat"
         run: cargo nextest run --locked --manifest-path fastwarp/Cargo.toml --target-dir target --workspace --exclude fastwarp-py --features fastwarp-gpu/dev-tools --profile ci
+
+  rust-tests:
+    name: Rust unit tests
+    needs: [changes, rust-tests-workspace, rust-tests-no-pacer, rust-tests-fastwarp]
+    if: ${{ always() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - env:
+          WORKSPACE: ${{ needs.rust-tests-workspace.result }}
+          NO_PACER: ${{ needs.rust-tests-no-pacer.result }}
+          FASTWARP: ${{ needs.rust-tests-fastwarp.result }}
+          FASTWARP_WANTED: ${{ needs.changes.outputs.fastwarp != 'false' }}
+        run: |
+          echo "workspace=$WORKSPACE no-pacer=$NO_PACER fastwarp=$FASTWARP (wanted: $FASTWARP_WANTED)"
+          [ "$WORKSPACE" = success ] && [ "$NO_PACER" = success ] || exit 1
+          if [ "$FASTWARP_WANTED" = true ]; then [ "$FASTWARP" = success ] || exit 1; else [ "$FASTWARP" = skipped ] || exit 1; fi
