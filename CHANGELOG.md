@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Functional connectomes whose `dataset_info.json` encodes a single-subject subset as a bare integer (`"subs": 1`, as MATLAB's `jsonencode` writes for GSP 1000 v2's *First Subject*) or a single subset as an object now open instead of failing with `E_CONN_FORMAT`.
+
 ## [0.2.0] - 2026-11-16
 
 ### Added
