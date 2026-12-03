@@ -13,10 +13,10 @@ Map **coregistered** anatomy from **anchor native** space to **template space** 
 
 | Name | What |
 |------|------|
-| **ants_scrf** (prefs) | Extra **ANTs SyN** stage with **subcortical mask** *inside* the same `antsRegistration` run — Schoenecker-style **refine-in-template** |
-| **SCRF / brain shift GUI** | **Post vs pre** refined **linear** in native space — **`06` / brainshift spec**; runs **after** norm in orchestration if enabled |
+| **ants_scrf** (prefs) | Extra **ANTs SyN** stage with **subcortical mask** *inside* the same `antsRegistration` run — Schoenecker-style **refine-in-template** (design: `specs/18` §12) |
+| **SCRF / brain shift GUI** | **Post vs pre** refined **linear** in native space — **`specs/18_brainshift.md`**; runs **after** norm in orchestration if enabled |
 
-This doc: **template warp + apply volumes**. **Brain shift GUI** = separate subsection pointer only.
+This doc: **template warp + apply volumes**. **Brain shift correction** = `specs/18`; the `ants_scrf` design is in `specs/18` §12 until it is scheduled here.
 
 ---
 
@@ -32,6 +32,7 @@ This doc: **template warp + apply volumes**. **Brain shift GUI** = separate subs
   - FNIRT: **`fnirt` + .nii/.gz**  
   - Schönecker 3-step affine: **`ants.mat`**
 - `norm.log.method` JSON, optional diary.
+- Manual refinement (*Refine normalization*, `specs/19`, draft 2026-12-03, not implemented): when a refinement is applied, the composites under the `01` §7a names hold the refined chains (the correction is one extra element), the automatic composites are kept as `desc-automatic` copies and the normalized images are re-applied through the refined chain (`19` §5); the dense Lead-DBS `desc-ants.nii.gz` pair is written only by `dbsloc norm export-leaddbs` (`19` §10.2).
 - If post-op **CT** → **tonemap** norm pass (not implemented).
 
 ---
@@ -107,7 +108,7 @@ Every catalogue entry except the shipped one is fetched on demand by one Rust im
 2. **Affine** — same.  
 3. **SyN** — whole brain, masks from `mask_fixed` / `mask_anatomy` if present, else `NULL` or brainmask if skull-stripped.  
 4. **Optional slab SyN** — if **slab** FOV detected (voxel support heuristic vs anchor).  
-5. **Optional `ants_scrf` SyN** — fixed mask = template **subcortical second-step** mask, moving mask from slab or NULL.
+5. **Optional `ants_scrf` SyN** — fixed mask = template **subcortical second-step** mask, moving mask from slab or NULL. Lead-DBS schedule and our design: `specs/18` §12.
 
 **Multispectral:** template–moving **pairs** with weights (default 1.25 per structural channel); optional **FA** half-weight; optional **segmentation** channels weight **20** and use **stricter** metric in builder. **Wyss DBS Localizer** implements T1w + T2w only, in the SyN stage only, weight 0.5 each (§5.2, the cohort-validated recipe); FA and segmentation channels are not implemented.
 
@@ -228,6 +229,8 @@ item 3.16), so it is not usable as configured. `--norm-method` now accepts `ants
 
 An approved `normalize` lock skips the stage only while the outputs on disk were made as this run asks. The normalization method log (one per subject; it records the template) is compared field by field, in this order, and the first difference logs `dbsloc: note: normalize: <why>; the stage runs` and normalizes: `method` (`the approved outputs were made with <method>, this run asks for ants_syn`; no record counts as `ants_syn`, and any recorded method other than `ants_syn` re-runs); `norm_isotropic_mm` (`the approved outputs were made on a 1.5 mm grid, this run asks for a 1.0 mm grid`; `null` = `the full template grid`; compared as numbers within 1e-6 mm; only when the grid was chosen explicitly, `NormGrid::Mm` / `Full`: with the default `NormGrid::Template` the recorded grid is never a reason to re-run, §5.4 Locks); `template[0]`, the absolute T1 template path, against the requested template compared as `absolute()` paths (`… made for the template <path>, this run asks for <path>`); `template_space` against the space of the requested template, only when the record has the key (`… made in the template space <a>, this run asks for <b>`); the channel mode, from `channels` against what `plan_norm_channels` would pick now (`… made from T1w + T2w, this run asks for the anchor image only` and the reverse); and, when both are multispectral, `template[1]` against the T2 template (`… made with the T2 template <path>, this run asks for <path>`). **Records made before a key existed keep their approved outputs:** a record without `norm_isotropic_mm`, `template`, `template_space` or `channels` (or without any record at all) is never a reason to re-run for that field. This holds with and without `--fingerprint-locks`; with it, the input fingerprint of §5.2 step 7 applies as well. Downstream stages see the new outputs through their own fingerprints (`00` §6). The backend rule of §5.4 is part of the same check. Tests: `stage_impl::tests::approved_ants_outputs_match_only_an_ants_request`, `stage_impl::tests::approved_normalize_reruns_when_the_record_was_made_by_another_method`, `stage_impl::tests::approved_outputs_follow_the_registration_grid` / `_the_template` / `_the_multispectral_mode_and_t2_template` / `_with_a_legacy_record_are_kept` / `_without_any_record_are_kept`, `driver_tests::approved_normalize_reruns_when_the_method_changes`.
 
+**Refinement (planned, `specs/19` §7.2–§7.3).** The `refinement` block of the method log is not part of this matching (the method stays `ants_syn`): an approved `normalize` with an applied refinement stays skippable. A `normalize` that runs (for any reason, `overwrite_approved` included) while a refinement is applied fits the stored landmarks again on its new automatic composites inside its staged set and withdraws the approval of the `refine` stage for re-review; it never discards the refinement. After `dbsloc norm export-leaddbs` the log's `method` holds the Lead-DBS name and ours is kept as `dbsloc_method`; this check reads `dbsloc_method` first when present (`19` §10.2).
+
 ## 6. FSL FNIRT (contract)
 
 - **FLIRT** pre-align moving→template; keep affines; delete flirt-reslice intermediate.  
@@ -279,7 +282,7 @@ Not implemented: there is no `apply` method (`--norm-method` accepts `ants_syn` 
 - **Transform path:** `forward_base + suffix` where suffix = `ants.nii.gz` **or** `ants.mat` if method is affine-only (string contains `affine` / three-step).  
 - **Interpolate:** high-quality for structural forward; `GenericLabel` for inverse (reference defaults).
 
-**Post-op** volumes: if **brain shift** `scrf` exists, **bake** affine into a **temp** copy of post-op before warping (order: scrf then norm).
+**Post-op** volumes: if **brain shift** `scrf` exists, **bake** affine into a **temp** copy of post-op before warping (order: scrf then norm). That is Lead-DBS's behaviour; this program does **not** bake: corrected post-op images carry `rec-brainshift` and are written by the `brainshift` stage (`specs/18` §7.1, D6).
 
 **Missing input file:** log skip line, do not fail whole batch (reference behaviour) — or **stricter** in Wyss DBS Localizer — **config**.
 
@@ -327,7 +330,7 @@ Not implemented: there is no `apply` method (`--norm-method` accepts `ants_syn` 
 
 - [ ] Round-trip: native point → `forward` → `inverse` → native within **ε mm** (config, e.g. 0.5) on BIDS-like fixture.  
 - [ ] `ants_syn`: produces valid nii.gz or mat + JSON.  
-- Not implemented: other methods, `ants_scrf` on vs off (§5.1 lists it as part of the design), apply-only (§10).
+- Not implemented: other methods, `ants_scrf` on vs off (§5.1 lists it as part of the design; `specs/18` §12), apply-only (§10).
 
 ---
 

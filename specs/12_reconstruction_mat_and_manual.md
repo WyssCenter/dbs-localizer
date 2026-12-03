@@ -137,7 +137,7 @@ The flag also changes the manual view (Part 2 §11.1): 0 resets the roll to ante
 | `mni["k"].*` | `mni.*{k}` / `mni.markers(k)` | `trajvector{k}` included. Our `x`/`y` already follow §4 (same azimuth rule). |
 | `mni["k"].coords_mm_warped` | — | Not representable. `mni.coords_mm` = our marker-derived `coords_mm`. This equals Lead-DBS for non-corrected files and is what Lead Group recomputes anyway. |
 | `reference` | `mni` (see rule) | Lead-DBS's `mni` must be in **its** template space (default `MNI152NLin2009bAsym`). If `meta.template_space` differs: export `reference` as `mni`, or refuse when there is no `reference` block. |
-| `scrf` | `scrf` | We write none (brain-shift is a stub): omit the field. **Never** write `scrf` = `native`, because Lead-DBS would prefer it. |
+| `scrf` | `scrf` | We write none (brain-shift is a stub; target `specs/18` §7.2): omit the field. **Never** write `scrf` = `native`, because Lead-DBS would prefer it. |
 | `acpc` | `acpc` | Omit (optional; readers return NaN). |
 | `meta.orientation[k].roll_deg` | encoded in `y` only | Lead-DBS's displayed rotation = signed horizontal angle from anterior to `y − head`, positive toward −x (Part 2 §11.5). |
 | `meta.reconstruct`, `meta.manual_correction` (except as above) | — | Not representable. |

@@ -112,6 +112,16 @@ Contribute a change back: make it in a commit that touches only `fastwarp/`. Not
 git subtree push --prefix=fastwarp fastwarp <branch>
 ```
 
+**Upstream first (2026-12-03).** A change to the engine that the application needs goes into the upstream repository first: a pull request there with its own tests, documentation and changelog entry, then `git subtree pull` here, naming the upstream commit or tag in the pull commit's message. Check upstream `main` before planning engine work: the subtree can lag behind it, and the feature may already exist. A spec that needs engine work names the upstream pull request or version it depends on.
+
+Editing `fastwarp/` directly is the exception, for a fix that blocks this repository and cannot wait for an upstream release. Then: commit it alone (rules above), push it upstream as a pull request the same day, and add a row to the table below. A subtree pull that brings the change back removes the row. Uncommitted edits under `fastwarp/` are never left behind; a session that finds some compares them with upstream `main` (an edit already upstream is dropped and arrives with the next pull) and reports the rest to the owner instead of committing it.
+
+Local changes not yet upstream:
+
+| Date | Commit here | Upstream pull request | What |
+| ---- | ----------- | --------------------- | ---- |
+| — | — | — | none |
+
 Run the engine's own checks from the repository root (the shared `--target-dir` reuses the root build cache):
 
 ```

@@ -255,7 +255,7 @@ The algorithm is specified in `10` (Husch et al. 2017). This section is the inte
 | `native` | native sides; absent on the template path |
 | `props` | per side in the file: `{elmodel, manually_corrected}` |
 | `meta` | §8.4 |
-| `scrf` | optional brain-shift-corrected native sides (Lead-DBS); read by the VAT stage (`07`) and converted by §8.8, never written by this program |
+| `scrf` | optional brain-shift-corrected native sides (Lead-DBS); read by the VAT stage (`07`) and converted by §8.8, not yet written by this program (target: `specs/18` §7.2) |
 | `acpc` | optional (Lead-DBS); passed through by the Python reader, never written |
 
 ### 8.3 Side keys and hemispheres (normative)
@@ -334,6 +334,8 @@ A successful run (`stage_impl.rs`, `fn finish_reconstruction`, `fn write_reconst
 ## 9a. Manual correction (normative, 2026-10-14)
 
 An expert may move a lead and set its roll after any reconstruction. The model is the one of the Lead-DBS correction tool: the user edits only the **head** (distal) and **tail** (proximal) markers and the **roll** of one side; contacts, trajectory and ring-plane markers are always rebuilt from the electrode model (§5), never edited one by one. Code: `crates/dbsloc-pipeline/src/manual_correction.rs`.
+
+**Refined normalization (planned, `specs/19` §8, draft 2026-12-03).** When a refinement of the normalization is saved, re-applied, reverted or applied by `dbsloc norm refine` while a reconstruction file exists, the reconstruction is remapped instead of invalidated: the native CT path recomputes its template block from `native` (or `scrf`) through the new inverse chain; the template path moves every template point `y` to `I_new(F_old(y))` and re-reads the roll from the moved markers. Manual corrections, reviews and acceptances are kept, the input fingerprints are refreshed, `meta.normalization_refinement` is written and the `.mat` twin (`12`) is rewritten; a remap failure invalidates `reconstruct` instead.
 
 **Entry points.**
 

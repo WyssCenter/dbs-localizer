@@ -66,7 +66,7 @@ the `sub-` prefix. The options, grouped as `dbsloc run --help` groups them:
 | Group | Options |
 | --- | --- |
 | Batch | `--all-subjects`, `--subjects-file <txt>`, `--continue-on-error` (the default), `--stop-on-first-failure`, `--defer-review` (implies `--headless`) |
-| Stages | `--stages <names>`, `--no-normalize`, `--no-coreg` (drops `precoreg` and `coreg`), `--no-brainshift`, `--no-reconstruct`, `--no-orientation`, `--no-vat`, `--no-visualize`, `--no-index` (find the scans by scanning the `anat/` folders, ignoring `rawimages.json`) |
+| Stages | `--stages <names>`, `--no-normalize`, `--no-coreg` (drops `precoreg` and `coreg`), `--no-brainshift` (planned in `specs/18_brainshift.md` §10: replaced by `--brainshift`, the step then off by default), `--no-reconstruct`, `--no-orientation`, `--no-vat`, `--no-visualize`, `--no-index` (find the scans by scanning the `anat/` folders, ignoring `rawimages.json`) |
 | Reconstruction | `--el-model <name>`, `--recon-method auto\|trac_core\|trac_core_native\|pacer`, `--recon-bright-metal`, `--postop-modality auto\|ct\|mri` |
 | Execution | `--plan`, `--headless`, `--no-checkreg`, `--no-scene3d` |
 | Locks | `--overwrite-approved`, `--fingerprint-locks` |
