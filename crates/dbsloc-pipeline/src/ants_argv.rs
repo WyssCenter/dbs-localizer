@@ -198,6 +198,51 @@ pub fn build_ants_precoreg_argv(
 
 pub const MULTISPECTRAL_CC_WEIGHT: &str = "0.5";
 
+/// The voxel size (mm) of the template Lead-DBS's refine schedule is written for.
+pub const SCRF_REFERENCE_VOXEL_MM: f64 = 0.5;
+const SCRF_REFERENCE_SHRINK: [u32; 4] = [4, 4, 2, 1];
+const SCRF_REFERENCE_SIGMAS_VOX: [f64; 4] = [2.0, 2.0, 1.0, 1.0];
+
+/// The subcortical refine SyN stage of `ants_scrf` (`specs/04` §5.2a) for `channels` channels on
+/// a registration grid of `voxel_mm` voxels: the transform, metrics and weights of the main SyN
+/// stage with Lead-DBS's refine schedule `[200x50x10x0,1e-6,7]`, `4x4x2x1`, `2x2x1x1vox` on its
+/// 0.5 mm template, kept in millimetres (level voxels 2, 2, 1, 0.5 mm; sigmas 1, 1, 0.5, 0.5 mm):
+/// shrink factors rounded to whole numbers of at least 1 with the last level always 1, sigmas in
+/// voxels of `voxel_mm`. On a 1 mm grid: `2x2x1x1`, `1x1x0.5x0.5vox`. The mask is the caller's
+/// to set.
+pub fn scrf_syn_recipe(channels: usize, voxel_mm: f64) -> fastwarp_reg::recipe::SynRecipe {
+    let voxel = if voxel_mm.is_finite() && voxel_mm > 0.0 {
+        voxel_mm
+    } else {
+        SCRF_REFERENCE_VOXEL_MM
+    };
+    let ratio = SCRF_REFERENCE_VOXEL_MM / voxel;
+    let last = SCRF_REFERENCE_SHRINK.len() - 1;
+    let shrink_factors = SCRF_REFERENCE_SHRINK
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            if i == last {
+                1
+            } else {
+                ((f64::from(*s) * ratio).round() as u32).max(1)
+            }
+        })
+        .collect();
+    let smoothing_sigmas = SCRF_REFERENCE_SIGMAS_VOX
+        .iter()
+        .map(|s| (s * ratio * 1000.0).round() / 1000.0)
+        .collect();
+    fastwarp_reg::recipe::SynRecipe {
+        iterations: vec![200, 50, 10, 0],
+        convergence_threshold: 1e-6,
+        convergence_window: 7,
+        shrink_factors,
+        smoothing_sigmas,
+        ..fastwarp_reg::recipe::SynRecipe::cohort_channels(channels)
+    }
+}
+
 /// Build `antsRegistration` argv for Rigid + Affine + SyN normalization (`specs/04` §5).
 pub fn build_ants_syn_argv(
     ants_bin: &Path,
@@ -206,7 +251,23 @@ pub fn build_ants_syn_argv(
     out_prefix: &Path,
     extra: &[String],
 ) -> Vec<String> {
-    syn_argv(ants_bin, moving, fixed, None, out_prefix, extra)
+    syn_argv(ants_bin, moving, fixed, None, None, out_prefix, extra)
+}
+
+/// The normalization argv of `specs/04` §5.1–§5.2a: [`build_ants_syn_argv`] (`t2` = `None`) or
+/// [`build_ants_syn_multispectral_argv`] (`t2` = `(moving T2, fixed T2)`), and with `scrf` =
+/// `(mask, registration voxel mm)` the subcortical refine SyN stage after the whole-brain SyN
+/// ([`scrf_syn_recipe`]), its fixed mask `mask`, every earlier stage with `--masks [NULL,NULL]`.
+pub fn build_ants_normalize_argv(
+    ants_bin: &Path,
+    moving: &Path,
+    fixed: &Path,
+    t2: Option<(&Path, &Path)>,
+    scrf: Option<(&Path, f64)>,
+    out_prefix: &Path,
+    extra: &[String],
+) -> Vec<String> {
+    syn_argv(ants_bin, moving, fixed, t2, scrf, out_prefix, extra)
 }
 
 pub fn build_ants_syn_multispectral_argv(
@@ -223,19 +284,28 @@ pub fn build_ants_syn_multispectral_argv(
         moving,
         fixed,
         Some((moving_t2, fixed_t2)),
+        None,
         out_prefix,
         extra,
     )
 }
+
+const NO_MASKS: &str = "[NULL,NULL]";
 
 fn syn_argv(
     ants_bin: &Path,
     moving: &Path,
     fixed: &Path,
     t2: Option<(&Path, &Path)>,
+    scrf: Option<(&Path, f64)>,
     out_prefix: &Path,
     extra: &[String],
 ) -> Vec<String> {
+    let masks = |v: &mut Vec<String>| {
+        if scrf.is_some() {
+            v.extend(["--masks".into(), NO_MASKS.into()]);
+        }
+    };
     let pfx = s(out_prefix);
     let mov = s(moving);
     let fix = s(fixed);
@@ -255,8 +325,10 @@ fn syn_argv(
         "Rigid[0.1]".into(),
     ];
     v.extend(mi_stage(&fix, &mov));
+    masks(&mut v);
     v.extend(["--transform".into(), "Affine[0.1]".into()]);
     v.extend(mi_stage(&fix, &mov));
+    masks(&mut v);
     v.extend(["--transform".into(), "SyN[0.1,3,0]".into()]);
     match t2 {
         None => v.extend(["--metric".into(), format!("CC[{fix},{mov},1,4]")]),
@@ -277,6 +349,20 @@ fn syn_argv(
         "8x4x2x1".into(),
         "--smoothing-sigmas".into(),
         "3x2x1x0vox".into(),
+    ]);
+    if let Some((mask, voxel_mm)) = scrf {
+        masks(&mut v);
+        let channels: Vec<(String, String)> = std::iter::once((fix.clone(), mov.clone()))
+            .chain(t2.map(|(mov2, fix2)| (s(fix2), s(mov2))))
+            .collect();
+        let pairs: Vec<(&str, &str)> = channels
+            .iter()
+            .map(|(f, m)| (f.as_str(), m.as_str()))
+            .collect();
+        v.extend(scrf_syn_recipe(pairs.len(), voxel_mm).to_ants_args(&pairs));
+        v.extend(["--masks".into(), format!("[{},NULL]", s(mask))]);
+    }
+    v.extend([
         "--write-composite-transform".into(),
         "1".into(),
         "--random-seed".into(),
@@ -775,6 +861,294 @@ mod tests {
                 .expect("seeded");
             assert_eq!(argv[i + 1], ANTS_RANDOM_SEED.to_string());
         }
+    }
+
+    #[test]
+    fn the_scrf_argv_appends_a_masked_syn_stage_and_unmasks_the_earlier_ones() {
+        let bin = p("antsRegistration");
+        let extra = strs(&["--float", "1"]);
+        let mask = p("/lead/secondstepmask.nii");
+        let plain =
+            build_ants_syn_argv(&bin, &p("/m.nii.gz"), &p("/t.nii.gz"), &p("/n/pfx"), &extra);
+        assert_eq!(
+            build_ants_normalize_argv(
+                &bin,
+                &p("/m.nii.gz"),
+                &p("/t.nii.gz"),
+                None,
+                None,
+                &p("/n/pfx"),
+                &extra
+            ),
+            plain
+        );
+        let got = build_ants_normalize_argv(
+            &bin,
+            &p("/m.nii.gz"),
+            &p("/t.nii.gz"),
+            None,
+            Some((&mask, 0.5)),
+            &p("/n/pfx"),
+            &extra,
+        );
+        let unmasked: Vec<String> = got
+            .iter()
+            .filter(|a| a.as_str() != "--masks" && a.as_str() != "[NULL,NULL]")
+            .cloned()
+            .collect();
+        let syn_end = plain
+            .iter()
+            .position(|a| a == "--write-composite-transform")
+            .unwrap();
+        assert_eq!(unmasked[..syn_end], plain[..syn_end]);
+        assert_eq!(
+            unmasked[syn_end..],
+            strs(&[
+                "--transform",
+                "SyN[0.1,3,0]",
+                "--metric",
+                "CC[/t.nii.gz,/m.nii.gz,1,4]",
+                "--convergence",
+                "[200x50x10x0,1e-6,7]",
+                "--shrink-factors",
+                "4x4x2x1",
+                "--smoothing-sigmas",
+                "2x2x1x1vox",
+                "[/lead/secondstepmask.nii,NULL]",
+                "--write-composite-transform",
+                "1",
+                "--random-seed",
+                "20260910",
+                "--float",
+                "1",
+            ])[..]
+        );
+        let mask_args: Vec<&str> = got
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.as_str() == "--masks")
+            .map(|(i, _)| got[i + 1].as_str())
+            .collect();
+        assert_eq!(
+            mask_args,
+            [
+                "[NULL,NULL]",
+                "[NULL,NULL]",
+                "[NULL,NULL]",
+                "[/lead/secondstepmask.nii,NULL]"
+            ]
+        );
+        let transforms = got.iter().filter(|a| a.as_str() == "--transform").count();
+        assert_eq!(transforms, 4, "one --masks per stage");
+        for (i, a) in got
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.as_str() == "--masks")
+        {
+            assert_eq!(got[i - 2], "--smoothing-sigmas", "{i}: {a}");
+        }
+    }
+
+    #[test]
+    fn the_scrf_schedule_keeps_lead_dbs_millimetres_on_any_grid() {
+        let at = |mm: f64| {
+            let r = scrf_syn_recipe(1, mm);
+            (r.shrink_factors, r.smoothing_sigmas)
+        };
+        assert_eq!(at(0.5), (vec![4, 4, 2, 1], vec![2.0, 2.0, 1.0, 1.0]));
+        assert_eq!(at(1.0), (vec![2, 2, 1, 1], vec![1.0, 1.0, 0.5, 0.5]));
+        assert_eq!(at(2.0), (vec![1, 1, 1, 1], vec![0.5, 0.5, 0.25, 0.25]));
+        assert_eq!(at(0.8), (vec![3, 3, 1, 1], vec![1.25, 1.25, 0.625, 0.625]));
+        assert_eq!(at(0.25), (vec![8, 8, 4, 1], vec![4.0, 4.0, 2.0, 2.0]));
+        assert_eq!(at(0.0), at(0.5));
+        let r = scrf_syn_recipe(2, 1.0);
+        assert_eq!(r.iterations, vec![200, 50, 10, 0]);
+        assert_eq!(r.convergence_window, 7);
+        assert_eq!(r.channel_weights, vec![0.5, 0.5]);
+        let got = build_ants_normalize_argv(
+            &p("antsRegistration"),
+            &p("/m.nii.gz"),
+            &p("/t.nii.gz"),
+            None,
+            Some((&p("/lead/secondstepmask.nii"), 1.0)),
+            &p("/n/pfx"),
+            &[],
+        );
+        let tail: Vec<&str> = got[got.len() - 16..].iter().map(String::as_str).collect();
+        assert_eq!(
+            tail,
+            [
+                "--transform",
+                "SyN[0.1,3,0]",
+                "--metric",
+                "CC[/t.nii.gz,/m.nii.gz,1,4]",
+                "--convergence",
+                "[200x50x10x0,1e-6,7]",
+                "--shrink-factors",
+                "2x2x1x1",
+                "--smoothing-sigmas",
+                "1x1x0.5x0.5vox",
+                "--masks",
+                "[/lead/secondstepmask.nii,NULL]",
+                "--write-composite-transform",
+                "1",
+                "--random-seed",
+                "20260910",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_scrf_argv_matches_its_literal_snapshot() {
+        let got = build_ants_normalize_argv(
+            &p("antsRegistration"),
+            &p("/m.nii.gz"),
+            &p("/t.nii.gz"),
+            None,
+            Some((&p("/lead/secondstepmask.nii"), 0.5)),
+            &p("/n/pfx"),
+            &strs(&["--float", "1"]),
+        );
+        let mi = "MI[/t.nii.gz,/m.nii.gz,1,32,Regular,0.25]";
+        let want = strs(&[
+            "antsRegistration",
+            "--dimensionality",
+            "3",
+            "--output",
+            "[/n/pfx,/n/pfx_Warped.nii.gz]",
+            "--winsorize-image-intensities",
+            "[0.005,0.995]",
+            "--use-histogram-matching",
+            "0",
+            "--initial-moving-transform",
+            "[/t.nii.gz,/m.nii.gz,1]",
+            "--transform",
+            "Rigid[0.1]",
+            "--metric",
+            mi,
+            "--convergence",
+            "[1000x500x250x100,1e-6,10]",
+            "--shrink-factors",
+            "8x4x2x1",
+            "--smoothing-sigmas",
+            "3x2x1x0vox",
+            "--masks",
+            "[NULL,NULL]",
+            "--transform",
+            "Affine[0.1]",
+            "--metric",
+            mi,
+            "--convergence",
+            "[1000x500x250x100,1e-6,10]",
+            "--shrink-factors",
+            "8x4x2x1",
+            "--smoothing-sigmas",
+            "3x2x1x0vox",
+            "--masks",
+            "[NULL,NULL]",
+            "--transform",
+            "SyN[0.1,3,0]",
+            "--metric",
+            "CC[/t.nii.gz,/m.nii.gz,1,4]",
+            "--convergence",
+            "[100x70x50x20,1e-6,10]",
+            "--shrink-factors",
+            "8x4x2x1",
+            "--smoothing-sigmas",
+            "3x2x1x0vox",
+            "--masks",
+            "[NULL,NULL]",
+            "--transform",
+            "SyN[0.1,3,0]",
+            "--metric",
+            "CC[/t.nii.gz,/m.nii.gz,1,4]",
+            "--convergence",
+            "[200x50x10x0,1e-6,7]",
+            "--shrink-factors",
+            "4x4x2x1",
+            "--smoothing-sigmas",
+            "2x2x1x1vox",
+            "--masks",
+            "[/lead/secondstepmask.nii,NULL]",
+            "--write-composite-transform",
+            "1",
+            "--random-seed",
+            "20260910",
+            "--float",
+            "1",
+        ]);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn the_multispectral_scrf_stage_uses_both_channels_with_half_weight() {
+        let bin = p("antsRegistration");
+        let mask = p("/m/coarse_mask.nii.gz");
+        let got = build_ants_normalize_argv(
+            &bin,
+            &p("/m.nii.gz"),
+            &p("/t.nii.gz"),
+            Some((&p("/m2.nii.gz"), &p("/t2.nii.gz"))),
+            Some((&mask, 0.5)),
+            &p("/n/pfx"),
+            &[],
+        );
+        let syn: Vec<usize> = got
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.as_str() == "SyN[0.1,3,0]")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(syn.len(), 2);
+        assert_eq!(
+            got[syn[1] + 1..syn[1] + 14],
+            strs(&[
+                "--metric",
+                "CC[/t.nii.gz,/m.nii.gz,0.5,4]",
+                "--metric",
+                "CC[/t2.nii.gz,/m2.nii.gz,0.5,4]",
+                "--convergence",
+                "[200x50x10x0,1e-6,7]",
+                "--shrink-factors",
+                "4x4x2x1",
+                "--smoothing-sigmas",
+                "2x2x1x1vox",
+                "--masks",
+                "[/m/coarse_mask.nii.gz,NULL]",
+                "--write-composite-transform",
+            ])[..]
+        );
+        assert_eq!(got[syn[0] + 1..syn[0] + 5], got[syn[1] + 1..syn[1] + 5]);
+        let plain = build_ants_syn_multispectral_argv(
+            &bin,
+            &p("/m.nii.gz"),
+            &p("/t.nii.gz"),
+            &p("/m2.nii.gz"),
+            &p("/t2.nii.gz"),
+            &p("/n/pfx"),
+            &[],
+        );
+        assert_eq!(
+            build_ants_normalize_argv(
+                &bin,
+                &p("/m.nii.gz"),
+                &p("/t.nii.gz"),
+                Some((&p("/m2.nii.gz"), &p("/t2.nii.gz"))),
+                None,
+                &p("/n/pfx"),
+                &[],
+            ),
+            plain
+        );
+        let r = scrf_syn_recipe(2, 0.5);
+        assert_eq!(r.channel_weights, vec![0.5, 0.5]);
+        assert_eq!(
+            r.shrink_factors.last(),
+            fastwarp_reg::recipe::SynRecipe::cohort()
+                .shrink_factors
+                .last()
+        );
+        assert!(r.fixed_mask.is_none() && r.moving_mask.is_none());
     }
 
     #[test]

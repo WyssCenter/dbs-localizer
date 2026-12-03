@@ -22,6 +22,7 @@ pub type Paragraph = (String, Vec<&'static str>);
 pub const REF_N4: &str = "Tustison NJ, Avants BB, Cook PA, et al. (2010) N4ITK: Improved N3 bias correction. IEEE Trans Med Imaging 29(6):1310–1320. doi:10.1109/TMI.2010.2046908.";
 pub const REF_AVANTS: &str = "Avants BB, Epstein CL, Grossman M, Gee JC (2008) Symmetric diffeomorphic image registration with cross-correlation. Med Image Anal 12(1):26–41. doi:10.1016/j.media.2007.06.004.";
 pub const REF_AVANTS_2011: &str = "Avants BB, Tustison NJ, Song G, Cook PA, Klein A, Gee JC (2011) A reproducible evaluation of ANTs similarity metric performance in brain image registration. NeuroImage 54(3):2033–2044. doi:10.1016/j.neuroimage.2010.09.025.";
+pub const REF_SCHOENECKER_2009: &str = "Schönecker T, Kupsch A, Kühn AA, Schneider G-H, Hoffmann K-T (2009) Automated optimization of subcortical cerebral MR imaging–atlas coregistration for improved postoperative electrode localization in deep brain stimulation. AJNR Am J Neuroradiol 30(10):1914–1921. doi:10.3174/ajnr.A1741.";
 pub const REF_HORN_KUEHN_2015: &str = "Horn A, Kühn AA (2015) Lead-DBS: A toolbox for deep brain stimulation electrode localizations and visualizations. NeuroImage 107:127–135. doi:10.1016/j.neuroimage.2014.12.002.";
 pub const REF_HUSCH: &str = "Husch A, Petersen MV, Gemmar P, Goncalves J, Hertel F (2017) PaCER — A fully automated method for electrode trajectory and contact reconstruction in deep brain stimulation. NeuroImage Clin 17:80–89. doi:10.1016/j.nicl.2017.10.004.";
 pub const REF_HELLERBACH: &str = "Hellerbach A, et al. (2018) DiODe: Directional Orientation Detection of Segmented DBS Leads: A Sequential Algorithm Based on CT Imaging. Stereotact Funct Neurosurg 96(5):335–341. doi:10.1159/000494738.";
@@ -541,6 +542,17 @@ pub fn normalize(rec: &Value, anchor: Option<&str>) -> Option<Paragraph> {
         None => " to a template space".to_owned(),
     };
     let mut paragraph = format!("{subject}{target}{by}.");
+    let scrf = method && rec["ants_scrf"].as_bool() == Some(true);
+    if scrf {
+        let mask = match text(&rec["mask_source"]) {
+            Some("leaddbs") => "the coarse subcortical mask distributed with Lead-DBS",
+            _ => "a coarse subcortical mask of the template",
+        };
+        paragraph.push_str(&format!(
+            " A further SyN stage then refined the deformation using only the template region \
+             inside {mask}, following Schönecker et al. (2009) as implemented in Lead-DBS."
+        ));
+    }
     if let Some(mm) = positive(&rec["norm_isotropic_mm"]) {
         paragraph.push_str(&format!(
             " The registration was computed on an isotropic grid of {} mm.",
@@ -551,6 +563,10 @@ pub fn normalize(rec: &Value, anchor: Option<&str>) -> Option<Paragraph> {
     let mut refs: Vec<&'static str> = Vec::new();
     if method {
         refs.push(REF_AVANTS);
+    }
+    if scrf {
+        refs.push(REF_SCHOENECKER_2009);
+        refs.push(REF_HORN_KUEHN_2015);
     }
     if let Some(engine) = engine_phrase(token, "registration engine", rec) {
         paragraph.push_str(&format!(" The registration was carried out with {engine}."));

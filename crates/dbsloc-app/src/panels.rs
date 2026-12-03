@@ -2338,6 +2338,7 @@ impl TemplateGridCache {
             self.path.as_deref(),
             channels,
             caps.as_ref(),
+            None,
         );
         self.resolved = Some((key, r.clone()));
         r

@@ -16,7 +16,9 @@ use serde_json::{json, Map, Value};
 use fastwarp_reg::apply::{apply_chain, apply_nifti, Interpolation};
 use fastwarp_reg::linear::{LinearRecipe, LinearStageResult};
 use fastwarp_reg::recipe::SynRecipe;
-use fastwarp_reg::register::{write_linear_output, write_outputs, LinearPlan, RegisterOutput};
+use fastwarp_reg::register::{write_linear_output, write_outputs, LinearPlan};
+use fastwarp_reg::stages::{StagePlan, StagesOutput};
+use fastwarp_reg::syn::SynLevelTrace;
 use fastwarp_reg::transform::itk_mat::write_mat_file;
 use fastwarp_reg::transform::{
     read_composite_pair, read_transform_file, AffineTransform, CompositePair, TransformChain,
@@ -48,6 +50,10 @@ pub(crate) struct NativeNormalize<'a> {
     pub apply: &'a [NativeApply],
     pub tmp_prefix: &'a Path,
     pub cancel: Option<&'a AtomicBool>,
+    /// The fixed mask of the subcortical refine SyN stage and the registration voxel size in mm
+    /// its schedule is expressed on (`norm_grid::registration_voxel_mm`, `specs/04` §5.2a);
+    /// `None` = no stage.
+    pub scrf: Option<(&'a Path, f64)>,
 }
 
 fn cancelled(cancel: Option<&AtomicBool>) -> PipelineResult<()> {
@@ -216,9 +222,8 @@ fn stage_levels(stage: &LinearStageResult) -> Value {
         .collect::<Vec<_>>())
 }
 
-fn syn_levels(out: &RegisterOutput) -> Value {
-    json!(out
-        .levels
+fn syn_levels(levels: &[SynLevelTrace]) -> Value {
+    json!(levels
         .iter()
         .map(|l| json!({
             "level": l.level,
@@ -240,6 +245,120 @@ pub(crate) struct PairJob<'a> {
     pub iso_mm: Option<f64>,
     pub tmp_prefix: &'a Path,
     pub cancel: Option<&'a AtomicBool>,
+    /// The fixed mask of an extra SyN stage after the whole-brain SyN and the registration voxel
+    /// size in mm of its schedule (`specs/04` §5.2a).
+    pub scrf: Option<(&'a Path, f64)>,
+}
+
+fn record_timings(timings: &mut Map<String, Value>, tm: &fastwarp_reg::register::RegisterTimings) {
+    timings.insert("resample_s".into(), json!(tm.resample_s));
+    timings.insert("preprocess_s".into(), json!(tm.preprocess_s));
+    timings.insert("linear_s".into(), json!(tm.linear_s));
+    timings.insert("syn_s".into(), json!(tm.syn_s));
+    timings.insert("warp_s".into(), json!(tm.warp_s));
+}
+
+fn record_linear(
+    tx: Option<&mpsc::Sender<RunEvent>>,
+    stage: &str,
+    rigid: &LinearStageResult,
+    affine: &LinearStageResult,
+    total: &AffineTransform,
+    extra: &mut Map<String, Value>,
+) {
+    for (label, linear_stage) in [("rigid stage", rigid), ("affine stage", affine)] {
+        log_linear_warnings(
+            tx,
+            stage,
+            label,
+            linear_stage,
+            &mut std::collections::HashSet::new(),
+        );
+    }
+    extra.insert("reg_rigid_levels".into(), stage_levels(rigid));
+    extra.insert("reg_affine_levels".into(), stage_levels(affine));
+    extra.insert("reg_affine_parameters".into(), json!(total.parameters()));
+}
+
+/// The cohort stages of `fixed.len()` channels with the subcortical refine SyN stage after them
+/// for a registration grid of `voxel_mm` voxels, its fixed mask read from `mask` (`specs/04`
+/// §5.2a).
+pub(crate) fn scrf_stage_plan(
+    channels: usize,
+    voxel_mm: f64,
+    mask: &Path,
+    stage: &str,
+) -> PipelineResult<StagePlan> {
+    let main = SynRecipe::cohort_channels(channels);
+    let mut plan = StagePlan::cohort(&LinearPlan::cohort(), &main);
+    let mut refine = crate::ants_argv::scrf_syn_recipe(channels, voxel_mm);
+    refine.fixed_mask = Some(
+        crate::subcortical_mask::load_mask(mask)
+            .map_err(|e| PipelineError::Message(format!("{stage}: E_SCRF_mask: {e}")))?,
+    );
+    plan.syn.push(refine);
+    Ok(plan)
+}
+
+fn register_stages_and_write(
+    job: &PairJob<'_>,
+    (mask, voxel_mm): (&Path, f64),
+    fixed: Vec<Volume<f64>>,
+    moving: Vec<Volume<f64>>,
+    tx: Option<&mpsc::Sender<RunEvent>>,
+    extra: &mut Map<String, Value>,
+    timings: &mut Map<String, Value>,
+) -> PipelineResult<StagesOutput> {
+    let engine = job.engine;
+    let stage = job.stage;
+    let plan = scrf_stage_plan(fixed.len(), voxel_mm, mask, stage)?;
+    cancelled(job.cancel)?;
+    log(
+        tx,
+        format!(
+            "[{stage}] subcortical refine: one more SyN stage inside the mask {}",
+            mask.display()
+        ),
+    );
+    let t = Instant::now();
+    let out = engine
+        .register_stages_cancellable(&plan, &fixed, &moving, job.iso_mm, job.cancel)
+        .map_err(|e| cancelled_or(e, |e| reg_failed_in(stage, engine, "the registration", e)))?;
+    let reg_s = t.elapsed().as_secs_f64();
+    let tm = out.timings;
+    log(
+        tx,
+        format!(
+            "[{stage}] registered on a {:?} grid in {reg_s:.1} s (linear {:.1} s, SyN {:.1} s)",
+            out.grid.size(),
+            tm.linear_s,
+            tm.syn_s
+        ),
+    );
+    drop((fixed, moving));
+    record_timings(timings, &tm);
+    match out.syn_levels.as_slice() {
+        [main, refine] => {
+            extra.insert("reg_syn_levels".into(), syn_levels(main));
+            extra.insert("reg_scrf_levels".into(), syn_levels(refine));
+        }
+        _ => {
+            return Err(PipelineError::Message(format!(
+                "{stage}: the registration ran {} SyN stages, expected 2",
+                out.syn_levels.len()
+            )))
+        }
+    }
+    match out.linear.as_slice() {
+        [rigid, affine] => record_linear(tx, stage, rigid, affine, &out.total, extra),
+        _ => {
+            return Err(PipelineError::Message(format!(
+                "{stage}: the registration ran {} linear stages, expected 2",
+                out.linear.len()
+            )))
+        }
+    }
+    Ok(out)
 }
 
 fn register_and_write(
@@ -250,6 +369,25 @@ fn register_and_write(
     extra: &mut Map<String, Value>,
     timings: &mut Map<String, Value>,
 ) -> PipelineResult<CompositePair> {
+    if let Some((mask, voxel_mm)) = job.scrf {
+        let out =
+            register_stages_and_write(job, (mask, voxel_mm), fixed, moving, tx, extra, timings)?;
+        let t = Instant::now();
+        fastwarp_reg::transform::write_composite_pair(job.tmp_prefix, &out.pair)
+            .and_then(|()| {
+                let f32_data: Vec<f32> = out.warped.data().iter().map(|v| *v as f32).collect();
+                Volume::from_vec(*out.warped.grid(), f32_data)?.save_nifti(
+                    &crate::derivatives::suffixed(
+                        job.tmp_prefix,
+                        crate::derivatives::ANTS_WARPED_SUFFIX,
+                    ),
+                )
+            })
+            .map_err(|e| PipelineError::Message(format!("{}: {e}", job.stage)))?;
+        drop(out);
+        timings.insert("write_s".into(), json!(t.elapsed().as_secs_f64()));
+        return read_back_pair(job);
+    }
     let engine = job.engine;
     let stage = job.stage;
     cancelled(job.cancel)?;
@@ -281,37 +419,21 @@ fn register_and_write(
         ),
     );
     drop((fixed, moving));
-    timings.insert("resample_s".into(), json!(tm.resample_s));
-    timings.insert("preprocess_s".into(), json!(tm.preprocess_s));
-    timings.insert("linear_s".into(), json!(tm.linear_s));
-    timings.insert("syn_s".into(), json!(tm.syn_s));
-    timings.insert("warp_s".into(), json!(tm.warp_s));
-    extra.insert("reg_syn_levels".into(), syn_levels(&out));
+    record_timings(timings, &tm);
+    extra.insert("reg_syn_levels".into(), syn_levels(&out.levels));
     if let Some(chain) = &out.linear {
-        for (label, linear_stage) in [
-            ("rigid stage", &chain.rigid),
-            ("affine stage", &chain.affine),
-        ] {
-            log_linear_warnings(
-                tx,
-                stage,
-                label,
-                linear_stage,
-                &mut std::collections::HashSet::new(),
-            );
-        }
-        extra.insert("reg_rigid_levels".into(), stage_levels(&chain.rigid));
-        extra.insert("reg_affine_levels".into(), stage_levels(&chain.affine));
-        extra.insert(
-            "reg_affine_parameters".into(),
-            json!(chain.total.parameters()),
-        );
+        record_linear(tx, stage, &chain.rigid, &chain.affine, &chain.total, extra);
     }
     let t = Instant::now();
     write_outputs(job.tmp_prefix, &out)
         .map_err(|e| PipelineError::Message(format!("{stage}: {e}")))?;
     drop(out);
     timings.insert("write_s".into(), json!(t.elapsed().as_secs_f64()));
+    read_back_pair(job)
+}
+
+fn read_back_pair(job: &PairJob<'_>) -> PipelineResult<CompositePair> {
+    let stage = job.stage;
     let pair = read_composite_pair(job.tmp_prefix).map_err(|e| {
         PipelineError::Message(format!(
             "{stage}: the composite just written cannot be read back: {e}"
@@ -502,6 +624,7 @@ fn run_inner(
             iso_mm: job.iso_mm,
             tmp_prefix: job.tmp_prefix,
             cancel: job.cancel,
+            scrf: job.scrf,
         },
         fixed,
         moving,
@@ -637,6 +760,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_scrf_plan_masks_only_the_appended_syn_stage() {
+        use fastwarp_reg::grid::Grid;
+        use fastwarp_reg::linalg::IDENTITY3;
+        use fastwarp_reg::recipe::SynRecipe;
+        use fastwarp_reg::Volume;
+        let dir = scratch("scrf_plan");
+        let grid = Grid::new([6, 6, 6], [2.0; 3], [-5.0; 3], IDENTITY3).unwrap();
+        let data: Vec<f32> = (0..grid.num_voxels())
+            .map(|i| if grid.ijk(i)[0] > 2 { 1.0 } else { 0.0 })
+            .collect();
+        let mask = dir.join("secondstepmask.nii");
+        Volume::from_vec(grid, data)
+            .unwrap()
+            .save_nifti(&mask)
+            .unwrap();
+        for (channels, main) in [
+            (1, SynRecipe::cohort()),
+            (2, SynRecipe::cohort_multispectral()),
+        ] {
+            let plan = super::scrf_stage_plan(channels, 0.5, &mask, "normalize").unwrap();
+            plan.validate().unwrap();
+            assert_eq!(plan.linear.len(), 2);
+            assert!(plan.linear.iter().all(|l| l.mask.is_none()));
+            assert_eq!(plan.syn.len(), 2);
+            assert_eq!(plan.syn[0], main);
+            let refine = &plan.syn[1];
+            assert!(refine.moving_mask.is_none());
+            assert_eq!(refine.fixed_mask.as_ref().unwrap().grid().size(), [3, 6, 6]);
+            assert_eq!(
+                SynRecipe {
+                    fixed_mask: None,
+                    ..refine.clone()
+                },
+                crate::ants_argv::scrf_syn_recipe(channels, 0.5)
+            );
+            let one = super::scrf_stage_plan(channels, 1.0, &mask, "normalize").unwrap();
+            assert_eq!(one.syn[1].shrink_factors, vec![2, 2, 1, 1]);
+            assert_eq!(one.syn[1].smoothing_sigmas, vec![1.0, 1.0, 0.5, 0.5]);
+            one.validate().unwrap();
+            assert_eq!(refine.iterations, vec![200, 50, 10, 0]);
+            assert_eq!(refine.channel_weights, main.channel_weights);
+        }
+        let e = super::scrf_stage_plan(1, 0.5, &dir.join("missing.nii"), "normalize").unwrap_err();
+        assert!(e.to_string().starts_with("normalize: E_SCRF_mask: "), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

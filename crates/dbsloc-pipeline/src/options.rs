@@ -93,6 +93,12 @@ pub struct RunOptions {
     pub normalization_template_t2: Option<PathBuf>,
     #[serde(default = "default_true")]
     pub norm_multispectral: bool,
+    /// Subcortical refine of the `ants_syn` normalization (`specs/04` §5.2a): one more SyN stage
+    /// driven by the template's coarse subcortical mask. `None` (not requested) runs without it
+    /// and keeps an approved normalization whatever its record says; `Some` is compared with the
+    /// approved record. Off by default until the cohort passes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ants_scrf: Option<bool>,
     /// Normalization method (e.g. `"ants_syn"`, `"synthmorph"`).
     #[serde(default = "default_norm_method")]
     pub norm_method: String,
@@ -185,6 +191,7 @@ impl RunOptions {
             normalization_template: None,
             normalization_template_t2: None,
             norm_multispectral: true,
+            ants_scrf: None,
             norm_method: default_norm_method(),
             reg_backend: RegBackend::Auto,
             reg_backend_preprocess: None,
@@ -227,6 +234,11 @@ impl RunOptions {
             self.use_index,
             self.postop_modality,
         )
+    }
+
+    /// Whether this run asks for the subcortical refine `ants_scrf` (`specs/04` §5.2a).
+    pub fn scrf_on(&self) -> bool {
+        self.ants_scrf == Some(true)
     }
 
     /// Registration engine request of one step: the step's override, else the run-wide default.
@@ -309,6 +321,9 @@ impl RunOptions {
                 self.norm_method = m;
             }
         }
+        if let Some(v) = var("ants_scrf").and_then(|(_, raw)| env_flag(&raw, &ENV_ON)) {
+            self.ants_scrf = Some(v);
+        }
         if let Some((name, raw)) = var("ants_max_threads") {
             let raw = raw.trim();
             if !raw.is_empty() {
@@ -383,7 +398,7 @@ impl RunOptions {
     }
 }
 
-pub const RUN_OPTION_ENV: [(&str, &str); 17] = [
+pub const RUN_OPTION_ENV: [(&str, &str); 18] = [
     ("DBSLOC_HEADLESS", "headless"),
     ("DBSLOC_OPEN_CHECKREG", "checkreg"),
     ("DBSLOC_OPEN_SCENE3D", "no_scene3d"),
@@ -394,6 +409,7 @@ pub const RUN_OPTION_ENV: [(&str, &str); 17] = [
     ("DBSLOC_NORMALIZE_BACKEND", "reg_backend_normalize"),
     ("DBSLOC_NORM_ISOTROPIC_MM", "norm_isotropic_mm"),
     ("DBSLOC_NORM_METHOD", "norm_method"),
+    ("DBSLOC_ANTS_SCRF", "ants_scrf"),
     ("DBSLOC_ANTS_MAX_THREADS", "ants_max_threads"),
     (crate::paths::OUTPUT_DIR_ENV, "output_dir"),
     ("DBSLOC_POSTOP_MODALITY", "postop_modality"),
@@ -642,6 +658,7 @@ mod tests {
         o.reg_backend_coregister = Some(RegBackend::Ants);
         o.reg_backend_normalize = Some(RegBackend::Ants);
         o.norm_isotropic_mm = NormGrid::Full;
+        o.ants_scrf = Some(false);
         let v = serde_json::to_value(&o).unwrap_or_default();
         for (name, field) in RUN_OPTION_ENV {
             assert!(name.starts_with("DBSLOC_"), "{name}");
@@ -678,6 +695,47 @@ mod tests {
             !o.stop_on_error,
             "stop_on_error follows checkreg when unset"
         );
+    }
+
+    #[test]
+    fn the_subcortical_refine_is_unrequested_unless_json_or_variable_set_it() {
+        let mut o = RunOptions::new("/data", "01");
+        assert_eq!(o.ants_scrf, None);
+        assert!(!o.scrf_on());
+        o.apply_env(&nothing_explicit, &env_of(&[("DBSLOC_ANTS_SCRF", "maybe")]))
+            .unwrap();
+        assert_eq!(o.ants_scrf, None);
+        o.apply_env(&nothing_explicit, &env_of(&[("DBSLOC_ANTS_SCRF", " Yes ")]))
+            .unwrap();
+        assert_eq!(o.ants_scrf, Some(true));
+        assert!(o.scrf_on());
+        o.apply_env(&nothing_explicit, &env_of(&[("DBSLOC_ANTS_SCRF", "0")]))
+            .unwrap();
+        assert_eq!(o.ants_scrf, Some(false));
+        let o = RunOptions::from_runner_json(
+            r#"{"bids_dir": "/data", "subject": "01", "ants_scrf": false}"#,
+            &env_of(&[("DBSLOC_ANTS_SCRF", "1")]),
+        )
+        .unwrap();
+        assert_eq!(o.ants_scrf, Some(false));
+        let o = RunOptions::from_runner_json(
+            r#"{"bids_dir": "/data", "subject": "01"}"#,
+            &env_of(&[("DBSLOC_ANTS_SCRF", "1")]),
+        )
+        .unwrap();
+        assert_eq!(o.ants_scrf, Some(true));
+        let o = RunOptions::from_runner_json(
+            r#"{"bids_dir": "/data", "subject": "01", "ants_scrf": null}"#,
+            &env_of(&[]),
+        )
+        .unwrap();
+        assert_eq!(o.ants_scrf, None);
+        let text = serde_json::to_string(&RunOptions::new("/data", "01")).unwrap();
+        assert!(!text.contains("ants_scrf"), "{text}");
+        let mut o = RunOptions::new("/data", "01");
+        o.ants_scrf = Some(false);
+        let text = serde_json::to_string(&o).unwrap();
+        assert!(text.contains("\"ants_scrf\":false"), "{text}");
     }
 
     #[test]
