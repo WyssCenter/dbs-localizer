@@ -48,7 +48,9 @@ COMMENT_MARKERS = ("//", "#", "@REM", "REM", "::")
 COMMENT = r"(?://|#|@REM|REM|::)"
 COPYRIGHT_RE = re.compile(rf"^{COMMENT}\s*SPDX-FileCopyrightText:\s*(\S.*?)\s*$")
 IDENTIFIER_RE = re.compile(rf"^{COMMENT}\s*SPDX-License-Identifier:\s*(\S.*?)\s*$")
-PORT_ROW_RE = re.compile(r"^\| (`crates/[^`]+`(?:, `crates/[^`]+`)*) \|.*$", re.MULTILINE)
+PORT_ROW_RE = re.compile(
+    r"^\| (`crates/[^`]+`(?:, `crates/[^`]+`)*) \|.*$", re.MULTILINE
+)
 PORT_PATH_RE = re.compile(r"`(crates/[^`]+)`")
 ANTS_UPSTREAM_RE = re.compile(r"ANTs|itkants|antsApplyTransforms")
 
