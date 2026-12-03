@@ -1657,6 +1657,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 name = "fastwarp-core"
 version = "0.2.0"
 dependencies = [
+ "js-sys",
  "nifti",
 ]
 
@@ -1666,9 +1667,11 @@ version = "0.2.0"
 dependencies = [
  "ash",
  "bytemuck",
+ "fastwarp-core",
  "fastwarp-reg",
  "objc2-metal 0.3.2",
  "pollster 1.0.1",
+ "rayon",
  "serde",
  "thiserror 2.0.21",
  "wgpu",
