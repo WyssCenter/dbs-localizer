@@ -152,12 +152,12 @@ The original source (a local checkout of [netstim/leaddbs](https://github.com/ne
 
 ### Phase C — Independent Implementation
 
-**Objective:** Implement Wyss DBS Localizer from specs only, with zero reference to MATLAB source.
+**Objective:** Implement Wyss DBS Localizer from the specs, without copying MATLAB source (reading Lead-DBS for behaviour and parity is allowed since 2026-12-03, §9 rule 2).
 
 Rules (see §9):
 
-- Developers implementing Phase C must not have read the MATLAB source
-- All code written from specs + referenced papers only
+- Developers implementing Phase C never copy or line-by-line translate the MATLAB source
+- All code written from specs + referenced papers + independent knowledge; Lead-DBS read only to understand behaviour or check parity
 - Each module implemented with accompanying unit tests
 
 **Implementation branch:** `phase-c` — do Phase C work here; merge to `main` via PR when ready. (`main` = stable specs / docs; optional policy.)
@@ -192,11 +192,12 @@ Lead-DBS is licensed **GPL-3.0**. Wyss DBS Localizer is **GPL-3.0-only** since 2
 To keep the code free of material derived from Lead-DBS:
 
 1. Phase A & B agents MAY read the MATLAB source to understand behavior.
-2. Phase C agents / developers **MUST NOT** copy MATLAB source code. **Since 2026-12-03 (owner decision):** with the project under GPL-3.0-only they may read the Lead-DBS source to understand behaviour and to check parity; implementations stay our own (no line-by-line ports; aim for the same output quality with a faster design) and `specs/*.md` stay the contract.
-3. All Phase C implementations must be derived solely from:
+2. Phase C agents / developers **MUST NOT** copy MATLAB source code. **Since 2026-12-03 (owner decision):** with the project under GPL-3.0-only they may read the Lead-DBS source to understand behaviour and to check parity (a subagent only when the orchestrator names the local checkout in its task, `docs/agent-rules/phase-c-subagents.md`); implementations stay our own (no line-by-line ports; aim for the same output quality with a faster design) and `specs/*.md` stay the contract.
+3. All Phase C implementations must be derived from:
   - Specifications in `specs/`
   - Referenced academic papers
   - Independent knowledge of algorithms
+  - Lead-DBS behaviour as read under rule 2 (understanding and parity checks, never its code)
 4. Code copied or line-by-line translated from MATLAB source must be discarded and rewritten from the sources in rule 3.
 5. External tools invoked as subprocesses (ANTs, FSL, SynthMorph) are fine — they have their own compatible licenses.
 6. Bundled data (electrode model geometries, atlas ROIs) must be checked individually for license compatibility before inclusion.
