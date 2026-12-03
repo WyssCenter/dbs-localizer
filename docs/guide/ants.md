@@ -34,7 +34,7 @@ Three rules hold for every argument:
 - **Refused before any work.** An argument that would change the result and that FastWarp does
   not support raises {class}`fastwarp.ants.UnsupportedArgument` (a `ValueError`) before the GPU
   is opened and before any transform file is written (the output folder may already exist). The message names the argument, its value and the reason:
-  `fastwarp.ants.registration: syn_metric='mattes' is not supported: ...`.
+  `fastwarp.ants.registration: syn_metric='meansquares' is not supported: ...`.
 - **Ignored only where ANTsPy ignores it.** ANTsPy ignores some arguments for some types (for
   example `aff_iterations` for `SyNCC`); FastWarp ignores them too and warns with a
   `UserWarning`.
@@ -42,7 +42,12 @@ Three rules hold for every argument:
   With `fallback="ants"`, a refused argument, a machine without a usable GPU, or a registration
   that does not fit the GPU runs ANTsPy's own function with the same arguments instead, with a
   `UserWarning`; the result then has an `"engine"` key, `"fastwarp"` or `"ants"`. Without it,
-  {class}`~fastwarp.GpuUnavailableError` and {class}`~fastwarp.GpuCapacityError` are raised.
+  {class}`~fastwarp.GpuUnavailableError` and {class}`~fastwarp.GpuCapacityError` are raised. An
+  `adapter` that matches no GPU adapter raises {class}`~fastwarp.AdapterNotFoundError` even with
+  `fallback="ants"`.
+- **The engine that ran.** When FastWarp ran, the result of `registration` also has a
+  `"fastwarp_engine"` key, `"gpu"` or `"cpu"` (see [CPU engine](cpu.md); `engine=` and
+  `FASTWARP_ENGINE` choose it).
 
 ## Types of transform
 
@@ -51,9 +56,8 @@ Three rules hold for every argument:
 | `Rigid`, `Affine`, `AffineFast`, `BOLDAffine`, `QuickRigid`, `DenseRigid`, `BOLDRigid` | Runs. |
 | `SyNCC`, `SyNabp` | Runs. |
 | `antsRegistrationSyN[r]`, `[a]`, `[s]`, `[sr]`, `[so]` (and without brackets, `[s]`) | Runs. ANTsPy 0.6.3 uses CC radius 2 even when the type names another (`[s,4]`), and so does FastWarp, with a warning. |
-| `antsRegistrationSyNQuick[r]`, `[a]` | Runs. |
-| `SyN`, `SyNRA`, `SyNOnly`, `SyNAggro`, `SyNLessAggro`, `ElasticSyN`, `SyNBold`, `SyNBoldAff` | Runs with `syn_metric="CC"` and `syn_sampling` (the CC radius) from 1 to 8. With ANTsPy's default `syn_metric="mattes"` it is refused: FastWarp's SyN stage has no Mattes mutual information metric. **The default call `registration(fixed, moving)` is therefore refused; use `"SyNCC"`, or `syn_metric="CC"`.** |
-| `antsRegistrationSyNQuick[s]`, `[sr]`, `[so]` | Refused: Mattes mutual information in the SyN stage. |
+| `antsRegistrationSyNQuick[r]`, `[a]`, `[s]`, `[sr]`, `[so]` | Runs, with Mattes mutual information (32 bins, dense) in the SyN stage, as ANTsPy builds it. A number in the brackets (`[s,4]`) has no effect, in ANTsPy too; FastWarp warns. |
+| `SyN`, `SyNRA`, `SyNOnly`, `SyNAggro`, `SyNLessAggro`, `ElasticSyN`, `SyNBold`, `SyNBoldAff` | Runs, with ANTsPy's default `syn_metric="mattes"` (Mattes mutual information, `syn_sampling` histogram bins from 5 to 32) or with `syn_metric="CC"` (`syn_sampling` the CC radius, 1 to 8). The default call `registration(fixed, moving)` runs. |
 | `Translation`, `Similarity`, `TRSAA`, `antsRegistrationSyN[t]` | Refused: no Translation or Similarity transform. |
 | `antsRegistrationSyN[b]`, `[br]`, `[bo]` | Refused: no BSplineSyN transform. |
 | `antsRegistrationSyNRepro[...]`, `antsRegistrationSyNQuickRepro[...]` | Refused: no GC metric. |
@@ -61,26 +65,31 @@ Three rules hold for every argument:
 
 Any other name raises ANTsPy's `ValueError("... does not exist")`.
 
+No ANTsPy type runs more than one SyN stage. For several SyN stages, for example a whole-brain
+SyN followed by one restricted to a region of the template, use a stage-list recipe with
+{func}`~fastwarp.register_syn` (see [Several SyN stages](recipes.md#several-syn-stages)) or
+`fastwarp ants-registration` with several `-t SyN[...]` stages and one `-x` per stage.
+
 ## Arguments of `registration`
 
 | Argument | In FastWarp |
 | --- | --- |
-| `fixed`, `moving` | `ANTsImage`, 3-D and scalar; other dimensions or vector images are refused. ANTsPy's own checks (NaN voxels, different dimensions) raise ANTsPy's messages. |
+| `fixed`, `moving` | `ANTsImage`, 3D and scalar; other dimensions or vector images are refused. ANTsPy's own checks (NaN voxels, different dimensions) raise ANTsPy's messages. |
 | `initial_transform` | `None` (centres of intensity mass, or the identity for `SyNOnly` and `antsRegistrationSyN[so]`), `"Identity"`, or one file holding one affine transform (`.mat`, `.txt`, or an `.h5` such as the `Composite.h5` of a linear run; also as `"[file,1]"` for its inverse). A displacement field, more than one file, or ANTs' `"[fixed,moving,feature]"` form with file names is refused. |
 | `outprefix` | Text joined to the file names, as in ANTsPy; the folder is created when missing. `""` makes a private temporary folder (`tempfile.mkdtemp`) and the prefix `fw_` in it, where ANTsPy uses the race-prone `tempfile.mktemp`. |
-| `mask` | A fixed-image mask (non-zero voxels inside) for types whose last stage is linear. ANTsPy puts the mask on the last stage, so with a SyN stage it is refused: FastWarp's SyN stage has no mask. |
-| `moving_mask` | Refused. |
-| `mask_all_stages` | As in ANTsPy (with a mask only linear types run, where it changes nothing). |
+| `mask` | A fixed-image mask (non-zero voxels inside), on any grid. As in ANTsPy it applies to the last stage, and with `mask_all_stages` to every stage; the one mask option of an `antsRegistrationSyN[...]` type reaches every stage. See [Masks](normalization.md#masks). |
+| `moving_mask` | A moving-image mask (non-zero voxels inside), on any grid, applied as `mask` is. FastWarp applies a moving mask to SyN stages only, so it is refused where ANTsPy would give it to a Rigid or Affine stage: with a linear type, with `mask_all_stages=True` on a type with linear stages, and with the `antsRegistrationSyN[...]` types other than `[so]`. |
+| `mask_all_stages` | As in ANTsPy: the masks apply to every stage, not only to the last one. |
 | `grad_step`, `flow_sigma`, `total_sigma` | The SyN stage's step and field variances, for the types that use them. |
 | `aff_metric` | `"mattes"` (or `"MI"`); `"GC"` and `"meansquares"` are refused. |
 | `aff_sampling` | `32` only (the GPU's histogram bins). |
 | `aff_random_sampling_rate` | Any value in (0, 1]; samples on a regular grid, as ANTsPy asks. |
-| `syn_metric`, `syn_sampling` | `"CC"` with a radius from 1 to 8. |
+| `syn_metric`, `syn_sampling` | `"mattes"` (or `"MI"`) with 5 to 32 histogram bins, dense as in ANTsPy, or `"CC"` with a radius from 1 to 8. `"meansquares"` and `"demons"` are refused. |
 | `reg_iterations` | 1 to 10 levels; shrink factors and sigmas follow as in ANTsPy. |
 | `aff_iterations`, `aff_shrink_factors`, `aff_smoothing_sigmas` | As in ANTsPy for the linear types. A list is taken like a tuple; ANTsPy builds a broken argument from a list. |
 | `write_composite_transform` | `Composite.h5` and `InverseComposite.h5` only, as ANTs writes them. |
 | `verbose` | Prints the `antsRegistration` arguments (images by their argument names) and FastWarp's report of the run. |
-| `multivariate_extras` | One `("CC", fixed2, moving2, weight, radius)` with the main CC radius, for `SyNOnly` and `antsRegistrationSyN[s|sr|so]`: a second channel. `fixed2` must lie on `fixed`'s grid. More extras or other metrics are refused. |
+| `multivariate_extras` | One or more `("CC", fixed2, moving2, weight, radius)` or `("mattes", fixed2, moving2, weight, bins)`, for `SyNOnly`, `antsRegistrationSyN[s|sr|so]` and `antsRegistrationSyNQuick[s|sr|so]`: a further channel each. All CC channels of the stage share one radius and all mattes channels one number of bins. Each `fixed2` must lie on `fixed`'s grid. Other metrics are refused. |
 | `restrict_transformation` | All ones only (no restriction). |
 | `smoothing_in_mm` | As in ANTsPy, for the linear types. |
 | `singleprecision` | Accepted; the GPU computes in `float32` either way. `True` (the default) writes `float32` warp fields, `False` `float64`, as ANTs does. |
@@ -113,7 +122,7 @@ the default `whichtoinvert` of `invtransforms` inverts it; for a linear type pas
 | Argument | In FastWarp |
 | --- | --- |
 | `fixed` | The output grid and pixel type, an `ANTsImage`. ANTsPy's form with file names (`fixed` as a string) is refused. |
-| `moving` | A 3-D scalar `ANTsImage`. |
+| `moving` | A 3D scalar `ANTsImage`. |
 | `transformlist` | As in ANTsPy; a missing file raises `FileNotFoundError` with ANTsPy's message. |
 | `interpolator` | `"linear"`, `"nearestNeighbor"`, `"lanczosWindowedSinc"`. `"genericLabel"`, `"multiLabel"`, `"gaussian"`, `"bSpline"` and the other windowed sincs are refused. |
 | `imagetype` | `0` only. |
@@ -121,6 +130,20 @@ the default `whichtoinvert` of `invtransforms` inverts it; for a linear type pas
 | `compose` | Writes `compose + "comptx.nii.gz"` (or the `.h5` file it names) and returns its name, `float64` unless `singleprecision=True`, as ANTs writes it. |
 | `defaultvalue`, `verbose` | As in ANTsPy. |
 | `singleprecision` | Sets the type of a composed field (`float64` by default, `float32` with `True`). Resampled images are computed in `float32` either way, where ANTsPy computes in `float64` by default, and then cast to `fixed`'s pixel type. |
+
+## `joint_label_fusion`
+
+{func}`fastwarp.ants.joint_label_fusion` takes the arguments of ANTsPy's
+`ants.joint_label_fusion`, with its defaults (`beta=4`, `rho=0.01`, mean squares unless
+`usecor=True`), builds the `antsJointFusion` argument list ANTsPy builds and runs it on the CPU
+with the code of [`fastwarp ants-joint-fusion`](../cli.md#ants-joint-fusion) (see
+[Label fusion](label-fusion.md)). It returns what ANTsPy returns: the fused intensity image
+without labels, otherwise `segmentation` (the most probable label inside the mask, from the
+probability images, as ANTsPy computes it), `intensity`, `probabilityimages` and
+`segmentation_numbers`, in ANTsPy's order. Where ANTsPy is installed (as in CI), the test suite
+compares all of them with ANTsPy's, voxel for voxel, on textured test images.
+`max_lab_plus_one=True` is refused. Unlike ANTsPy, `no_zeroes=True` does not change the mask
+passed in (the result is the same), and the probability images are written to disk only with `output_prefix`.
 
 ## Argument lists
 

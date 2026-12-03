@@ -14,10 +14,10 @@ use fastwarp_reg::transform::{read_transform_file, AffineTransform, TransformEle
 use serde_json::{json, Value};
 
 use crate::args::{
-    ApplyArgs, Command, ComposeArgs, FitsArgs, GpuInfoArgs, LinearArgs, RecipeArgs, RegisterArgs,
-    TransformArg,
+    ApplyArgs, Command, Common, ComposeArgs, FitsArgs, GpuInfoArgs, LinearArgs, RecipeArgs,
+    RegisterArgs, TransformArg,
 };
-use crate::engine::{self, SynOutputs, SynRun};
+use crate::engine::{self, EngineChoice, EngineRequest, LevelSummary, SynOutputs, SynRun};
 use crate::image;
 use crate::recipe::{linear_stage_from_json, linear_to_json, Recipe};
 use crate::{CliError, ExitStatus};
@@ -38,6 +38,7 @@ pub(crate) fn dispatch(
         Command::Bench(a) => crate::bench::run(a, out, err),
         Command::AntsRegistration(a) => crate::ants::run::registration(&a.args, out, err),
         Command::AntsApplyTransforms(a) => crate::ants::run::apply(&a.args, out, err),
+        Command::AntsJointFusion(a) => crate::ants::joint_fusion::command(&a.args, out, err),
     }
 }
 
@@ -47,6 +48,28 @@ pub(crate) fn warn(err: &mut dyn Write, warnings: &[String]) {
         let _ = writeln!(err, "fastwarp: warning: {w}");
     }
     let _ = err.flush();
+}
+
+/// The engine `choice` with `adapter`, a fall back of `auto` to the CPU reported on standard
+/// error as a warning before the run starts.
+pub(crate) fn engine_request(
+    choice: EngineChoice,
+    adapter: Option<String>,
+    program: &'static str,
+) -> EngineRequest {
+    EngineRequest {
+        on_fallback: Some(std::sync::Arc::new(move |m: &str| {
+            eprintln!("{program}: warning: {m}");
+            Ok(())
+        })),
+        ..EngineRequest::new(choice, adapter)
+    }
+}
+
+/// The engine of `--engine` (default: `FASTWARP_ENGINE`, else the GPU) and `--adapter`.
+pub(crate) fn common_engine(c: &Common) -> Result<EngineRequest, CliError> {
+    let choice = EngineChoice::resolve(c.engine.as_deref())?;
+    Ok(engine_request(choice, c.adapter.clone(), "fastwarp"))
 }
 
 pub(crate) fn print(out: &mut dyn Write, text: &str) -> Result<(), CliError> {
@@ -78,7 +101,7 @@ pub(crate) fn read_json(path: &Path, what: &str) -> Result<Value, CliError> {
 
 pub(crate) fn load_recipe(path: Option<&Path>, channels: usize) -> Result<Recipe, CliError> {
     match path {
-        None => Ok(Recipe::cohort(channels)),
+        None => Recipe::try_cohort(channels).map_err(CliError::usage),
         Some(p) => {
             let v = read_json(p, "recipe")?;
             let base = p.parent().unwrap_or_else(|| Path::new(""));
@@ -102,9 +125,21 @@ fn grid_text(g: [usize; 3]) -> String {
     format!("{}x{}x{}", g[0], g[1], g[2])
 }
 
+fn level_json(l: &LevelSummary) -> Value {
+    json!({
+        "stage": l.stage,
+        "level": l.level,
+        "grid": l.grid_size,
+        "iterations": l.iterations,
+        "converged": l.converged,
+        "energy": l.energy,
+    })
+}
+
 pub(crate) fn syn_run_json(run: &SynRun) -> Value {
     let t = &run.timings;
     json!({
+        "engine": run.engine,
         "adapter": run.adapter,
         "grid": run.grid,
         "total_s": run.total_s,
@@ -114,13 +149,12 @@ pub(crate) fn syn_run_json(run: &SynRun) -> Value {
         "syn_s": t.syn_s,
         "warp_s": t.warp_s,
         "write_s": run.write_s,
-        "levels": run.levels.iter().map(|l| json!({
-            "level": l.level,
-            "grid": l.grid_size,
-            "iterations": l.iterations,
-            "converged": l.converged,
-            "energy": l.energy,
-        })).collect::<Vec<_>>(),
+        "levels": run.levels.iter().map(level_json).collect::<Vec<_>>(),
+        "syn_stages": run
+            .syn_stages()
+            .into_iter()
+            .map(|s| s.into_iter().map(level_json).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
         "affine_parameters": run.affine_parameters,
         "affine_center": run.affine_center,
         "initial_parameters": run.initial_parameters,
@@ -147,28 +181,35 @@ fn register(
     if let Some(mm) = a.iso_mm {
         engine::check_iso_mm(mm)?;
     }
-    let mut fixed_paths = vec![a.fixed.clone()];
-    let mut moving_paths = vec![a.moving.clone()];
-    fixed_paths.extend(a.fixed2.clone());
-    moving_paths.extend(a.moving2.clone());
-    engine::check_channels(fixed_paths.len(), moving_paths.len())?;
-    let recipe = load_recipe(a.recipe.as_deref(), fixed_paths.len())?;
-    for (i, p) in fixed_paths.iter().enumerate() {
-        image::check_nifti_name(p, if i == 0 { "fixed image" } else { "--fixed2" })?;
+    let request = common_engine(&a.common)?;
+    let pairs = a.channel_pairs();
+    let mut recipe = load_recipe(a.recipe.as_deref(), pairs.len())?;
+    for (f, _, fixed_role, _) in &pairs {
+        image::check_nifti_name(f, fixed_role)?;
     }
-    for (i, p) in moving_paths.iter().enumerate() {
-        image::check_nifti_name(p, if i == 0 { "moving image" } else { "--moving2" })?;
+    for (_, m, _, moving_role) in &pairs {
+        image::check_nifti_name(m, moving_role)?;
     }
-    let fixed = fixed_paths
+    let masks = [(&a.mask, "--mask"), (&a.moving_mask, "--moving-mask")];
+    for (path, role) in masks {
+        if let Some(p) = path {
+            image::check_nifti_name(p, role)?;
+        }
+    }
+    let fixed = pairs
         .iter()
-        .zip(["fixed image", "--fixed2"])
-        .map(|(p, role)| image::load(p, role))
+        .map(|(p, _, role, _)| image::load(p, role))
         .collect::<Result<Vec<_>, _>>()?;
-    let moving = moving_paths
+    let moving = pairs
         .iter()
-        .zip(["moving image", "--moving2"])
-        .map(|(p, role)| image::load(p, role))
+        .map(|(_, p, _, role)| image::load(p, role))
         .collect::<Result<Vec<_>, _>>()?;
+    let [fixed_mask, moving_mask] = masks.map(|(path, role)| {
+        path.as_deref()
+            .map(|p| image::load(p, role).map(MaskVolume::from_volume))
+            .transpose()
+    });
+    engine::apply_masks(&mut recipe, fixed_mask?, moving_mask?)?;
     let outputs_layout = engine::output_layout(a.outputs.name())?;
     prepare_prefix(&a.output)?;
     engine::check_out_folder(&a.output)?;
@@ -180,15 +221,7 @@ fn register(
         write_warped: a.write_warped,
         layout: outputs_layout,
     };
-    let run = engine::register_syn(
-        fixed,
-        moving,
-        Some(outputs),
-        iso_mm,
-        a.common.adapter.clone(),
-        None,
-        recipe,
-    )?;
+    let run = engine::register_syn(fixed, moving, Some(outputs), iso_mm, request, None, recipe)?;
     warn(err, &run.warnings);
     let files = &run.files;
     if a.common.json {
@@ -254,6 +287,7 @@ fn linear(a: LinearArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<Exi
         })
     })?;
     engine::check_winsorize(a.winsorize)?;
+    let request = common_engine(&a.common)?;
     image::check_nifti_name(&a.fixed, "fixed image")?;
     image::check_nifti_name(&a.moving, "moving image")?;
     if let Some(m) = &a.mask {
@@ -271,8 +305,8 @@ fn linear(a: LinearArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<Exi
         image::create_parent(&with_suffix(prefix, AFFINE_SUFFIX))?;
     }
     let use_mask = mask.is_some();
-    let mut prepared =
-        engine::open_linear(fixed, moving, mask, a.winsorize, a.common.adapter.clone())?;
+    let mut prepared = engine::open_linear(fixed, moving, mask, a.winsorize, request)?;
+    warn(err, &prepared.warnings);
     let start = initial.unwrap_or(prepared.com);
     let t = Instant::now();
     let mask = if use_mask {
@@ -303,6 +337,7 @@ fn linear(a: LinearArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<Exi
         print_json(
             out,
             &json!({
+                "engine": prepared.engine,
                 "adapter": prepared.adapter,
                 "parameters": fit.total.parameters(),
                 "center": fit.total.center,
@@ -385,7 +420,8 @@ fn compose(a: ComposeArgs, out: &mut dyn Write) -> Result<ExitStatus, CliError> 
 }
 
 fn recipe(a: RecipeArgs, out: &mut dyn Write) -> Result<ExitStatus, CliError> {
-    print_json(out, &Recipe::cohort(usize::from(a.channels)).to_json())?;
+    let recipe = Recipe::try_cohort(a.channels as usize).map_err(CliError::usage)?;
+    print_json(out, &recipe.to_json())?;
     Ok(ExitStatus::Ok)
 }
 
@@ -408,6 +444,7 @@ fn fits(a: FitsArgs, out: &mut dyn Write) -> Result<ExitStatus, CliError> {
     if let Some(mm) = a.iso_mm {
         engine::check_iso_mm(mm)?;
     }
+    let request = common_engine(&a.common)?;
     image::check_nifti_name(&a.fixed, "fixed image")?;
     if let Some(m) = &a.moving {
         image::check_nifti_name(m, "moving image")?;
@@ -422,19 +459,21 @@ fn fits(a: FitsArgs, out: &mut dyn Write) -> Result<ExitStatus, CliError> {
         .as_deref()
         .map(|p| image::grid(p, "moving image").map(|g| engine::iso_dims(&g, iso_mm)))
         .transpose()?;
-    let channels = usize::from(a.channels);
+    let channels = a.channels as usize;
     let recipe = load_recipe(a.recipe.as_deref(), channels)?;
-    let check = engine::capacity_check(
+    let (checked, check) = engine::capacity_check(
         dims,
         moving_dims,
         channels,
-        a.common.adapter.clone(),
+        &request,
         &recipe,
+        &engine::MaskDims::default(),
     )?;
     if a.common.json {
         print_json(
             out,
             &json!({
+                "engine": checked,
                 "fits": check.is_ok(),
                 "grid": dims,
                 "moving_grid": moving_dims.unwrap_or(dims),
@@ -454,9 +493,9 @@ fn fits(a: FitsArgs, out: &mut dyn Write) -> Result<ExitStatus, CliError> {
             Err(why) => print(out, &format!("does not fit: {what}: {why}\n"))?,
         }
     }
-    Ok(if check.is_ok() {
-        ExitStatus::Ok
-    } else {
-        ExitStatus::GpuCapacity
+    Ok(match (&check, checked) {
+        (Ok(()), _) => ExitStatus::Ok,
+        (Err(_), "cpu") => ExitStatus::HostMemory,
+        (Err(_), _) => ExitStatus::GpuCapacity,
     })
 }

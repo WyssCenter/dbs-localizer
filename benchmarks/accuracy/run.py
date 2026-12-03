@@ -35,11 +35,33 @@ from typing import Any
 from . import datasets, recipes, timing
 
 ENGINES = ("fastwarp", "ants")
+#: A second ANTs run of a pair with another random seed (``--engine ants_repeat``), which gives
+#: the ANTs-against-ANTs differences the FastWarp-against-ANTs ones are read against.
+REPEAT = "ants_repeat"
+ALL_ENGINES = (*ENGINES, REPEAT)
+#: The random seed of :data:`REPEAT` (the recipes' own is 20260910).
+REPEAT_SEED_VALUE = 20260911
+#: The random seed of the rigid alignment of an image to another of the same subject.
+ALIGN_SEED = 20260910
 #: File-name prefix of the transforms in an engine folder (``reg_Composite.h5``, ...).
 PREFIX = "reg_"
 ANTSPY_REGISTRATION = (
     "import sys, ants; sys.exit(int(ants.lib.antsRegistration(sys.argv[1:]) or 0))"
 )
+#: Runs ``ants.registration`` of an ANTsPy-call recipe in a child process: the arguments come
+#: as JSON in argv[1], the seconds of the call are printed after the ANTs log.
+ANTSPY_CALL = (
+    "import json, sys, time\n"
+    "import ants\n"
+    "a = json.loads(sys.argv[1])\n"
+    "ants.config._random_seed = a['seed']\n"
+    "fixed, moving = ants.image_read(a['fixed']), ants.image_read(a['moving'])\n"
+    "t0 = time.perf_counter()\n"
+    "ants.registration(fixed, moving, outprefix=a['outprefix'], write_composite_transform=True, "
+    "verbose=True, **a['kwargs'])\n"
+    "print('benchmark: ants.registration seconds', time.perf_counter() - t0, flush=True)\n"
+)
+_CALL_SECONDS = re.compile(r"^benchmark: ants\.registration seconds (\S+)\s*$", re.MULTILINE)
 ITK_THREADS = "ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS"
 
 #: Seconds used by ``plan`` until the work folder has measured ones (guesses, not
@@ -175,22 +197,41 @@ def _record(folder: Path) -> dict[str, Any] | None:
         return None
 
 
-def same_config(record: dict[str, Any] | None, rec: dict | None, iso_mm: float | None) -> bool:
-    """Whether a ``run.json`` was made with ``rec`` and ``iso_mm`` (``None`` matches any)."""
+def same_config(
+    record: dict[str, Any] | None,
+    rec: dict | None,
+    iso_mm: float | None,
+    fastwarp_engine: str | None = None,
+) -> bool:
+    """Whether a ``run.json`` was made with ``rec`` and ``iso_mm`` (``None`` matches any) and, when
+    ``fastwarp_engine`` is given, on that FastWarp engine (a record without one ran on the GPU)."""
     if record is None:
         return False
-    if rec is not None and record.get("recipe") != rec:
+    if rec is not None and not recipes.same_recipe(record.get("recipe"), rec):
+        return False
+    if fastwarp_engine is not None and record.get("fastwarp_engine", "gpu") != fastwarp_engine:
         return False
     return iso_mm is None or record.get("iso_mm") == iso_mm
 
 
-def engine_done(folder: Path, rec: dict | None = None, iso_mm: float | None = None) -> bool:
-    """Whether an engine folder holds a successful run (of ``rec`` at ``iso_mm``, if given)."""
+def pair_stale(meta: dict[str, Any], rec: dict, iso_mm: float) -> bool:
+    """Whether a ``pair.json`` was made for another recipe or grid than ``rec`` at ``iso_mm``."""
+    return not recipes.same_recipe(meta.get("recipe"), rec) or meta.get("iso_mm") != iso_mm
+
+
+def engine_done(
+    folder: Path,
+    rec: dict | None = None,
+    iso_mm: float | None = None,
+    fastwarp_engine: str | None = None,
+) -> bool:
+    """Whether an engine folder holds a successful run (of ``rec`` at ``iso_mm``, on
+    ``fastwarp_engine``, if given)."""
     record = _record(folder)
     return (
         record is not None
         and record.get("status") == "ok"
-        and same_config(record, rec, iso_mm)
+        and same_config(record, rec, iso_mm, fastwarp_engine)
         and composite(folder).is_file()
         and inverse_composite(folder).is_file()
     )
@@ -477,25 +518,67 @@ def prep_folder(ds: datasets.Dataset, sid: str, work: Path, iso_mm: float) -> Pa
     return work / ds.key / "prep" / f"iso{iso_mm:g}mm" / sid
 
 
+def align_rigidly(img, reference, folder: Path):
+    """``img`` aligned rigidly onto ``reference`` (ANTsPy's ``Rigid``: Mattes MI, random seed
+    :data:`ALIGN_SEED`) and resampled linearly onto its grid; the transform and a record of it
+    stay in ``folder``."""
+    import ants
+
+    folder.mkdir(parents=True, exist_ok=True)
+    before = ants.config._random_seed
+    ants.config._random_seed = ALIGN_SEED
+    try:
+        reg = ants.registration(
+            fixed=reference,
+            moving=img,
+            type_of_transform="Rigid",
+            outprefix=(folder / "align_").as_posix(),
+        )
+    finally:
+        ants.config._random_seed = before
+    out = ants.apply_transforms(
+        fixed=reference, moving=img, transformlist=reg["fwdtransforms"], interpolator="linear"
+    )
+    _write_json(
+        folder / "align.json",
+        {
+            "type_of_transform": "Rigid",
+            "random_seed": ALIGN_SEED,
+            "transforms": [str(t) for t in reg["fwdtransforms"]],
+            "antspyx": ants.__version__,
+            "recorded": _now(),
+        },
+    )
+    return out
+
+
 def prepare_moving(ds: datasets.Dataset, sid: str, data: Path, work: Path, iso_mm: float) -> Path:
     """The moving image both engines register: the subject's image, resampled linearly to an
     ``iso_mm`` grid (cached) when its spacing differs, as the fixed image is. FastWarp would
-    otherwise resample it internally while ANTs samples the native image."""
+    otherwise resample it internally while ANTs samples the native image. A subject with an
+    ``align_to`` image is first aligned rigidly onto it (:func:`align_rigidly`), again when the
+    cached alignment was made with another seed."""
     import ants
 
-    source = data / ds.key / ds.subject(sid).image
-    target = prep_folder(ds, sid, work, iso_mm) / "moving_registration.nii.gz"
-    if target.is_file():
+    subj = ds.subject(sid)
+    root = data / ds.folder
+    source = root / subj.image
+    folder = prep_folder(ds, sid, work, iso_mm)
+    target = folder / "moving_registration.nii.gz"
+    if target.is_file() and (
+        not subj.align_to or _read_json(folder / "align.json").get("random_seed") == ALIGN_SEED
+    ):
         return target
     img = ants.image_read(str(source))
-    if _on_grid(img, iso_mm):
+    if subj.align_to:
+        img = align_rigidly(img, ants.image_read(str(root / subj.align_to)), folder)
+    elif _on_grid(img, iso_mm):
         return source
+    if not _on_grid(img, iso_mm):
+        img = ants.resample_image(img, (iso_mm,) * 3, use_voxels=False, interp_type=0)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name("tmp_" + target.name)
-    ants.image_write(
-        ants.resample_image(img, (iso_mm,) * 3, use_voxels=False, interp_type=0).clone("float"),
-        str(tmp),
-    )
+    ants.image_write(img.clone("float"), str(tmp))
     os.replace(tmp, target)
     return target
 
@@ -520,10 +603,11 @@ def prepare_fixed(
         if meta.get("iso_mm") == iso_mm and all(Path(p).is_file() for p in meta["files"].values()):
             return meta
     subj = ds.subject(sid)
-    img = ants.image_read(str(data / ds.key / subj.image))
-    labels = ants.image_read(str(data / ds.key / subj.labels)) if subj.labels else None
-    mask = ants.image_read(str(data / ds.key / subj.mask)) if subj.mask else None
-    structures = {label: ants.image_read(str(data / ds.key / rel)) for label, rel in subj.masks}
+    root = data / ds.folder
+    img = ants.image_read(str(root / subj.image))
+    labels = ants.image_read(str(root / subj.labels)) if subj.labels else None
+    mask = ants.image_read(str(root / subj.mask)) if subj.mask else None
+    structures = {label: ants.image_read(str(root / rel)) for label, rel in subj.masks}
     others = [(labels, "labels"), (mask, "mask")]
     others += [(m, f"structure mask {label}") for label, m in structures.items()]
     for other, what in others:
@@ -573,8 +657,45 @@ def prepare_fixed(
     return meta
 
 
+def settled_engine(rec: dict, adapter: str | None) -> tuple[str, str | None]:
+    """The engine FastWarp runs ``rec`` on, as the library settles it (``FASTWARP_ENGINE``,
+    else the GPU; ``auto`` falls back to the CPU engine without a usable GPU), and the adapter
+    to pass with it. Without a usable GPU on the GPU engine it stays ``gpu``, which the
+    capacity check then reports as a skip."""
+    import fastwarp
+    from fastwarp._api import _settled_engine
+
+    try:
+        return _settled_engine(None, adapter, None if recipes.is_antspy(rec) else rec)
+    except fastwarp.GpuUnavailableError:
+        return "gpu", adapter
+
+
+def settle_for_run(rec: dict, adapter: str | None) -> tuple[str, str | None]:
+    """:func:`settled_engine`, once for a whole run: a configuration the library refuses (an
+    unknown ``FASTWARP_ENGINE``, an adapter with the CPU engine, an adapter that matches no GPU)
+    ends the run with a message that names the variable."""
+    import fastwarp
+
+    try:
+        return settled_engine(rec, adapter)
+    except (ValueError, fastwarp.AdapterNotFoundError) as e:
+        variable = os.environ.get("FASTWARP_ENGINE", "")
+        raise SystemExit(
+            f"the FastWarp engine cannot be settled (FASTWARP_ENGINE={variable!r}, "
+            f"adapter={adapter!r}): {e}"
+        ) from e
+
+
 def run_fastwarp(
-    fixed: Path, moving: Path, out: Path, rec: dict, *, iso_mm: float, adapter: str | None
+    fixed: Path,
+    moving: Path,
+    out: Path,
+    rec: dict,
+    *,
+    iso_mm: float,
+    adapter: str | None,
+    settled: tuple[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """One FastWarp registration; returns the ``run.json`` content."""
     import ants
@@ -592,7 +713,11 @@ def run_fastwarp(
     fixed_img = ants.image_read(str(fixed))
     moving_img = ants.image_read(str(moving))
     record["read_s"] = time.perf_counter() - t_read
-    if not fastwarp.fits_gpu(fixed_img, moving_img, iso_mm=iso_mm, adapter=adapter):
+    engine, adapter = settled or settled_engine(rec, adapter)
+    record["fastwarp_engine"] = engine
+    if engine == "gpu" and not fastwarp.fits_gpu(
+        fixed_img, moving_img, iso_mm=iso_mm, adapter=adapter
+    ):
         record.update(status="skipped", reason="no GPU, or the grid does not fit the GPU")
         return record
     t0 = time.perf_counter()
@@ -604,8 +729,13 @@ def run_fastwarp(
             iso_mm=iso_mm,
             adapter=adapter,
             recipe=rec,
+            engine=engine,
         )
-    except (fastwarp.GpuUnavailableError, fastwarp.GpuCapacityError) as e:
+    except (
+        fastwarp.GpuUnavailableError,
+        fastwarp.GpuCapacityError,
+        fastwarp.HostMemoryError,
+    ) as e:
         record.update(status="skipped", reason=str(e))
         return record
     except Exception as e:
@@ -615,10 +745,138 @@ def run_fastwarp(
     record["finished"] = _now()
     record["info"] = info
     record["timings"] = timing.fastwarp_registration_timings(info)
-    record["recipe_matches"] = info.get("recipe") == rec
+    record["recipe_matches"] = recipes.same_recipe(info.get("recipe"), rec)
     record["status"] = "ok" if record["recipe_matches"] else "failed"
     if not record["recipe_matches"]:
         record["error"] = "FastWarp reports a recipe other than the one requested"
+    return record
+
+
+def run_fastwarp_call(
+    fixed: Path,
+    moving: Path,
+    out: Path,
+    rec: dict,
+    *,
+    iso_mm: float,
+    adapter: str | None,
+    settled: tuple[str, str | None] | None = None,
+) -> dict[str, Any]:
+    """One ``fastwarp.ants.registration`` of an ANTsPy-call recipe, with the composite
+    transforms written; returns the ``run.json`` content. Its time is the wall time of the call."""
+    import ants
+    import fastwarp
+    import fastwarp.ants as fwa
+
+    seed = recipes.antspy_seed(rec)
+    record: dict[str, Any] = {
+        "engine": "fastwarp",
+        "started": _now(),
+        "recipe": rec,
+        "iso_mm": iso_mm,
+        "call": "fastwarp.ants.registration",
+        "arguments": {"kwargs": recipes.antspy_kwargs(rec), "seed": seed},
+        "fixed_image": str(fixed),
+        "moving_image": str(moving),
+    }
+    t_read = time.perf_counter()
+    fixed_img = ants.image_read(str(fixed))
+    moving_img = ants.image_read(str(moving))
+    record["read_s"] = time.perf_counter() - t_read
+    engine, adapter = settled or settled_engine(rec, adapter)
+    record["fastwarp_engine"] = engine
+    before = ants.config._random_seed
+    ants.config._random_seed = seed
+    t0 = time.perf_counter()
+    try:
+        fwa.registration(
+            fixed_img,
+            moving_img,
+            outprefix=(out / PREFIX).as_posix(),
+            write_composite_transform=True,
+            adapter=adapter,
+            engine=engine,
+            **record["arguments"]["kwargs"],
+        )
+    except (
+        fastwarp.GpuUnavailableError,
+        fastwarp.GpuCapacityError,
+        fastwarp.HostMemoryError,
+    ) as e:
+        record.update(status="skipped", reason=str(e))
+        return record
+    except Exception as e:
+        record.update(status="failed", error=f"{type(e).__name__}: {e}")
+        return record
+    finally:
+        ants.config._random_seed = before
+    record["wall_s"] = time.perf_counter() - t0
+    record["finished"] = _now()
+    record["timings"] = {
+        "linear_s": None,
+        "syn_s": None,
+        "total_s": record["wall_s"],
+        "source": "wall time of fastwarp.ants.registration",
+    }
+    ok = composite(out).is_file() and inverse_composite(out).is_file()
+    record["status"] = "ok" if ok else "failed"
+    if not ok:
+        record["error"] = "fastwarp.ants.registration wrote no composite transforms"
+    return record
+
+
+def run_ants_call(
+    fixed: Path,
+    moving: Path,
+    out: Path,
+    rec: dict,
+    *,
+    threads: int | None,
+    timeout_s: float | None,
+    iso_mm: float,
+    engine: str = "ants",
+    seed: int | None = None,
+    ants_version: str | None = None,
+) -> dict[str, Any]:
+    """One ``ants.registration`` of an ANTsPy-call recipe in a child process (ANTsPy's own
+    ANTs, ``ants.config._random_seed`` set to ``seed``, else to the recipe's), with the
+    composite transforms written; returns the ``run.json`` content, with the stage times read
+    from its log. ``ants_version`` is recorded: the version of ANTsPy's ANTs."""
+    args = {
+        "fixed": fixed.as_posix(),
+        "moving": moving.as_posix(),
+        "outprefix": (out / PREFIX).as_posix(),
+        "kwargs": recipes.antspy_kwargs(rec),
+        "seed": recipes.antspy_seed(rec) if seed is None else seed,
+    }
+    record: dict[str, Any] = {
+        "engine": engine,
+        "started": _now(),
+        "recipe": rec,
+        "iso_mm": iso_mm,
+        "call": "ants.registration",
+        "arguments": args,
+        "program": "ANTsPy",
+        "ants_version": ants_version,
+        "itk_threads": threads,
+    }
+    log = out / "ants.log"
+    cmd = [sys.executable, "-I", "-c", ANTSPY_CALL, json.dumps(args)]
+    code, wall = run_child(cmd, log, child_env(threads), timeout_s)
+    if code is None:
+        record.update(status="failed", error=f"timed out after {timeout_s} s")
+        return record
+    record["wall_s"] = wall
+    record["finished"] = _now()
+    record["exit_code"] = code
+    text = log.read_text(encoding="utf-8", errors="replace")
+    record["timings"] = timing.ants_registration_timings(text)
+    m = _CALL_SECONDS.search(text)
+    record["timings"]["call_s"] = float(m.group(1)) if m else None
+    ok = code == 0 and composite(out).is_file() and inverse_composite(out).is_file()
+    record["status"] = "ok" if ok else "failed"
+    if not ok:
+        record["error"] = f"ants.registration exited with {code}; see {log.name}"
     return record
 
 
@@ -632,19 +890,27 @@ def run_ants(
     ants_dir: Path | None,
     timeout_s: float | None,
     iso_mm: float,
+    engine: str = "ants",
+    seed: int | None = None,
+    ants_version: str | None = None,
 ) -> dict[str, Any]:
-    """One ``antsRegistration`` in a child process; returns the ``run.json`` content, with the
-    stage times read from its log (:func:`timing.ants_registration_timings`)."""
-    argv = recipes.ants_argv(rec, fixed.as_posix(), moving.as_posix(), (out / PREFIX).as_posix())
+    """One ``antsRegistration`` in a child process (with ``seed`` instead of the recipe's, if
+    given); returns the ``run.json`` content, with the stage times read from its log
+    (:func:`timing.ants_registration_timings`) and ``ants_version``, the version the program
+    reports."""
+    argv = recipes.ants_argv(
+        rec, fixed.as_posix(), moving.as_posix(), (out / PREFIX).as_posix(), seed=seed
+    )
     cmd = [*ants_program(ants_dir), *argv]
     env = child_env(threads)
     record: dict[str, Any] = {
-        "engine": "ants",
+        "engine": engine,
         "started": _now(),
         "recipe": rec,
         "iso_mm": iso_mm,
         "argv": argv,
         "program": "ANTsPy" if ants_dir is None else cmd[0],
+        "ants_version": ants_version,
         "itk_threads": threads,
     }
     log = out / "ants.log"
@@ -663,6 +929,53 @@ def run_ants(
     if not ok:
         record["error"] = f"antsRegistration exited with {code}; see {log.name}"
     return record
+
+
+def check_ants_options(rec: dict, ants_dir: Path | None, want: str | None) -> None:
+    """Refuse ``--ants-dir`` and ``--ants-version`` with an ANTsPy-call recipe, whose ANTs is
+    ANTsPy's own."""
+    if recipes.is_antspy(rec) and (ants_dir is not None or want is not None):
+        raise ValueError(
+            "an ANTsPy-call recipe runs ANTsPy's own ANTs; --ants-dir and --ants-version do not "
+            "apply to it"
+        )
+
+
+def ants_identity(record: dict[str, Any]) -> tuple[Any, Any]:
+    """The ANTs a registration ``run.json`` ran: its program (``"ANTsPy"``, or the program's
+    path, resolved and case-normalised) and version (for records without ``ants_version``, the
+    version of their ``environment``); ``None`` where unknown."""
+    version = record.get("ants_version") or (record.get("environment") or {}).get("ants_version")
+    program = record.get("program")
+    if program and program != "ANTsPy":
+        program = os.path.normcase(str(Path(program).resolve()))
+    return program, version
+
+
+def check_same_ants(a: dict[str, Any], b: dict[str, Any]) -> None:
+    """Refuse to compare two ANTs runs (``run.json``) made by different ANTs programs or
+    versions, or when either is unknown."""
+    ia, ib = ants_identity(a), ants_identity(b)
+    if None in ia or None in ib:
+        raise ValueError(f"the ANTs of a run is unknown: {ia} and {ib}")
+    if ia != ib:
+        raise ValueError(f"the two ANTs runs used different ANTs: {ia} and {ib}")
+
+
+def check_ants_version(
+    env: dict[str, Any], want: str | None, rec: dict, engines: tuple[str, ...]
+) -> None:
+    """Refuse a run whose ``antsRegistration`` (``env["ants_version"]``) does not start with
+    ``want``, when it runs one (an ANTs engine and a recipe with stages)."""
+    check_ants_options(rec, None, want)
+    if want is None or not set(engines) - {"fastwarp"}:
+        return
+    got = env.get("ants_version") or ""
+    if not str(got).startswith(want):
+        raise RuntimeError(
+            f"antsRegistration ({env.get('ants_program')}) reports version {got!r}, not {want}; "
+            "give the folder of that ANTs with --ants-dir"
+        )
 
 
 def _row(dataset: str, pair: str, engine: str, status: str | None, ran: bool) -> dict:
@@ -684,24 +997,31 @@ def run(
     adapter: str | None = None,
     retry_failed: bool = False,
     ants_timeout_s: float | None = 4 * 3600.0,
+    ants_version: str | None = None,
     log: Callable[[str], None] = print,
 ) -> list[dict[str, Any]]:
     """Register every selected pair with every engine not done yet; returns one row per
     pair and engine with its status. ``threads`` caps the CPU threads of both engines (``None``:
-    all cores)."""
+    all cores). ``ants_version``: refuse to start unless the ``antsRegistration`` the recipe
+    runs reports a version that starts with it. An ANTsPy-call recipe runs ANTsPy's own ANTs and
+    refuses ``ants_dir`` and ``ants_version``."""
     for e in engines:
-        if e not in ENGINES:
+        if e not in ALL_ENGINES:
             raise ValueError(f"unknown engine {e!r}")
     rec = recipes.recipe(recipe_name)
+    check_ants_options(rec, ants_dir, ants_version)
     rows = []
     caller = thread_env()
     with RunLock(work), rayon_threads(threads):
         env = environment(ants_dir=ants_dir, threads=threads, adapter=adapter, caller_env=caller)
+        check_ants_version(env, ants_version, rec, engines)
         _write_json(work / "environment.json", env)
+        settled = settle_for_run(rec, adapter) if "fastwarp" in engines else None
+        fastwarp_engine = None if settled is None else settled[0]
         log(f"fastwarp {env.get('fastwarp')}, ANTsPy {env.get('antspyx')}, GPU {env.get('gpu')}")
         for key in keys:
             ds = datasets.get(key)
-            if not (data / ds.key / ".fetched.json").is_file():
+            if not ds.fetched_marker(data).is_file():
                 raise RuntimeError(f"{ds.key} is not fetched into {data}; run fetch first")
             n = pairs if pairs is not None else (ds.quick_pairs if quick else ds.default_pairs)
             selected = select_pairs(ds, n)
@@ -713,15 +1033,18 @@ def run(
                 for engine in engines:
                     out = folder / engine
                     record = _record(out)
-                    same = same_config(record, rec, iso_mm)
+                    same = same_config(
+                        record, rec, iso_mm, fastwarp_engine if engine == "fastwarp" else None
+                    )
                     status = None if record is None else record.get("status")
                     skip_failed = same and status in ("failed", "skipped") and not retry_failed
-                    if engine_done(out, rec, iso_mm) or skip_failed:
+                    fw = fastwarp_engine if engine == "fastwarp" else None
+                    if engine_done(out, rec, iso_mm, fw) or skip_failed:
                         rows.append(_row(ds.key, folder.name, engine, status, False))
                     else:
                         todo.append(engine)
                 pair_meta = _read_json(folder / "pair.json")
-                stale = pair_meta.get("recipe") != rec or pair_meta.get("iso_mm") != iso_mm
+                stale = pair_stale(pair_meta, rec, iso_mm)
                 if not todo and not stale:
                     continue
                 try:
@@ -764,12 +1087,33 @@ def run(
                     out = folder / engine
                     out.mkdir(parents=True, exist_ok=True)
                     log(f"[{i}/{len(selected)}] {folder.name} {engine} ...")
+                    seed = REPEAT_SEED_VALUE if engine == REPEAT else None
                     try:
                         if engine == "fastwarp":
+                            runner = run_fastwarp_call if recipes.is_antspy(rec) else run_fastwarp
                             with itk_threads(threads):
-                                record = run_fastwarp(
-                                    fixed, moving, out, rec, iso_mm=iso_mm, adapter=adapter
+                                record = runner(
+                                    fixed,
+                                    moving,
+                                    out,
+                                    rec,
+                                    iso_mm=iso_mm,
+                                    adapter=adapter,
+                                    settled=settled,
                                 )
+                        elif recipes.is_antspy(rec):
+                            record = run_ants_call(
+                                fixed,
+                                moving,
+                                out,
+                                rec,
+                                threads=threads,
+                                timeout_s=ants_timeout_s,
+                                iso_mm=iso_mm,
+                                engine=engine,
+                                seed=seed,
+                                ants_version=env.get("ants_version"),
+                            )
                         else:
                             record = run_ants(
                                 fixed,
@@ -780,6 +1124,9 @@ def run(
                                 ants_dir=ants_dir,
                                 timeout_s=ants_timeout_s,
                                 iso_mm=iso_mm,
+                                engine=engine,
+                                seed=seed,
+                                ants_version=env.get("ants_version"),
                             )
                     except Exception as e:
                         record = {

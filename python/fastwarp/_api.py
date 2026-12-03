@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import warnings
 from collections.abc import Mapping, Sequence
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from os import PathLike, fspath
 from pathlib import Path
 from typing import Any
@@ -15,17 +16,22 @@ from typing import Any
 import numpy as np
 
 from ._core import (
+    AdapterNotFoundError,
     CancelToken,
     GpuUnavailableError,
+    RegistrationCancelled,
     gpu_info,
 )
 from ._core import LinearSession as _LinearSession
+from ._core import ants_apply_transforms as _ants_apply_transforms
+from ._core import ants_joint_fusion as _ants_joint_fusion
 from ._core import apply_transforms as _apply_transforms
-from ._core import check_linear_stage as _check_linear_stage
 from ._core import cohort_recipe as _cohort_recipe
 from ._core import compose_field as _compose_field
 from ._core import fits_gpu as _fits_gpu
 from ._core import register_syn as _register_syn
+from ._core import registrations_at_once as _registrations_at_once
+from ._core import settle_engine as _settle_engine
 
 #: The citation of FastWarp as one line of text, for method sections and logs.
 CITATION = (
@@ -49,7 +55,7 @@ def _image_args(img: Any) -> tuple:
     if arr.dtype not in (np.float32, np.float64):
         arr = arr.astype(np.float32)
     if arr.ndim != 3:
-        raise ValueError(f"expected a 3-D image, got shape {arr.shape}")
+        raise ValueError(f"expected a 3D image, got shape {arr.shape}")
     # A view for the x-fastest (Fortran-ordered) arrays ANTs returns; copied only otherwise.
     flat = arr.ravel(order="F")
     d = np.asarray(direction, dtype=np.float64).reshape(3, 3)
@@ -100,24 +106,28 @@ def register_syn(
     cancel: CancelToken | None = None,
     recipe: Mapping[str, Any] | None = None,
     outputs: str = "composite",
+    fixed_mask: Any | None = None,
+    moving_mask: Any | None = None,
+    engine: str | None = None,
 ) -> dict[str, Any]:
-    """Register ``moving`` onto ``fixed`` on the GPU and write ANTs transform files.
+    """Register ``moving`` onto ``fixed`` and write ANTs transform files.
 
     By default the registration runs a centre-of-mass start, a rigid and an affine stage (Mattes
     mutual information on the first image of each side), then a SyN stage (symmetric normalization,
     the deformable registration of ANTs; neighbourhood cross-correlation on every image), on an
     isotropic grid of ``iso_mm`` millimetres built from the first fixed image. A stage-list
-    ``recipe`` can choose another start and other stages.
+    ``recipe`` can choose another start and other stages, and the recipe's ``channel_metrics``
+    Mattes mutual information for SyN channels of different contrast.
 
     Parameters
     ----------
     fixed : ANTsImage, tuple or list
-        The image to register onto, or a list of two images (for example a T1-weighted and a
-        T2-weighted scan). An image is an ``ANTsImage`` or a tuple
+        The image to register onto, or a list of one or more images (for example a T1-weighted, a
+        T2-weighted and a FGATIR scan). An image is an ``ANTsImage`` or a tuple
         ``(array, spacing, origin, direction)`` in ITK (LPS) geometry.
     moving : ANTsImage, tuple or list
-        The image to register, or a list of as many images as ``fixed``. A second moving image
-        must already be aligned to the first one.
+        The image to register, or a list of as many images as ``fixed``. The further moving
+        images must already be aligned to the first one.
     out_prefix : str or os.PathLike
         Prefix of the output files, joined to the file names as text, as in ANTs: ``"out/sub_"``
         gives ``out/sub_Composite.h5``. A string that ends in a path separator, such as
@@ -141,41 +151,77 @@ def register_syn(
         (``"com"``, the default; ``"identity"``; a ``pathlib.Path`` or ``{"path": ..., "invert":
         bool}`` to a file with one affine; or ``(parameters, center)``) and the stages (dicts with
         ``"transform"`` set to ``"rigid"``, ``"affine"`` or ``"syn"``: any number of linear stages,
-        then at most one SyN stage). Both forms take ``"winsorize"``: ``[lower, upper]``
-        quantiles (default ``[0.005, 0.995]``) or ``None`` for a plain rescale to [0, 1]. A stage
-        or field left out keeps its default.
+        then any number of SyN stages, which must end with the same shrink factor). In a stage
+        list, ``"fixed_mask": False`` on a stage, or ``"moving_mask": False`` on a SyN stage,
+        keeps that mask of the call out of that stage (both default to ``True``). Both forms take
+        ``"winsorize"``: ``[lower, upper]`` quantiles (default ``[0.005, 0.995]``) or ``None`` for
+        a plain rescale to [0, 1]. A stage or field left out keeps its default. See
+        :doc:`/guide/recipes`.
     outputs : {"composite", "split", "both"}, default "composite"
         Which transform files to write: the composites ``Composite.h5`` and
         ``InverseComposite.h5`` with ``0GenericAffine.mat``; ANTs' separate files
         ``0GenericAffine.mat``, ``1Warp.nii.gz`` and ``1InverseWarp.nii.gz``; or both. See
         :data:`OUTPUT_LAYOUTS`.
+    fixed_mask : ANTsImage or tuple, optional
+        A mask in the space of the fixed image, on any grid; its non-zero voxels are inside. Every
+        stage uses only the parts of the images inside it, as ``antsRegistration --masks
+        [fixedMask,...]`` given once, except the stages of a stage-list recipe that switch it off
+        (``"fixed_mask": False``). Use it to leave out, for example, a lesion in the fixed image,
+        or to restrict a last SyN stage to a region. See :doc:`/guide/normalization`.
+    moving_mask : ANTsImage or tuple, optional
+        A mask in the space of the moving image, on any grid; its non-zero voxels are inside. The
+        SyN stages use only the parts of the images inside it (except those of a stage-list recipe
+        that switch it off with ``"moving_mask": False``), so that a lesion or a resection cavity
+        outside the mask does not drive the deformation. The linear stages do not use it, and a
+        recipe without a SyN stage refuses it.
+    engine : {"gpu", "cpu", "auto"}, optional
+        The engine. ``"gpu"`` needs a usable GPU. ``"cpu"`` runs the ``float64`` reference engine
+        on all host threads: much slower than the GPU (minutes instead of seconds for a 1 mm head),
+        with results that agree with the GPU's within tolerance, not bit for bit. ``"auto"`` uses
+        the GPU, or the CPU engine with a ``UserWarning`` when there is no usable GPU. By default
+        the ``FASTWARP_ENGINE`` environment variable applies, if set, and otherwise ``"gpu"``. See
+        :doc:`/guide/cpu`.
 
     Returns
     -------
     dict
         Timings in seconds (``total_s``, ``resample_s``, ``preprocess_s``, ``linear_s``, ``syn_s``,
-        ``warp_s``, ``write_s``), the GPU with its graphics API and type (``adapter``), the
+        ``warp_s``, ``write_s``), the engine that ran (``engine``: ``"gpu"`` or ``"cpu"``), the
+        GPU with its graphics API and type, or ``"cpu (f64, N threads)"`` (``adapter``), the
         registration grid size (``grid``), one ``(level, grid_size, iterations, converged,
-        energy)`` tuple per SyN level (``levels``, empty without SyN), the combined affine
+        energy)`` tuple per SyN level (``levels``: the levels of every SyN stage, one stage after
+        the other; empty without SyN), the same tuples grouped by SyN stage (``syn_stages``: one
+        list per SyN stage), the combined affine
         (``affine_parameters``, ``affine_center``), the start (``initial_parameters``,
         ``initial_center``), one dict per linear stage (``linear_stages``), whether a SyN stage ran
         (``deformable``), the paths written (``files``), ``peak_gpu_bytes``,
-        ``memory_budget_bytes``, the full ``recipe`` that ran, and ``warnings``: one message per
+        ``memory_budget_bytes`` (both ``None`` on the CPU engine), the full ``recipe`` that ran,
+        and ``warnings``: one message per
         linear level that was skipped because its samples left the metric undefined (each is
         also emitted as a ``UserWarning``).
 
     Raises
     ------
     ValueError
-        An argument or the recipe is invalid. Checked before the GPU is opened.
+        An argument or the recipe is invalid, a mask is not a 3D image or has no voxel inside,
+        or a mask is given that no stage would use (a moving mask for a recipe without a SyN
+        stage, or a mask that every stage switches off). Checked before the GPU is opened.
     GpuUnavailableError
         No usable GPU. Raised before any work, so the caller can run ANTs instead.
+    AdapterNotFoundError
+        ``adapter`` (or ``FASTWARP_GPU_ADAPTER``) matches no GPU adapter, whatever the
+        engine (``"auto"`` does not fall back to the CPU for it). A subclass of
+        ``GpuUnavailableError``; the message lists the adapters found and a close match.
     GpuCapacityError
         The stages of the recipe do not fit the GPU's memory. Raised before any work.
+    HostMemoryError
+        On the CPU engine, the registration needs more memory than the host has available (an
+        estimate). Raised before any work.
     RegistrationCancelled
         ``cancel`` was cancelled. No files are written.
     RegistrationError
-        The registration failed, for example on an image with NaN voxels.
+        The registration failed, for example on an image with NaN voxels, or because no voxel of a
+        SyN level lies inside both masks.
 
     See Also
     --------
@@ -186,7 +232,8 @@ def register_syn(
     Notes
     -----
     The call releases Python's global interpreter lock while it runs, so other Python threads keep
-    running. With the default outputs the files are ``<out_prefix>Composite.h5`` (warps the moving
+    running; it also reads the image arrays without the lock, so they must not be changed until it
+    returns. With the default outputs the files are ``<out_prefix>Composite.h5`` (warps the moving
     image onto the fixed image), ``<out_prefix>InverseComposite.h5`` (the inverse) and
     ``<out_prefix>0GenericAffine.mat`` (the affine part).
     """
@@ -200,6 +247,9 @@ def register_syn(
         cancel=cancel,
         recipe=_recipe_arg(recipe),
         outputs=outputs,
+        fixed_mask=None if fixed_mask is None else _image_args(fixed_mask),
+        moving_mask=None if moving_mask is None else _image_args(moving_mask),
+        engine=engine,
     )
     return _warn_skipped(result)
 
@@ -253,7 +303,7 @@ def cohort_recipe(channels: int = 1) -> dict[str, dict[str, Any]]:
     Parameters
     ----------
     channels : int, default 1
-        Number of images per side, 1 or 2. With 2 the SyN stage weights each channel 0.5.
+        Number of images per side, at least 1. The SyN stage weights each channel ``1 / channels``.
 
     Returns
     -------
@@ -264,7 +314,7 @@ def cohort_recipe(channels: int = 1) -> dict[str, dict[str, Any]]:
     Raises
     ------
     ValueError
-        ``channels`` is not 1 or 2.
+        ``channels`` is less than 1.
     """
     return _cohort_recipe(channels)
 
@@ -307,6 +357,8 @@ def fits_gpu(
     channels: int | None = None,
     adapter: str | None = None,
     recipe: Mapping[str, Any] | None = None,
+    fixed_mask: Any | None = None,
+    moving_mask: Any | None = None,
 ) -> bool:
     """Check whether :func:`register_syn` would fit the GPU's memory, without registering.
 
@@ -316,7 +368,7 @@ def fits_gpu(
     Parameters
     ----------
     fixed : ANTsImage, tuple or list
-        The fixed image, or a list of one or two, as :func:`register_syn` takes them. The first
+        The fixed image, or a list of images, as :func:`register_syn` takes them. The first
         fixed image sets the registration grid.
     moving : ANTsImage, tuple or list, optional
         The moving image or images, as many as ``fixed``. The largest of their registration grids
@@ -325,13 +377,17 @@ def fits_gpu(
     iso_mm : float, default 1.0
         Voxel size of the registration grid, in millimetres. Must be positive.
     channels : int, optional
-        Number of channels, 1 or 2. Defaults to the number of fixed images. Give ``channels=2``
-        to ask about a second channel while passing one image.
+        Number of channels, at least 1. Defaults to the number of fixed images. Give ``channels=3``
+        to ask about three channels while passing one image.
     adapter : str, optional
         Check the GPU whose name contains this text.
     recipe : dict, optional
         The recipe, as :func:`register_syn` takes it; by default the default recipe. Each phase is
         checked on its own: a recipe without a SyN stage needs much less memory.
+    fixed_mask, moving_mask : ANTsImage or tuple, optional
+        The masks :func:`register_syn` would get; only their grid sizes count. They stay on their
+        own grids on the GPU during the SyN stages that use them (the recipe's switches select
+        those), and each level needs more memory with them.
 
     Returns
     -------
@@ -341,9 +397,12 @@ def fits_gpu(
     Raises
     ------
     ValueError
-        Not one or two fixed images, not as many moving images as fixed ones, ``channels`` not 1
-        or 2 or not equal to the number of fixed images in a list, ``iso_mm`` not positive, or an
-        invalid recipe.
+        No fixed images, not as many moving images as fixed ones, ``channels`` below 1
+        or not equal to the number of fixed images in a list, ``iso_mm`` not positive, an
+        invalid recipe, a mask that is not 3D, or a mask that no stage would use (a moving mask
+        for a recipe without a SyN stage, or a mask that every stage switches off).
+    AdapterNotFoundError
+        ``adapter`` (or ``FASTWARP_GPU_ADAPTER``) matches no GPU adapter.
 
     See Also
     --------
@@ -351,8 +410,8 @@ def fits_gpu(
     gpu_info : The GPU and its memory budget.
     """
     fixed_list = _as_list(fixed)
-    if not 1 <= len(fixed_list) <= 2:
-        raise ValueError("give 1 or 2 fixed images")
+    if not fixed_list:
+        raise ValueError("give at least one fixed image")
     moving_list = None if moving is None else _as_list(moving)
     if moving_list is not None and len(moving_list) != len(fixed_list):
         raise ValueError("give as many moving images as fixed images")
@@ -360,8 +419,8 @@ def fits_gpu(
         channels = len(fixed_list)
     elif isinstance(fixed, list) and channels != len(fixed_list):
         raise ValueError(f"channels={channels} does not match {len(fixed_list)} fixed images")
-    elif not 1 <= channels <= 2:
-        raise ValueError("channels must be 1 or 2")
+    elif channels < 1:
+        raise ValueError("channels must be at least 1")
     iso_mm = float(iso_mm)
     if not (math.isfinite(iso_mm) and iso_mm > 0.0):
         raise ValueError("iso_mm must be a positive number")
@@ -372,10 +431,27 @@ def fits_gpu(
         moving_dims = max(grids, key=lambda d: d[0] * d[1] * d[2])
     try:
         return _fits_gpu(
-            iso_grid_dims(fixed_img, iso_mm), channels, adapter, moving_dims, _recipe_arg(recipe)
+            iso_grid_dims(fixed_img, iso_mm),
+            channels,
+            adapter,
+            moving_dims,
+            _recipe_arg(recipe),
+            None if fixed_mask is None else _mask_dims(fixed_mask),
+            None if moving_mask is None else _mask_dims(moving_mask),
         )
+    except AdapterNotFoundError:
+        raise
     except GpuUnavailableError:
         return False
+
+
+def _mask_dims(mask: Any) -> tuple[int, int, int]:
+    """The grid size of a mask given as an ``ANTsImage`` or as a tuple
+    ``(array, spacing, origin, direction)``."""
+    shape = tuple(int(n) for n in (np.shape(mask[0]) if isinstance(mask, tuple) else mask.shape))
+    if len(shape) != 3:
+        raise ValueError(f"expected a 3D mask, got shape {shape}")
+    return (shape[0], shape[1], shape[2])
 
 
 def gpu_available(adapter: str | None = None) -> bool:
@@ -393,9 +469,16 @@ def gpu_available(adapter: str | None = None) -> bool:
     -------
     bool
         ``True`` when :func:`gpu_info` would succeed.
+
+    Raises
+    ------
+    AdapterNotFoundError
+        ``adapter`` (or ``FASTWARP_GPU_ADAPTER``) matches no GPU adapter.
     """
     try:
         gpu_info(adapter)
+    except AdapterNotFoundError:
+        raise
     except GpuUnavailableError:
         return False
     return True
@@ -413,7 +496,7 @@ def _grid_args(ref: Any) -> tuple:
     else:
         shape, spacing, origin, direction = ref.shape, ref.spacing, ref.origin, ref.direction
     if len(shape) != 3:
-        raise ValueError(f"expected a 3-D reference, got shape {tuple(shape)}")
+        raise ValueError(f"expected a 3D reference, got shape {tuple(shape)}")
     d = np.asarray(direction, dtype=np.float64).reshape(3, 3)
     return (
         tuple(int(n) for n in shape),
@@ -603,6 +686,7 @@ class LinearSession:
         fixed_mask: Any | None = None,
         winsorize: tuple[float, float] | None = None,
         adapter: str | None = None,
+        engine: str | None = None,
     ) -> None:
         self._core = _LinearSession(
             _image_args(fixed),
@@ -610,12 +694,19 @@ class LinearSession:
             fixed_mask=None if fixed_mask is None else _image_args(fixed_mask),
             winsorize=None if winsorize is None else (float(winsorize[0]), float(winsorize[1])),
             adapter=adapter,
+            engine=engine,
         )
 
     @property
     def adapter(self) -> str:
-        """Name of the GPU the session uses, with its graphics API and type."""
+        """Name of the GPU the session uses, with its graphics API and type, or
+        ``"cpu (f64, N threads)"`` on the CPU engine."""
         return self._core.adapter
+
+    @property
+    def engine(self) -> str:
+        """The engine the session uses: ``"gpu"`` or ``"cpu"``."""
+        return self._core.engine
 
     @property
     def com_initial(self) -> tuple[tuple[float, ...], tuple[float, float, float]]:
@@ -708,10 +799,6 @@ class LinearSession:
         return False
 
 
-#: Deprecated alias of :class:`LinearSession`; removed in fastwarp 0.3.0.
-RigidSession = LinearSession
-
-
 def linear_session(
     fixed: Any,
     moving: Any,
@@ -719,6 +806,7 @@ def linear_session(
     fixed_mask: Any | None = None,
     winsorize: tuple[float, float] | None = None,
     adapter: str | None = None,
+    engine: str | None = None,
 ) -> LinearSession:
     """Prepare an image pair for rigid and affine fits on the GPU.
 
@@ -744,6 +832,13 @@ def linear_session(
         floating point.
     adapter : str, optional
         Use the GPU whose name contains this text.
+    engine : {"gpu", "cpu", "auto"}, optional
+        The engine. ``"gpu"`` needs a usable GPU. ``"cpu"`` runs the ``float64`` reference engine
+        on all host threads: much slower than the GPU (minutes instead of seconds for a 1 mm head),
+        with results that agree with the GPU's within tolerance, not bit for bit. ``"auto"`` uses
+        the GPU, or the CPU engine with a ``UserWarning`` when there is no usable GPU. By default
+        the ``FASTWARP_ENGINE`` environment variable applies, if set, and otherwise ``"gpu"``. See
+        :doc:`/guide/cpu`.
 
     Returns
     -------
@@ -754,7 +849,7 @@ def linear_session(
     ------
     ValueError
         ``winsorize`` is not ``(lower, upper)`` with ``0 <= lower < upper <= 1``, or an image is
-        not 3-D.
+        not 3D.
     GpuUnavailableError
         No usable GPU.
     RegistrationError
@@ -764,46 +859,430 @@ def linear_session(
     --------
     register_syn : Full normalization, including the rigid and affine stages.
     """
-    return LinearSession(fixed, moving, fixed_mask=fixed_mask, winsorize=winsorize, adapter=adapter)
+    return LinearSession(
+        fixed, moving, fixed_mask=fixed_mask, winsorize=winsorize, adapter=adapter, engine=engine
+    )
 
 
-#: Deprecated alias of :func:`linear_session`; removed in fastwarp 0.3.0.
-rigid_session = linear_session
+_JLF_LABELS = "<labels>.nii"
+_JLF_INTENSITY = "<intensity%d>.nii"
+_JLF_POSTERIOR = "<posterior%d>.nii"
+_JLF_WEIGHTS = "<weights%d>.nii"
 
 
-def register_rigid(
-    fixed: Any,
-    moving: Any,
+def _exact_args(img: Any) -> tuple:
+    """:func:`_image_args` with integer voxels as ``float64``, so labels stay exact."""
+    if isinstance(img, tuple):
+        arr, spacing, origin, direction = img
+    else:
+        arr, spacing, origin, direction = img.numpy(), img.spacing, img.origin, img.direction
+    arr = np.asarray(arr)
+    if not np.issubdtype(arr.dtype, np.floating):
+        arr = arr.astype(np.float64)
+    return _image_args((arr, spacing, origin, direction))
+
+
+def _radius(value: Any, what: str) -> str:
+    values = [value] if isinstance(value, (int, np.integer)) else list(value)
+    if len(values) not in (1, 3) or not all(
+        isinstance(v, (int, np.integer)) and not isinstance(v, bool) and v >= 0 for v in values
+    ):
+        raise ValueError(f"{what} must be a non-negative int or three of them")
+    return "x".join(str(int(v)) for v in values)
+
+
+def _modalities(img: Any) -> list[Any]:
+    return list(img) if isinstance(img, list) else [img]
+
+
+def joint_label_fusion(
+    target: Any,
+    atlases: Sequence[Any],
+    labels: Sequence[Any] | None = None,
     *,
-    stage: Mapping[str, Any] | None = None,
-    initial: tuple[Any, Any] | None = None,
-    fixed_mask: Any | None = None,
-    winsorize: tuple[float, float] | None = None,
-    out_prefix: str | PathLike[str] | None = None,
+    mask: Any = None,
+    alpha: float = 0.1,
+    beta: float = 2.0,
+    patch_radius: int | Sequence[int] = 2,
+    search_radius: Any = 3,
+    metric: str = "PC",
+    nonnegative: bool = False,
+    exclusions: Mapping[int, Any] | None = None,
+    return_posteriors: bool = False,
+    return_weights: bool = False,
+    cancel: CancelToken | None = None,
+    mode: str = "cpu",
+    adapter: str | None = None,
+) -> dict[str, Any]:
+    """Fuse atlas labels and intensities onto a target image, as ``antsJointFusion`` does.
+
+    Joint label fusion (Wang et al. 2013) weights the atlases at each voxel by how well their
+    patches match the target's, taking into account that atlases make correlated errors. It runs
+    the same code as ``fastwarp ants-joint-fusion`` on the CPU, in parallel, and needs no GPU;
+    with ``mode="hybrid"`` the patch search, most of the work, runs on the GPU, with ``mode="gpu"``
+    nearly everything.
+    The atlases must already be registered to the target and resampled onto its grid (labels
+    with ``"nearestNeighbor"``). Images are matched by voxel index, as in ANTs.
+
+    Parameters
+    ----------
+    target : ANTsImage or tuple, or a list of them
+        The target image, or one image per modality.
+    atlases : list
+        The atlas images (at least two), in atlas order. Each is an image, or a list with one
+        image per modality; every atlas has the same modalities, as many as the target or more
+        (with one target image, only each atlas's first modality guides the search and weights).
+    labels : list, optional
+        One label image per atlas for label fusion, with whole numbers from 0 to 4294967295 (other
+        values raise ``ValueError``); without it only intensities are fused.
+    mask : ANTsImage or tuple, optional
+        Fuse only where the mask, truncated to an integer, is not 0.
+    alpha : float, default 0.1
+        Added to the diagonal of the joint error matrix (``-a``).
+    beta : float, default 2.0
+        Exponent of the patch difference products (``-b``). ``alpha`` and ``beta`` are
+        rounded to ``float32``, as ``antsJointFusion`` reads them.
+    patch_radius : int or 3 ints, default 2
+        Patch radius in voxels (``-p``), at most 5.
+    search_radius : int, 3 ints or image, default 3
+        Search radius in voxels (``-s``), at most 10, or an image with an isotropic radius per
+        voxel (0 skips the voxel).
+    metric : {"PC", "MSQ"}, default "PC"
+        Patch similarity of the search: Pearson correlation or mean squares (``-m``).
+    nonnegative : bool, default False
+        Non-negative least squares for the weights (``-c 1``).
+    exclusions : dict, optional
+        ``{label: image}``: the label cannot win where the image is not 0 (``-e``).
+    return_posteriors : bool, default False
+        Also return the posterior of each label but 0.
+    return_weights : bool, default False
+        Also return each atlas's voting weight.
+    cancel : CancelToken, optional
+        Stops the fusion between blocks of voxels.
+    mode : {"cpu", "hybrid", "gpu"}, default "cpu"
+        ``"gpu"`` runs the search, the weights (a ``float32`` solve, with a ``float64`` CPU solve
+        where it is not reliable) and the votes and intensities on the GPU; results differ from
+        ``"cpu"`` by ``float32`` rounding (see the guide). ``"hybrid"`` runs the patch search on the
+        GPU in ``float32`` and the rest on the CPU. The
+        search then picks the same patches as on the CPU except where two candidates score
+        within ``float32`` rounding of each other (see the guide), so a few labels can differ.
+    adapter : str, optional
+        With ``mode="hybrid"`` or ``"gpu"``: use the GPU whose name contains this text (overrides
+        ``FASTWARP_GPU_ADAPTER``). Refused with ``mode="cpu"``.
+
+    Returns
+    -------
+    dict
+        ``"labels"`` (the fused labels, ``uint32``, or ``None`` without ``labels``),
+        ``"intensity"`` (one fused image per atlas modality), ``"label_set"`` (the labels found
+        inside the mask), and with the flags ``"posteriors"`` (``{label: image}``) and
+        ``"weights"`` (one image per atlas). Images are ``ANTsImage`` objects like the
+        (first) target when it is one, otherwise arrays of its shape.
+
+    Raises
+    ------
+    ValueError
+        An invalid argument, or images of different sizes.
+    RegistrationError
+        The fusion failed.
+    RegistrationCancelled
+        ``cancel`` was set.
+    GpuUnavailableError
+        ``mode="hybrid"`` or ``"gpu"`` and no usable GPU.
+    """
+    if mode not in ("cpu", "hybrid", "gpu"):
+        raise ValueError("mode must be 'cpu', 'hybrid' or 'gpu'")
+    if adapter is not None and mode == "cpu":
+        raise ValueError("adapter applies to mode='hybrid' or 'gpu' only")
+    targets = _modalities(target)
+    atlas_sets = [_modalities(a) for a in atlases]
+    if len(atlas_sets) < 2:
+        raise ValueError("joint_label_fusion needs at least 2 atlases")
+    if labels is not None and len(labels) != len(atlas_sets):
+        raise ValueError(f"{len(labels)} label images for {len(atlas_sets)} atlases")
+    if str(metric).upper() not in ("PC", "MSQ"):
+        raise ValueError("metric must be 'PC' or 'MSQ'")
+    for name, value in (("alpha", alpha), ("beta", beta)):
+        if not math.isfinite(float(value)):
+            raise ValueError(f"{name} must be a finite number")
+    images: list[tuple[str, tuple]] = []
+
+    def name(key: str, img: Any, exact: bool = False) -> str:
+        n = f"<{key}>.nii"
+        images.append((n, _exact_args(img) if exact else _image_args(img)))
+        return n
+
+    def bracket(names: list[str]) -> str:
+        return names[0] if len(names) == 1 else "[" + ",".join(names) + "]"
+
+    argv = ["-d", "3", "-t", bracket([name(f"target_{i}", t) for i, t in enumerate(targets)])]
+    for i in reversed(range(len(atlas_sets))):
+        modalities = [name(f"atlas_{i}_{j}", a) for j, a in enumerate(atlas_sets[i])]
+        argv += ["-g", f"[{','.join(modalities)}]"]
+        if labels is not None:
+            argv += ["-l", name(f"labels_{i}", labels[i], exact=True)]
+    radius_given = isinstance(search_radius, (int, np.integer)) or (
+        isinstance(search_radius, (list, tuple))
+        and all(isinstance(v, (int, np.integer)) for v in search_radius)
+    )
+    if radius_given:
+        search = _radius(search_radius, "search_radius")
+    else:
+        search = name("search_radius", search_radius, exact=True)
+    argv += ["-a", repr(float(alpha)), "-b", repr(float(beta))]
+    argv += ["-c", str(int(bool(nonnegative))), "-p", _radius(patch_radius, "patch_radius")]
+    argv += ["-m", str(metric).upper(), "-s", search]
+    if mask is not None:
+        argv += ["-x", name("mask", mask, exact=True)]
+    for label, excluded in (exclusions or {}).items():
+        argv += ["-e", f"{int(label)}[{name(f'exclusion_{int(label)}', excluded, exact=True)}]"]
+    outputs = [_JLF_LABELS, _JLF_INTENSITY]
+    if return_posteriors or return_weights:
+        outputs.append(_JLF_POSTERIOR if return_posteriors else "")
+    if return_weights:
+        outputs.append(_JLF_WEIGHTS)
+    argv += ["-o", "[" + ",".join(outputs) + "]"]
+    keep = [o for o in outputs if o]
+    out = _ants_joint_fusion(
+        argv, images=images, keep=keep, cancel=cancel, mode=mode, adapter=adapter
+    )
+    _warn_skipped(out)
+    kept = out["kept"]
+    reference = targets[0]
+
+    def image(key: str, dtype: Any = np.float32) -> Any:
+        data, size, *_ = kept[key]
+        arr = np.asarray(data).reshape(tuple(size), order="F").astype(dtype, copy=False)
+        if hasattr(reference, "new_image_like"):
+            return reference.new_image_like(arr)
+        return arr
+
+    label_set = [int(v) for v in out["label_set"]]
+    result: dict[str, Any] = {
+        "labels": image(_JLF_LABELS, np.uint32) if _JLF_LABELS in kept else None,
+        "intensity": [
+            image(_JLF_INTENSITY.replace("%d", str(m + 1))) for m in range(len(atlas_sets[0]))
+        ],
+        "label_set": label_set,
+    }
+    if return_posteriors:
+        result["posteriors"] = {
+            v: image(_JLF_POSTERIOR.replace("%d", str(v))) for v in label_set if v != 0
+        }
+    if return_weights:
+        result["weights"] = [
+            image(_JLF_WEIGHTS.replace("%d", str(i + 1))) for i in range(len(atlas_sets))
+        ]
+    return result
+
+
+def _first(img: Any) -> Any:
+    return img[0] if isinstance(img, list) else img
+
+
+def _warp_file(image: Any, reference: tuple, composite: str, path: str, labels: bool) -> None:
+    argv = ["-d", "3", "-i", "<moving>.nii", "-r", "<fixed>.nii", "-o", path, "-t", composite]
+    argv += ["-n", "NearestNeighbor" if labels else "Linear", "-u", "int" if labels else "float"]
+    args = _exact_args(image) if labels else _image_args(image)
+    _ants_apply_transforms(
+        argv, images=[("<moving>.nii", args)], grids=[("<fixed>.nii", reference)], keep=[]
+    )
+
+
+def _settled_engine(
+    engine: str | None, adapter: str | None, recipe: Any
+) -> tuple[str | None, str | None]:
+    """``(engine, adapter)`` settled once for a batch of registrations: ``"auto"`` (given or from
+    ``FASTWARP_ENGINE``) becomes ``"gpu"``, or ``"cpu"`` without an adapter and with one warning
+    when there is no usable GPU for ``recipe``."""
+    name, why = _settle_engine(engine, adapter, _recipe_arg(recipe), 1)
+    if why is None:
+        return name, adapter if name == "gpu" else None
+    warnings.warn(why, UserWarning, stacklevel=3)
+    return name, None
+
+
+_ATLASES_AT_ONCE = 4
+_STOP_TIMEOUT_S = 30.0
+
+
+def _atlases_at_once(
+    target: Any,
+    atlases: Sequence[Any],
+    iso_mm: float,
+    adapter: str | None,
+    recipe: Any,
+    engine: str | None,
+) -> int:
+    if len(atlases) < 2:
+        return 1
+    grids = [iso_grid_dims(_first(a), iso_mm) for a in atlases]
+    moving = max(grids, key=lambda d: d[0] * d[1] * d[2])
+
+    def voxels(img: Any) -> int:
+        return math.prod(img.shape if not isinstance(img, tuple) else np.shape(img[0]))
+
+    native = voxels(target) + max(voxels(_first(a)) for a in atlases)
+    n = _registrations_at_once(
+        iso_grid_dims(target, iso_mm),
+        1,
+        min(len(atlases), _ATLASES_AT_ONCE),
+        adapter,
+        moving,
+        _recipe_arg(recipe),
+        native,
+        engine=engine,
+    )
+    return max(n, 1)
+
+
+def _first_error(futures: Sequence[Any]) -> BaseException:
+    errors = [
+        (i, f.exception())
+        for i, f in enumerate(futures, 1)
+        if f.done() and not f.cancelled() and f.exception() is not None
+    ]
+    real = [(i, e) for i, e in errors if not isinstance(e, RegistrationCancelled)]
+    first = (real or errors)[0][1]
+    for i, e in real:
+        if e is not first:
+            first.add_note(f"atlas {i} also failed: {type(e).__name__}: {e}")
+    return first
+
+
+def register_atlases(
+    target: Any,
+    atlases: Sequence[Any],
+    labels: Sequence[Any] | None,
+    out_dir: str | PathLike[str],
+    *,
+    recipe: Mapping[str, Any] | None = None,
+    iso_mm: float = 1.0,
     adapter: str | None = None,
     cancel: CancelToken | None = None,
-) -> dict[str, Any]:
-    """One rigid fit of ``moving`` onto ``fixed``.
+    engine: str | None = None,
+) -> dict[str, list[Path]]:
+    """Register atlases to a target and warp their images and labels onto it, for
+    :func:`joint_label_fusion`.
 
-    Deprecated: use ``linear_session(fixed, moving).register()`` in a ``with`` block instead.
-    Looking it up as ``fastwarp.register_rigid`` emits a ``DeprecationWarning``; it will be removed
-    in FastWarp 0.3.0.
+    Each atlas is registered to ``target`` with :func:`register_syn` (the default recipe unless
+    ``recipe`` is given) on the GPU; its images are then resampled onto the target's grid with
+    linear interpolation and its label image with nearest neighbour, as :func:`apply_transforms`
+    does. Up to four atlases are registered and resampled at the same time, as many as fit the
+    GPU's memory and the computer's free memory (one at a time on an integrated GPU, or when the
+    GPU reports no memory size); the files are the same as when they run one after the other. The
+    first failure, a cancelled ``cancel`` or an interrupt stops the atlases still running; the
+    files of the atlases that had finished remain in ``out_dir``.
+    Atlas ``i`` (from 1) writes ``atlasNN_Composite.h5`` (and the other files of
+    :func:`register_syn`), ``atlasNN_Warped.nii.gz`` (one file per modality after the first:
+    ``atlasNN_Warped2.nii.gz``, ...) and ``atlasNN_WarpedLabels.nii.gz`` in ``out_dir``.
+
+    Parameters
+    ----------
+    target : ANTsImage or tuple
+        The fixed image.
+    atlases : list
+        The atlas images; an atlas may be a list of modalities, the first of which is registered.
+    labels : list or None
+        One label image per atlas (whole numbers up to 2**24: the resampling returns ``float32``
+        voxels, exact only up to 2**24), or ``None``.
+    out_dir : str or os.PathLike
+        The folder of the files; created when missing.
+    recipe, iso_mm, adapter, cancel, engine
+        As for :func:`register_syn`. On the CPU engine the atlases are registered one at a time,
+        since each registration already uses every core.
+
+    Returns
+    -------
+    dict
+        ``"atlases"`` (the warped image files, one list per atlas), ``"labels"`` (the warped label
+        files, empty without ``labels``) and ``"transforms"`` (each atlas's ``Composite.h5``).
+
+    Raises
+    ------
+    ValueError
+        ``labels`` does not hold one image per atlas, or a label is not a whole number from 0 to
+        2**24.
+    GpuUnavailableError
+        No usable GPU for the registrations.
     """
-    # Everything a caller can get wrong is refused before the GPU is opened.
-    stage_dict = _check_linear_stage(None if stage is None else dict(stage), "rigid")
-    start = _initial(initial)
-    prefix = None if out_prefix is None else _prepared_prefix(out_prefix)
-    if prefix is not None and not _prefix_folder(prefix).is_dir():
-        raise ValueError(f"output folder {_prefix_folder(prefix)} does not exist")
-    if winsorize is not None and not 0.0 <= winsorize[0] < winsorize[1] <= 1.0:
-        raise ValueError("winsorize must be (lower, upper) quantiles with 0 <= lower < upper <= 1")
-    with linear_session(
-        fixed, moving, fixed_mask=fixed_mask, winsorize=winsorize, adapter=adapter
-    ) as session:
-        return session.register(
-            stage=stage_dict,
-            initial=start,
-            use_mask=fixed_mask is not None,
-            out_prefix=prefix,
-            cancel=cancel,
+    if labels is not None and len(labels) != len(atlases):
+        raise ValueError(f"{len(labels)} label images for {len(atlases)} atlases")
+    for lab in labels or ():
+        arr = np.asarray(lab[0] if isinstance(lab, tuple) else lab.numpy())
+        if arr.size and (arr.min() < 0 or arr.max() > 2**24 or np.any(arr != np.round(arr))):
+            raise ValueError("label values must be whole numbers from 0 to 2**24")
+    engine, adapter = _settled_engine(engine, adapter, recipe)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    if isinstance(target, tuple):
+        arr, spacing, origin, direction = target
+        reference = _grid_args((np.asarray(arr).shape, spacing, origin, direction))
+    else:
+        reference = _grid_args(target)
+
+    stop = CancelToken()
+    if cancel is not None and cancel.cancelled:
+        stop.cancel()
+
+    def one(i: int, atlas: Any) -> tuple[list[Path], Path | None, Path]:
+        prefix = out / f"atlas{i:02d}_"
+        register_syn(
+            target,
+            _first(atlas),
+            prefix,
+            iso_mm=iso_mm,
+            adapter=adapter,
+            cancel=stop,
+            recipe=recipe,
+            engine=engine,
         )
+        composite = f"{prefix}Composite.h5"
+
+        def go_on() -> None:
+            if stop.cancelled:
+                raise RegistrationCancelled(f"register_atlases: atlas {i} cancelled")
+
+        files = []
+        for m, image in enumerate(_modalities(atlas)):
+            go_on()
+            path = Path(f"{prefix}Warped{'' if m == 0 else m + 1}.nii.gz")
+            _warp_file(image, reference, composite, str(path), labels=False)
+            files.append(path)
+        label_path = None
+        if labels is not None:
+            go_on()
+            label_path = Path(f"{prefix}WarpedLabels.nii.gz")
+            _warp_file(labels[i - 1], reference, composite, str(label_path), labels=True)
+        return files, label_path, Path(composite)
+
+    workers = _atlases_at_once(target, atlases, iso_mm, adapter, recipe, engine)
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futures = [pool.submit(one, i, atlas) for i, atlas in enumerate(atlases, 1)]
+    failed = False
+    try:
+        pending = set(futures)
+        while pending and not failed:
+            finished, pending = wait(pending, timeout=0.05, return_when=FIRST_EXCEPTION)
+            if cancel is not None and cancel.cancelled:
+                stop.cancel()
+            failed = any(f.exception() is not None for f in finished)
+    except BaseException:
+        stop.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+        wait(futures, timeout=_STOP_TIMEOUT_S)
+        raise
+    if failed:
+        stop.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+        wait(futures, timeout=_STOP_TIMEOUT_S)
+        raise _first_error(futures)
+    pool.shutdown()
+    done = [f.result() for f in futures]
+    result: dict[str, list[Any]] = {"atlases": [], "labels": [], "transforms": []}
+    for files, label_path, composite in done:
+        result["atlases"].append(files)
+        if label_path is not None:
+            result["labels"].append(label_path)
+        result["transforms"].append(composite)
+    return result

@@ -14,6 +14,9 @@ small.
   refused unless `FASTWARP_GPU_ALLOW_SOFTWARE=1` is set. They work but are slow; the tests use
   them on machines without a GPU.
 
+Without a usable GPU, the opt-in [CPU engine](cpu.md) (`engine="cpu"`, `--engine cpu`) runs
+the same registrations on the CPU, much more slowly.
+
 FastWarp requires no optional GPU feature: it uses timestamp queries only when the GPU offers
 them, and it adapts its buffer and workgroup limits to what the GPU reports
 (`crates/fastwarp-gpu/src/device.rs`). When it opens a GPU it compiles its compute shaders and
@@ -68,7 +71,9 @@ print(fastwarp.gpu_info(adapter="arc")["name"])
 Intel(R) Arc(TM) 140V GPU (16GB)
 ```
 
-With a name that matches no adapter, the call raises {class}`~fastwarp.GpuUnavailableError`.
+With a name that matches no adapter, the call raises {class}`~fastwarp.AdapterNotFoundError`
+(exit status 8 on the command line), whatever the engine; its message lists the adapters found
+and suggests a close match.
 
 All environment variables are listed under [Environment variables](../environment.md).
 
@@ -98,6 +103,8 @@ voxels of the registration grid ({func}`~fastwarp.iso_grid_dims`) and on the num
 | --- | --- |
 | 1 | 168 |
 | 2 | 188 |
+| 3 | 208 |
+| 4 | 228 |
 
 These figures come from the engine's {term}`capacity check` (`crates/fastwarp-gpu/src/capacity.rs`),
 which bounds the measured peak allocation of a SyN run. The check adds what the coarser SyN
@@ -130,6 +137,27 @@ For the 1 mm MNI template that ANTsPy ships (182 × 218 × 182 voxels), at three
 The `mni-0.5mm` size of [`fastwarp bench`](../cli.md#bench), 364 × 436 × 364 voxels, is a
 synthetic volume with the MNI field of view, not this template's grid, so its memory need is
 close to the last row but not equal to it.
+
+Every further channel adds about as much again as the second: the capacity plan counts 20 bytes
+per voxel of the grid for each, about 0.14 GiB at 1 mm and 1.1 GiB at 0.5 mm. These are figures
+from the model, not measurements per grid; the GPU test suite checks that the plan stays above
+the measured peak for one to four channels.
+
+[Masks](normalization.md#masks) add to a SyN stage: each mask stays on its own grid, at 4 bytes
+per mask voxel, and each level needs the image of the voxels inside both masks and one more
+window plane with its sum, which the plan counts as 13 bytes per voxel of the grid. With both
+masks on the grid of a 96³ test run, the measured peak grew by 21.5 bytes per voxel (8 of them the
+two masks), and the plan by 22.6. At 1 mm on this template, two masks on the template's grid add
+about 0.14 GiB.
+
+[Several SyN stages](recipes.md#several-syn-stages) are checked one by one, because the engine
+frees its idle buffers before each SyN stage: the plan is that of the stage that needs the most,
+with only the masks it uses. Every SyN stage after the first also keeps the field of the earlier
+SyN stages on the registration grid, which the plan counts as 12 bytes per voxel. On a 96³ test
+run, a second SyN stage raised the measured peak by 3.8 to 6.8 bytes per voxel over one stage
+(it starts with fewer idle buffers than the first), and the plan stayed above the measured peak
+for one and two channels, with and without masks. At 1 mm on this template the second stage
+adds at most about 0.08 GiB.
 
 With the 1 GiB reserve, a 1 mm registration of one channel on this template needs a discrete
 GPU that reports a little over 2.1 GiB of free memory. The earlier measurements on the
@@ -170,7 +198,7 @@ returned `True` at 0.5 mm as well (see [Stage lists](recipes.md#stage-lists)).
 
 Without `moving`, {func}`~fastwarp.fits_gpu` assumes that the moving image has the fixed image's
 grid, which undercounts when the moving image is larger; pass it for the exact answer. Arguments
-that {func}`~fastwarp.register_syn` would refuse, such as three fixed images or a non-positive
+that {func}`~fastwarp.register_syn` would refuse, such as fixed and moving lists of different lengths or a non-positive
 `iso_mm`, raise `ValueError`.
 
 A {class}`~fastwarp.LinearSession` has no capacity check: a session that does not fit fails with
@@ -196,6 +224,10 @@ def normalize(fixed, moving, out_prefix, run_ants):
 `run_ants` stands for your own ANTs call, for example {func}`ants.registration` or
 `antsRegistration` with the [same schedule](recipes.md#the-same-schedule-in-ants). Other
 failures raise {class}`~fastwarp.RegistrationError`; see [Errors](../errors.md).
+
+Instead of ANTs, `engine="auto"` falls back to FastWarp's own [CPU engine](cpu.md) when there is
+no usable GPU, with a warning; it is much slower than the GPU, and its results agree with the
+GPU's within tolerance, not bit for bit.
 
 ## Waiting for the GPU
 

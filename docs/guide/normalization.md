@@ -8,7 +8,7 @@ another start and other stages, for example only the linear ones. All parameters
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `fixed`, `moving` | required | One [image](images.md) each, or a list of two images each (see [Two channels](#two-channels)). |
+| `fixed`, `moving` | required | One [image](images.md) each, or a list of images each (see [Several channels](#several-channels)). |
 | `out_prefix` | required | Where the files go: a file-name prefix, or a folder when it ends in `/` (see [Output prefix](#output-prefix)). |
 | `iso_mm` | `1.0` | Voxel size of the {term}`registration grid`, in millimetres. |
 | `write_warped` | `False` | Also write the warped moving image. |
@@ -16,6 +16,8 @@ another start and other stages, for example only the linear ones. All parameters
 | `cancel` | `None` | A {class}`~fastwarp.CancelToken` to stop the run from another thread. |
 | `recipe` | `None` | The registration schedule; `None` uses the default. See [Recipes](recipes.md). |
 | `outputs` | `"composite"` | Which transform files to write: `"composite"`, `"split"` or `"both"`, one of {data}`~fastwarp.OUTPUT_LAYOUTS`. See [Output files](outputs.md). |
+| `fixed_mask` | `None` | A mask in the fixed image's space; every stage uses only the voxels inside it (see [Masks](#masks)). |
+| `moving_mask` | `None` | A mask in the moving image's space; the SyN stage uses only the voxels inside it (see [Masks](#masks)). |
 
 ## What happens in a run
 
@@ -50,7 +52,8 @@ the CPU.
    a given affine instead.
 4. **Rigid, then Affine,** on the GPU: {term}`Mattes mutual information` on the first image of
    each side.
-5. **SyN,** on the GPU: {term}`cross-correlation` on every image, starting from the affine.
+5. **SyN,** on the GPU: {term}`cross-correlation` on every image (or, per image, the metric the
+   recipe's `channel_metrics` names), starting from the affine.
 6. **Write.** The first moving image is warped onto the registration grid (the `warp_s` step),
    and the files are written.
 
@@ -114,10 +117,11 @@ direction it maps; the result's `files` lists the paths written.
 | `resample_s` | `float` | Seconds to resample the images to the registration grid. |
 | `preprocess_s` | `float` | Seconds to winsorize and rescale the images. |
 | `linear_s` | `float` | Seconds for the centre-of-mass start and the Rigid and Affine stages. |
-| `syn_s` | `float` | Seconds for the SyN stage. |
+| `syn_s` | `float` | Seconds for the SyN stages. |
 | `warp_s` | `float` | Seconds to warp the first moving image onto the registration grid. |
 | `write_s` | `float` | Seconds to write the output files. |
-| `levels` | `list[tuple]` | One tuple per SyN level, coarsest first (see below); empty without a SyN stage. |
+| `levels` | `list[tuple]` | One tuple per SyN level, coarsest first (see below); with [several SyN stages](recipes.md#several-syn-stages) the levels of each stage, one stage after the other; empty without a SyN stage. |
+| `syn_stages` | `list[list[tuple]]` | The same tuples grouped by SyN stage: one list per SyN stage, in order (`[levels]` with one SyN stage, `[]` without). |
 | `affine_parameters` | `list[float]` | The 12 parameters of the affine (the 3 × 3 matrix row by row, then the translation in millimetres): the start and every linear stage combined, as in `0GenericAffine.mat`. |
 | `affine_center` | `list[float]` | The centre of rotation of that affine, in LPS millimetres. |
 | `initial_parameters`, `initial_center` | `list[float]` | The start of the chain: the centre-of-mass translation, the identity, or the given affine. |
@@ -133,16 +137,17 @@ Each entry of `levels` is a tuple `(level, grid_size, iterations, converged, ene
 
 | Item | Type | Meaning |
 | --- | --- | --- |
-| `level` | `int` | Index of the level, from 0 (the coarsest). |
+| `level` | `int` | Index of the level in its SyN stage, from 0 (the coarsest). |
 | `grid_size` | `list[int]` | Voxels per axis of the level's grid. |
 | `iterations` | `int` | Iterations the level ran. |
 | `converged` | `bool` | `True` when the convergence test stopped the level before its iteration limit. |
-| `energy` | `float` | The metric value of the last iteration, the negative cross-correlation of the first channel (lower is better); 0.0 when the level ran no iteration. |
+| `energy` | `float` | The metric value of the last iteration, the negative cross-correlation (or mutual information) of the first channel (lower is better); 0.0 when the level ran no iteration. |
 
-## Two channels
+## Several channels
 
-Pass two images on each side to use two {term}`channels <channel>` in the SyN stage, for example
-a {term}`T1-weighted and a T2-weighted <T1w, T2w>` scan:
+Pass a list of any number of images on each side to use several
+{term}`channels <channel>` in the SyN stage, for example a {term}`T1-weighted and a T2-weighted
+<T1w, T2w>` scan:
 
 ```python
 info = fastwarp.register_syn(
@@ -151,10 +156,70 @@ info = fastwarp.register_syn(
 ```
 
 The names are placeholders for your own images. The Rigid and Affine stages use only the first
-channel; SyN uses both, each with the weight in `channel_weights` (0.5 each by default). The
-second moving image must already be aligned to the first one, for example by a rigid fit with
-{func}`~fastwarp.linear_session`. Two channels need more GPU memory; pass both lists to
-{func}`~fastwarp.fits_gpu` to check.
+channel; SyN uses all of them, each with the weight in `channel_weights` (`1 / channels` each by
+default). The further moving images must already be aligned to the first one, for example by a
+rigid fit with {func}`~fastwarp.linear_session`. Every channel needs more GPU memory, which is the
+only limit on their number; pass all lists to {func}`~fastwarp.fits_gpu` to check.
+
+## Masks
+
+A lesion, a tumour or a resection cavity has no counterpart in the other image. Without a mask
+the {term}`cross-correlation` of the SyN stage tries to match it anyway: it shrinks or stretches
+the tissue around it, and the deformation near it is wrong, sometimes by millimetres.
+`fixed_mask` and `moving_mask` leave such regions out of the metric, as
+`antsRegistration --masks [fixedMask,movingMask]` does ({term}`cost-function masking`). The
+deformation there is then filled in smoothly from the tissue around it.
+
+```python
+import ants
+import fastwarp
+
+template = ants.image_read(ants.get_ants_data("mni"))
+subject = ants.image_read("sub-01_T1w.nii.gz")
+cavity = ants.image_read("sub-01_cavity.nii.gz")
+info = fastwarp.register_syn(template, subject, "out/sub-01_", moving_mask=cavity == 0)
+```
+
+The file names are placeholders for your own images. A mask can be an `ANTsImage` or a tuple
+`(array, spacing, origin, direction)`, on any grid; its non-zero voxels are inside.
+
+- `moving_mask` is in the space of the moving image, for example the subject's scan without its
+  cavity (`cavity == 0`, everything but the cavity). The SyN stages use it; the rigid and affine
+  stages do not, and a recipe without a SyN stage refuses it. A moving mask for the linear stages
+  will follow.
+- `fixed_mask` is in the space of the fixed image, for example the template's brain. Every stage
+  uses it: the linear stages sample only inside it, as a [linear fit](linear.md#masks) does, and
+  the SyN stages use only the voxels inside it.
+- A [stage-list recipe](recipes.md#mask-switches) can switch either mask off for single stages:
+  `"fixed_mask": False` on a stage, `"moving_mask": False` on a SyN stage. Both default to
+  `True`, so a mask applies to every stage it is allowed on, as `antsRegistration --masks` given
+  once. A mask that every stage switches off is refused. With switches, a second SyN stage can
+  refine the deformation inside a region of the template only (a "subcortical refine", see
+  [Several SyN stages](recipes.md#several-syn-stages)).
+- In every SyN iteration, the fixed mask is resampled onto the level's grid through the same
+  transform as the fixed image, and the moving mask through the same transform as the moving
+  image, with nearest-neighbour interpolation. A voxel counts only where both masks are inside:
+  the cross-correlation windows sum only these voxels, a voxel outside has no metric value and
+  no gradient, and the metric value is the mean over the voxels inside. This is what ITK's
+  `SyNImageRegistrationMethod` and ANTs' neighbourhood cross-correlation do with masks. A
+  mutual-information channel also counts only the voxels inside both masks, and measures the
+  intensity range of each image over the voxels inside its own mask, as ITK's Mattes metric does.
+  With several channels the masks apply to every channel.
+- Make a mask generous, a few millimetres larger than the lesion: the gradient of the voxels
+  next to it still reads the lesion's edge. Do not make it so large that a coarse level keeps no
+  voxel inside both masks; that run fails with {class}`~fastwarp.RegistrationError` (ANTs warns
+  and goes on without an update at such a level). A mask with no voxel inside at all raises
+  `ValueError` before any work.
+- Where a level's voxel centre lies exactly halfway between two mask voxels (a mask on the fixed
+  image's grid at an even shrink factor), the GPU's 32-bit arithmetic can pick the other voxel
+  than ANTs' 64-bit arithmetic does, so the mask's edge can move by one mask voxel in places.
+- Masks need more GPU memory: each mask is kept on its own grid (4 bytes per mask voxel), and
+  each level needs about 13 bytes more per voxel (see [GPU and memory](gpu.md#what-fits)). Pass
+  the masks to {func}`~fastwarp.fits_gpu` to check.
+
+The command line takes the same masks as `fastwarp register --mask FIXED_MASK --moving-mask
+MOVING_MASK`, and [`fastwarp.ants.registration`](ants.md) takes ANTsPy's `mask` and
+`moving_mask`.
 
 ## Cancelling a run
 
@@ -199,7 +264,8 @@ A token stays cancelled; use a new one for the next run. `token.cancelled` tells
 ## Threads and repeat runs
 
 While the engine runs, the call lets other Python threads run (it releases Python's global
-interpreter lock). Two runs with the same inputs on the same GPU give the same transforms
+interpreter lock). The image arrays given to a call are also read without the lock: do not change
+them from another thread until the call returns. Two runs with the same inputs on the same GPU give the same transforms
 (`tests/test_register.py::test_runs_are_deterministic`).
 
 ## The figure on the home page

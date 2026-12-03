@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Wyss Center for Bio and Neuroengineering
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -19,6 +20,21 @@ use crate::capacity::{vulkan_figure, HeapBudget, MemoryFigure};
 use crate::caps::GpuCaps;
 use crate::error::{GpuError, GpuResult};
 use crate::profiler::Profiler;
+
+pub(crate) const WEB: bool = cfg!(all(target_arch = "wasm32", target_os = "unknown"));
+
+pub(crate) fn blocking_unavailable(what: &str) -> GpuError {
+    GpuError::Internal(format!(
+        "{what} blocks the thread and is unavailable on wasm32; use its async version"
+    ))
+}
+
+pub(crate) fn block_gpu<T>(what: &str, future: impl Future<Output = GpuResult<T>>) -> GpuResult<T> {
+    if WEB {
+        return Err(blocking_unavailable(what));
+    }
+    pollster::block_on(future)
+}
 
 /// Backend requested for device selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -44,6 +60,9 @@ impl BackendChoice {
     }
 
     fn candidates(self) -> Vec<wgpu::Backends> {
+        if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+            return vec![wgpu::Backends::BROWSER_WEBGPU];
+        }
         match self {
             BackendChoice::Vulkan => vec![wgpu::Backends::VULKAN],
             BackendChoice::Dx12 => vec![wgpu::Backends::DX12],
@@ -212,9 +231,38 @@ fn keep_vulkan_loaded() {
 #[cfg(target_os = "macos")]
 fn keep_vulkan_loaded() {}
 
-/// Lists the adapters of `instance` for `backends`.
+/// Lists the adapters of `instance` for `backends`; empty on wasm32, where blocking is not
+/// possible (use [`enumerate_async`]).
 pub fn enumerate(instance: &wgpu::Instance, backends: wgpu::Backends) -> Vec<wgpu::Adapter> {
+    if WEB {
+        return Vec::new();
+    }
     pollster::block_on(instance.enumerate_adapters(backends))
+}
+
+/// Lists the adapters of `instance` for `backends`. On wasm32 the browser cannot list adapters,
+/// so the one adapter it grants is requested instead (the software one when `force_software` is
+/// set); a refused request is an error with the browser's reason.
+pub async fn enumerate_async(
+    instance: &wgpu::Instance,
+    backends: wgpu::Backends,
+    force_software: bool,
+) -> GpuResult<Vec<wgpu::Adapter>> {
+    if WEB {
+        let options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: force_software,
+            compatible_surface: None,
+            ..Default::default()
+        };
+        return match instance.request_adapter(&options).await {
+            Ok(adapter) => Ok(vec![adapter]),
+            Err(e) => Err(GpuError::NoAdapter(format!(
+                "the browser refused the adapter request: {e}"
+            ))),
+        };
+    }
+    Ok(instance.enumerate_adapters(backends).await)
 }
 
 fn type_rank(t: wgpu::DeviceType) -> u32 {
@@ -235,11 +283,11 @@ fn pick(adapters: Vec<wgpu::Adapter>, sel: &BackendSelect) -> Option<wgpu::Adapt
     let mut best: Option<(u32, wgpu::Adapter)> = None;
     for a in adapters {
         let info = a.get_info();
-        let software = info.device_type == wgpu::DeviceType::Cpu;
+        let software = info.device_type == wgpu::DeviceType::Cpu || (WEB && sel.force_software);
         if sel.force_software && !software {
             continue;
         }
-        if software && !sel.allow_software {
+        if software && !(sel.allow_software || (WEB && sel.force_software)) {
             continue;
         }
         if let Some(n) = &needle {
@@ -282,15 +330,36 @@ pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 pub fn request_device(
     adapter: &wgpu::Adapter,
 ) -> GpuResult<(wgpu::Device, wgpu::Queue, wgpu::Features)> {
-    let features = optional_features(adapter);
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("fastwarp-gpu"),
-        required_features: features,
-        required_limits: required_limits(adapter),
-        memory_hints: wgpu::MemoryHints::Performance,
-        ..Default::default()
-    }))
-    .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
+    block_gpu("request_device", request_device_async(adapter))
+}
+
+/// Async [`request_device`].
+pub async fn request_device_async(
+    adapter: &wgpu::Adapter,
+) -> GpuResult<(wgpu::Device, wgpu::Queue, wgpu::Features)> {
+    request_device_with_async(
+        adapter,
+        required_limits(adapter),
+        optional_features(adapter),
+    )
+    .await
+}
+
+async fn request_device_with_async(
+    adapter: &wgpu::Adapter,
+    required_limits: wgpu::Limits,
+    features: wgpu::Features,
+) -> GpuResult<(wgpu::Device, wgpu::Queue, wgpu::Features)> {
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("fastwarp-gpu"),
+            required_features: features,
+            required_limits,
+            memory_hints: wgpu::MemoryHints::Performance,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
     Ok((device, queue, features))
 }
 
@@ -307,6 +376,7 @@ pub struct GpuContext {
     pub(crate) profiler: Profiler,
     errors: Arc<Mutex<Vec<String>>>,
     lost: Arc<AtomicBool>,
+    out_of_memory: AtomicU32,
 }
 
 impl GpuContext {
@@ -315,23 +385,104 @@ impl GpuContext {
         Self::new_with(sel, Ok)
     }
 
+    /// Async [`Self::new`]: the adapter and device requests are awaited. On native targets it
+    /// blocks inside the first poll exactly as `new` does.
+    pub async fn new_async(sel: &BackendSelect) -> GpuResult<Self> {
+        Self::new_with_async(sel, |ctx| async move { Ok(ctx) }).await
+    }
+
+    /// Async [`Self::new_with`]: `accept` returns a future (for example an asynchronous self-test).
+    pub async fn new_with_async<T, Fut>(
+        sel: &BackendSelect,
+        accept: impl FnMut(GpuContext) -> Fut,
+    ) -> GpuResult<T>
+    where
+        Fut: Future<Output = GpuResult<T>>,
+    {
+        Self::new_with_limits_async(sel, false, accept).await
+    }
+
+    #[doc(hidden)]
+    pub async fn new_with_webgpu_default_limits_async<T, Fut>(
+        sel: &BackendSelect,
+        accept: impl FnMut(GpuContext) -> Fut,
+    ) -> GpuResult<T>
+    where
+        Fut: Future<Output = GpuResult<T>>,
+    {
+        Self::new_with_limits_async(sel, true, accept).await
+    }
+
     /// Like [`Self::new`], then hands the context to `accept` (e.g. a known-answer self-test).
     /// When creating the device or `accept` fails on one graphics API, the next candidate API is
     /// tried; the error lists every attempt when all of them fail.
     pub fn new_with<T>(
         sel: &BackendSelect,
+        accept: impl FnMut(GpuContext) -> GpuResult<T>,
+    ) -> GpuResult<T> {
+        Self::new_with_limits(sel, false, accept)
+    }
+
+    #[doc(hidden)]
+    pub fn new_with_webgpu_default_limits<T>(
+        sel: &BackendSelect,
+        accept: impl FnMut(GpuContext) -> GpuResult<T>,
+    ) -> GpuResult<T> {
+        Self::new_with_limits(sel, true, accept)
+    }
+
+    fn new_with_limits<T>(
+        sel: &BackendSelect,
+        webgpu_defaults: bool,
         mut accept: impl FnMut(GpuContext) -> GpuResult<T>,
     ) -> GpuResult<T> {
+        block_gpu(
+            "GpuContext::new",
+            Self::new_with_limits_async(sel, webgpu_defaults, |ctx| {
+                let accepted = accept(ctx);
+                async move { accepted }
+            }),
+        )
+    }
+
+    async fn new_with_limits_async<T, Fut>(
+        sel: &BackendSelect,
+        webgpu_defaults: bool,
+        mut accept: impl FnMut(GpuContext) -> Fut,
+    ) -> GpuResult<T>
+    where
+        Fut: Future<Output = GpuResult<T>>,
+    {
         let mut tried = Vec::new();
         let mut failures = Vec::new();
+        let mut seen: Vec<(String, String)> = Vec::new();
         for backends in sel.backend.candidates() {
             let instance = new_instance(backends);
-            let adapters = enumerate(&instance, backends);
+            let adapters = match enumerate_async(&instance, backends, sel.force_software).await {
+                Ok(adapters) => adapters,
+                Err(e) => {
+                    let why = match e {
+                        GpuError::NoAdapter(why) => why,
+                        other => other.to_string(),
+                    };
+                    tried.push(format!("{backends:?}: {why}"));
+                    continue;
+                }
+            };
             let count = adapters.len();
+            seen.extend(adapters.iter().map(|a| {
+                let i = a.get_info();
+                (i.name, format!("{:?}", i.backend))
+            }));
             match pick(adapters, sel) {
                 Some(adapter) => {
                     let name = adapter.get_info().name;
-                    match Self::from_adapter(instance, adapter).and_then(&mut accept) {
+                    let accepted =
+                        match Self::from_adapter_async(instance, adapter, webgpu_defaults).await {
+                            Ok(ctx) => accept(ctx).await,
+                            Err(e) => Err(e),
+                        };
+                    match accepted {
                         Ok(v) => return Ok(v),
                         Err(e) => {
                             tried.push(format!("{backends:?}: {name}: {e}"));
@@ -352,6 +503,15 @@ impl GpuContext {
             return Err(combined_failure(first, why));
         }
         if let Some(s) = &sel.adapter_substring {
+            let needle = s.to_ascii_lowercase();
+            if !seen
+                .iter()
+                .any(|(name, _)| name.to_ascii_lowercase().contains(&needle))
+            {
+                return Err(GpuError::AdapterNotFound(adapter_not_found(s, &seen)));
+            }
+        }
+        if let Some(s) = &sel.adapter_substring {
             why.push_str(&format!("; adapter filter '{s}'"));
         }
         if sel.force_software {
@@ -362,9 +522,18 @@ impl GpuContext {
         Err(GpuError::NoAdapter(why))
     }
 
-    fn from_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> GpuResult<Self> {
+    async fn from_adapter_async(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        webgpu_defaults: bool,
+    ) -> GpuResult<Self> {
         let info = AdapterRecord::from_info(&adapter.get_info());
-        let (device, queue, features) = request_device(&adapter)?;
+        let (limits, wanted) = if webgpu_defaults {
+            (wgpu::Limits::default(), wgpu::Features::empty())
+        } else {
+            (required_limits(&adapter), optional_features(&adapter))
+        };
+        let (device, queue, features) = request_device_with_async(&adapter, limits, wanted).await?;
         let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = errors.clone();
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
@@ -382,7 +551,11 @@ impl GpuContext {
                 .unwrap_or_else(|p| p.into_inner())
                 .push(format!("device lost ({reason:?}): {msg}"));
         });
-        let mut caps = GpuCaps::from_adapter(&adapter);
+        let mut caps = if webgpu_defaults {
+            GpuCaps::from_device(&device)
+        } else {
+            GpuCaps::from_adapter(&adapter)
+        };
         caps.timestamp_period_ns = Some(queue.get_timestamp_period());
         let profiler = Profiler::new(&device, features);
         let memory = device_memory(&adapter);
@@ -398,7 +571,14 @@ impl GpuContext {
             profiler,
             errors,
             lost,
+            out_of_memory: AtomicU32::new(0),
         })
+    }
+
+    /// How many out-of-memory errors the error scopes of this device have caught, including those
+    /// the buffer pool recovered from by freeing idle buffers.
+    pub fn out_of_memory_errors(&self) -> u32 {
+        self.out_of_memory.load(Ordering::Relaxed)
     }
 
     /// Whether the driver reported the device lost (a reset or removal); a lost device never
@@ -428,8 +608,12 @@ impl GpuContext {
         }
     }
 
-    /// Blocks until all submitted work has finished.
+    /// Blocks until all submitted work has finished; an error on wasm32 (use
+    /// [`Self::sync_async`]).
     pub fn sync(&self) -> GpuResult<()> {
+        if WEB {
+            return Err(blocking_unavailable("GpuContext::sync"));
+        }
         let timeout = wait_timeout();
         self.device
             .poll(wgpu::PollType::Wait {
@@ -447,17 +631,45 @@ impl GpuContext {
         self.check_errors()
     }
 
+    /// Waits until all submitted work has finished. On native targets this is [`Self::sync`]
+    /// (the future is ready on its first poll); on wasm32 it awaits the queue's work-done callback.
+    pub async fn sync_async(&self) -> GpuResult<()> {
+        if !WEB {
+            return self.sync();
+        }
+        let (tx, rx) = crate::oneshot::channel();
+        self.queue.on_submitted_work_done(move || tx.send(()));
+        rx.await
+            .map_err(|_| GpuError::Internal("the GPU work-done callback was dropped".into()))?;
+        self.check_errors()
+    }
+
     /// Runs `f` inside out-of-memory, validation and internal error scopes and converts a
-    /// captured error into a [`GpuError`].
+    /// captured error into a [`GpuError`]; an error on wasm32 (use [`Self::scoped_async`]), where
+    /// `f` is not run.
     pub fn scoped<T>(&self, label: &str, requested: u64, f: impl FnOnce() -> T) -> GpuResult<T> {
+        block_gpu("GpuContext::scoped", self.scoped_async(label, requested, f))
+    }
+
+    /// Async [`Self::scoped`]: the three error scopes are popped at once and their results awaited.
+    pub async fn scoped_async<T>(
+        &self,
+        label: &str,
+        requested: u64,
+        f: impl FnOnce() -> T,
+    ) -> GpuResult<T> {
         let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let val = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let int = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let out = f();
-        let ie = pollster::block_on(int.pop());
-        let ve = pollster::block_on(val.pop());
-        let oe = pollster::block_on(oom.pop());
+        let ie = int.pop();
+        let ve = val.pop();
+        let oe = oom.pop();
+        let ie = ie.await;
+        let ve = ve.await;
+        let oe = oe.await;
         if oe.is_some() {
+            self.out_of_memory.fetch_add(1, Ordering::Relaxed);
             return Err(GpuError::OutOfMemory {
                 requested,
                 label: label.to_string(),
@@ -611,9 +823,86 @@ fn vulkan_heap_size(adapter: &wgpu::Adapter) -> Option<DeviceMemory> {
         })
 }
 
+/// The message of an adapter filter `filter` that matches none of `seen` (name, graphics API):
+/// the adapters found and, when one is close, a suggestion.
+pub fn adapter_not_found(filter: &str, seen: &[(String, String)]) -> String {
+    let mut found: Vec<String> = Vec::new();
+    for (name, backend) in seen {
+        let entry = format!("{name} ({backend})");
+        if !found.contains(&entry) {
+            found.push(entry);
+        }
+    }
+    let mut text = format!("the adapter name '{filter}' matches no GPU adapter; ");
+    if found.is_empty() {
+        text.push_str("no adapter was found at all");
+    } else {
+        text.push_str(&format!("adapters found: {}", found.join(", ")));
+    }
+    let names: Vec<&str> = seen.iter().map(|(n, _)| n.as_str()).collect();
+    if let Some(close) = similar_adapter(filter, &names) {
+        text.push_str(&format!("; did you mean '{close}'?"));
+    }
+    text
+}
+
+/// The adapter name of `names` closest to `filter` when one is close: the same letters and
+/// digits in the same order with other spacing or punctuation, every word of `filter` in the
+/// name, or a part of the name within a small edit distance of `filter` (ignoring case).
+pub fn similar_adapter<'a>(filter: &str, names: &[&'a str]) -> Option<&'a str> {
+    let squash = |s: &str| -> Vec<char> {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let needle = squash(filter);
+    if needle.len() < 2 {
+        return None;
+    }
+    let words: Vec<String> = filter
+        .split_whitespace()
+        .map(|w| w.to_lowercase())
+        .collect();
+    let limit = (needle.len() / 4).max(1);
+    let mut best: Option<(usize, &'a str)> = None;
+    for &name in names {
+        let hay = squash(name);
+        let lower = name.to_lowercase();
+        let distance = if hay.windows(needle.len()).any(|w| w == needle.as_slice())
+            || (!words.is_empty() && words.iter().all(|w| lower.contains(w.as_str())))
+        {
+            0
+        } else {
+            window_distance(&needle, &hay)
+        };
+        if distance <= limit && best.is_none_or(|(d, _)| distance < d) {
+            best = Some((distance, name));
+        }
+    }
+    best.map(|(_, n)| n)
+}
+
+/// The smallest edit distance between `needle` and any run of `hay` (a run of any length).
+fn window_distance(needle: &[char], hay: &[char]) -> usize {
+    let mut prev: Vec<usize> = (0..=needle.len()).collect();
+    let mut best = prev[needle.len()];
+    for &h in hay {
+        let mut cur = vec![0; needle.len() + 1];
+        for (j, &n) in needle.iter().enumerate() {
+            let substitute = prev[j] + usize::from(n != h);
+            cur[j + 1] = substitute.min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        best = best.min(cur[needle.len()]);
+        prev = cur;
+    }
+    best
+}
+
 fn combined_failure(kind: &GpuError, text: String) -> GpuError {
     match kind {
         GpuError::NoAdapter(_) => GpuError::NoAdapter(text),
+        GpuError::AdapterNotFound(_) => GpuError::AdapterNotFound(text),
         GpuError::Validation(_) => GpuError::Validation(text),
         GpuError::Internal(_) => GpuError::Internal(text),
         GpuError::DeviceLost(_) => GpuError::DeviceLost(text),
@@ -642,6 +931,44 @@ fn wait_timeout() -> std::time::Duration {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_close_adapter_name_is_suggested_and_a_far_one_is_not() {
+        let names = [
+            "NVIDIA RTX PRO 6000 Blackwell",
+            "Intel(R) Arc(TM) 140V GPU (16GB)",
+            "llvmpipe (LLVM 21.1.8, 256 bits)",
+        ];
+        for (filter, want) in [
+            ("nvidai rtx", Some(names[0])),
+            ("rtx nvidia", Some(names[0])),
+            ("NVIDIA-RTX", Some(names[0])),
+            ("Arc 140V", Some(names[1])),
+            ("intel arcc", Some(names[1])),
+            ("lvmpipe", Some(names[2])),
+            ("quantum", None),
+            ("radeon 7900", None),
+            ("", None),
+            ("x", None),
+        ] {
+            assert_eq!(similar_adapter(filter, &names), want, "{filter:?}");
+        }
+        let seen = vec![
+            (names[0].to_string(), "Vulkan".to_string()),
+            (names[0].to_string(), "Vulkan".to_string()),
+            (names[2].to_string(), "Vulkan".to_string()),
+        ];
+        let text = adapter_not_found("nvidai rtx", &seen);
+        assert_eq!(
+            text,
+            "the adapter name 'nvidai rtx' matches no GPU adapter; adapters found: NVIDIA RTX \
+             PRO 6000 Blackwell (Vulkan), llvmpipe (LLVM 21.1.8, 256 bits) (Vulkan); did you \
+             mean 'NVIDIA RTX PRO 6000 Blackwell'?"
+        );
+        let text = adapter_not_found("quantum", &seen);
+        assert!(!text.contains("did you mean"), "{text}");
+        assert!(adapter_not_found("x", &[]).ends_with("no adapter was found at all"));
+    }
 
     #[test]
     fn env_var_reads_the_new_name_then_the_old_name() {
