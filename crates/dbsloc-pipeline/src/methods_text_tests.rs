@@ -618,6 +618,44 @@ fn normalize_cites_syn_for_both_engines_and_ants_only_for_ants() {
 }
 
 #[test]
+fn normalize_with_the_subcortical_refine_cites_schoenecker_and_lead_dbs() {
+    let rec = json!({
+        "method": "ants_syn",
+        "reg_backend": "wgpu",
+        "channels": ["T1w"],
+        "ants_scrf": true,
+        "mask_source": "leaddbs",
+    });
+    let (p, refs) = normalize(&rec, None).unwrap();
+    assert!(p.contains("A further SyN stage"), "{p}");
+    assert!(p.contains("distributed with Lead-DBS"), "{p}");
+    assert!(p.contains("Schönecker et al. (2009)"), "{p}");
+    assert_eq!(
+        refs,
+        vec![REF_AVANTS, REF_SCHOENECKER_2009, REF_HORN_KUEHN_2015]
+    );
+    let own = json!({"method": "ants_syn", "reg_backend": "ants", "ants_scrf": true, "mask_source": "dbsloc"});
+    let (p, refs) = normalize(&own, None).unwrap();
+    assert!(
+        p.contains("a coarse subcortical mask of the template"),
+        "{p}"
+    );
+    assert_eq!(
+        refs,
+        vec![
+            REF_AVANTS,
+            REF_SCHOENECKER_2009,
+            REF_HORN_KUEHN_2015,
+            REF_AVANTS_2011
+        ]
+    );
+    let off = json!({"method": "ants_syn", "reg_backend": "ants", "ants_scrf": false});
+    let (p, refs) = normalize(&off, None).unwrap();
+    assert!(!p.contains("further SyN"), "{p}");
+    assert!(!refs.contains(&REF_SCHOENECKER_2009));
+}
+
+#[test]
 fn brainshift_reports_only_what_the_record_backs() {
     assert!(brainshift(&json!({})).is_none());
     let rec = json!({"method": "scrf", "engine": "ants", "warp": "w", "affine": "a"});
@@ -783,10 +821,14 @@ fn a_virtual_gpu_is_not_named_as_hardware() {
 #[test]
 fn every_citation_is_the_text_of_its_spec_reference_line() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs");
-    let pairs: [(&str, &[&str]); 14] = [
+    let pairs: [(&str, &[&str]); 15] = [
         (REF_N4, &["02_preprocessing.md"]),
         (REF_AVANTS_2011, &["03_coregistration.md"]),
         (REF_AVANTS, &["04_normalization.md"]),
+        (
+            REF_SCHOENECKER_2009,
+            &["04_normalization.md", "18_brainshift.md"],
+        ),
         (REF_HORN_KUEHN_2015, &["05_reconstruction.md"]),
         (REF_HUSCH, &["05_reconstruction.md", "10_pacer.md"]),
         (REF_HELLERBACH, &["06_orientation.md"]),

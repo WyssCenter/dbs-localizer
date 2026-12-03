@@ -67,6 +67,7 @@ pub mod sha256;
 pub mod space_bridge;
 pub mod stage_impl;
 pub mod stages;
+pub mod subcortical_mask;
 pub mod subject_summary;
 mod system_proxy;
 pub mod template_catalog;
@@ -123,6 +124,9 @@ pub struct RunPlan {
     pub warnings: Vec<String>,
     /// The registration grid `normalize` would use (`specs/04` §5.1 step 2).
     pub norm_grid: norm_grid::ResolvedNormGrid,
+    /// The coarse mask of the subcortical refine (`specs/04` §5.2a) when the run asks for it
+    /// and plans `normalize`, or why it cannot be used.
+    pub scrf_mask: Option<Result<PathBuf, String>>,
 }
 
 impl RunPlan {
@@ -153,6 +157,9 @@ impl RunPlan {
             "norm_multispectral": opts.norm_multispectral,
             "norm_isotropic_mm": self.norm_grid.mm,
             "norm_grid_source": self.norm_grid.source.as_str(),
+            "ants_scrf": opts.ants_scrf,
+            "scrf_mask": self.scrf_mask.as_ref().and_then(|r| r.as_ref().ok()).map(|p| p.to_string_lossy().into_owned()),
+            "scrf_mask_error": self.scrf_mask.as_ref().and_then(|r| r.as_ref().err()),
             "lock_input_paths": lip,
             "warnings": self.warnings,
             "subject": self.subject.to_json(),
@@ -162,10 +169,10 @@ impl RunPlan {
 
 pub fn plan_run(opts: &RunOptions) -> Result<RunPlan, BidsError> {
     let subject = opts.resolve_subject()?;
+    let resolved = opts.with_resolved_template();
     let lock_input_paths = opts
         .fingerprint_locks
-        .then(|| default_lock_input_paths(&subject));
-    let resolved = opts.with_resolved_template();
+        .then(|| lock_inputs(&subject, &resolved));
     let mut warnings: Vec<String> = resample::norm_grid_warning(&resolved).into_iter().collect();
     let plans_normalize = resolved.stages.contains(&Stage::Normalize);
     let template_readable = resolved
@@ -177,9 +184,21 @@ pub fn plan_run(opts: &RunOptions) -> Result<RunPlan, BidsError> {
         .then(|| reg_backend::planning_capacity_caps(resolved.backend_for(Stage::Normalize)))
         .flatten();
     let channels = stage_impl::norm_channel_count(&subject, &resolved);
-    let norm_grid = norm_grid::resolve(&resolved, channels, caps.as_ref());
+    let scrf_template = resolved
+        .normalization_template
+        .as_deref()
+        .filter(|t| plans_normalize && resolved.scrf_on() && t.is_file());
+    let scrf = scrf_template.map(|t| (t, stage_impl::plan_scrf_mask(t, &resolved)));
+    let scrf_dims = scrf
+        .as_ref()
+        .and_then(|(t, p)| p.as_ref().ok().map(|p| p.capacity_dims(t)));
+    let norm_grid = norm_grid::resolve(&resolved, channels, caps.as_ref(), scrf_dims);
     if let (true, Some(note)) = (plans_normalize, &norm_grid.note) {
         warnings.push(format!("normalize: {note}; {}", norm_grid::STEP_REMEDY));
+    }
+    let scrf_mask = scrf.map(|(_, p)| p.map(|p| p.masks.coarse.clone()));
+    if let Some(Err(e)) = &scrf_mask {
+        warnings.push(e.clone());
     }
     Ok(RunPlan {
         warnings,
@@ -188,7 +207,21 @@ pub fn plan_run(opts: &RunOptions) -> Result<RunPlan, BidsError> {
         subject,
         lock_input_paths,
         norm_grid,
+        scrf_mask,
     })
+}
+
+/// The lock inputs of every stage (`specs/00` §6), with the subcortical refine mask among the
+/// `normalize` inputs when the run asks for the refine.
+fn lock_inputs(sub: &Subject, opts: &RunOptions) -> BTreeMap<String, Vec<PathBuf>> {
+    let mut d = default_lock_input_paths(sub);
+    if let (Some(mask), Some(norm)) = (
+        stage_impl::scrf_lock_input(sub, opts),
+        d.get_mut("normalize"),
+    ) {
+        norm.push(mask);
+    }
+    d
 }
 
 fn approved_outcome() -> StageOutcome {
@@ -414,7 +447,7 @@ fn fresh_lock_inputs(opts: &RunOptions, stage: Stage) -> Option<Vec<PathBuf>> {
         return None;
     }
     let sub = opts.resolve_subject().ok()?;
-    default_lock_input_paths(&sub).remove(stage.cli_name())
+    lock_inputs(&sub, &opts.with_resolved_template()).remove(stage.cli_name())
 }
 
 fn invalidate_after<F: FnMut(&RunEvent)>(

@@ -235,8 +235,14 @@ fn norm_resampled_template(opts: &RunOptions, sub: &Subject, template: &Path) ->
     let mm = match recorded {
         Some(grid) => grid?,
         None => {
-            crate::norm_grid::resolve_for_template(opts.norm_isotropic_mm, Some(template), 1, None)
-                .mm?
+            crate::norm_grid::resolve_for_template(
+                opts.norm_isotropic_mm,
+                Some(template),
+                1,
+                None,
+                None,
+            )
+            .mm?
         }
     };
     let dir = derivatives::norm_work_dir(sub);

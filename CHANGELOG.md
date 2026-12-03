@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Normalization can add Lead-DBS's *subcortical refine*: one more SyN stage that only the region inside a coarse subcortical mask of the template drives (Schönecker et al. 2009). It is off by default while it is being validated; turn it on with the environment variable `DBSLOC_ANTS_SCRF=1` (or `"ants_scrf": true` in the run options). It uses the subcortical mask of the Lead-DBS installation named by the Lead-DBS atlases directory; the mask of the template's own space when the installation has one; the program's own mask is not shipped yet, so without that directory the option stops with `E_SCRF_mask`. The mask is checked (readable, not empty, overlapping the template) before any registration, and `dbsloc run --plan` shows it or the error. On the GPU the memory check covers both SyN stages, so the registration grid steps or the run moves to ANTs before it starts. The normalization record notes the option, the mask and its SHA-256; an approved normalization is kept while `DBSLOC_ANTS_SCRF` is unset and redone when it is set to the other value or the mask changed; `--fingerprint-locks` includes the mask. The methods text describes the extra stage.
+
 ### Fixed
 
 - Downloads (connectomes, templates, atlases, backdrops) now work behind an institutional proxy: on Windows, secure (https) downloads use the proxy of your user account (manual proxy, setup script or automatic detection) when no `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` variable is set and the host is not listed in `NO_PROXY`, and fall back to a direct connection when that proxy refuses them or asks for a Windows sign-in. Server certificates are checked against the operating system's certificate store, so a proxy that inspects encrypted traffic is accepted. A long GSP 1000 download no longer stops when its one-hour Dataverse link expires: the link is requested again, and the retry count starts over after every 8 MiB downloaded (at most 30 attempts per file). When a download host cannot be reached, the message names that host instead of always lead-dbs.org.

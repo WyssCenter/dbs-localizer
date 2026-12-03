@@ -19,6 +19,7 @@ use fastwarp_reg::linear::{
 use fastwarp_reg::n4::{N4Outcome, N4Params};
 use fastwarp_reg::recipe::SynRecipe;
 use fastwarp_reg::register::{register_full, LinearPlan, RegisterOutput};
+use fastwarp_reg::stages::{register_stages, StagePlan, StagesOutput};
 use fastwarp_reg::syn::SynOptions;
 use fastwarp_reg::{AffineTransform, Backend, RegError, Volume};
 use serde::Serialize;
@@ -462,6 +463,23 @@ pub(crate) trait RegEngine: Sync {
         self.rigid(recipe, fixed, moving)
     }
 
+    /// Runs a stage list (`fastwarp_reg::stages`), e.g. the normalization with its subcortical
+    /// refine stage (`specs/04` §5.2a). An engine without stage lists refuses.
+    fn register_stages_cancellable(
+        &self,
+        plan: &StagePlan,
+        fixed: &[Volume<f64>],
+        moving: &[Volume<f64>],
+        iso_mm: Option<f64>,
+        cancel: Option<&AtomicBool>,
+    ) -> fastwarp_reg::Result<StagesOutput> {
+        let _ = (plan, fixed, moving, iso_mm, cancel);
+        Err(RegError::Invalid {
+            what: "register stages",
+            message: format!("{} runs no stage lists", self.label()),
+        })
+    }
+
     fn rigid_from_cancellable(
         &self,
         recipe: &LinearRecipe,
@@ -603,6 +621,25 @@ impl RegEngine for WgpuEngine {
         )
     }
 
+    fn register_stages_cancellable(
+        &self,
+        plan: &StagePlan,
+        fixed: &[Volume<f64>],
+        moving: &[Volume<f64>],
+        iso_mm: Option<f64>,
+        cancel: Option<&AtomicBool>,
+    ) -> fastwarp_reg::Result<StagesOutput> {
+        register_stages(
+            self.backend.as_ref(),
+            self.backend.as_ref(),
+            plan,
+            fixed,
+            moving,
+            iso_mm,
+            &SynOptions { cancel },
+        )
+    }
+
     fn rigid_cancellable(
         &self,
         recipe: &LinearRecipe,
@@ -713,6 +750,39 @@ impl RegEngine for CpuReferenceEngine {
             moving,
             iso_mm,
             cancel,
+        )
+    }
+
+    fn register_stages_cancellable(
+        &self,
+        plan: &StagePlan,
+        fixed: &[Volume<f64>],
+        moving: &[Volume<f64>],
+        iso_mm: Option<f64>,
+        cancel: Option<&AtomicBool>,
+    ) -> fastwarp_reg::Result<StagesOutput> {
+        let plan = StagePlan {
+            linear: plan.linear.iter().map(shortened).collect(),
+            syn: plan
+                .syn
+                .iter()
+                .map(|s| SynRecipe {
+                    iterations: vec![4, 3],
+                    shrink_factors: vec![2, 1],
+                    smoothing_sigmas: vec![1.0, 0.0],
+                    ..s.clone()
+                })
+                .collect(),
+            ..plan.clone()
+        };
+        register_stages(
+            &fastwarp_reg::CpuBackend,
+            &fastwarp_reg::linear::CpuLinearEngine,
+            &plan,
+            fixed,
+            moving,
+            iso_mm,
+            &SynOptions { cancel },
         )
     }
 
@@ -974,19 +1044,83 @@ pub(crate) fn choose_n4_for_run(requested: RegBackend) -> Result<N4Choice, Strin
     })
 }
 
+/// Test engine: keeps every stage plan it is handed and runs it on [`CpuReferenceEngine`].
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct RecordingEngine {
+    pub plans: std::sync::Arc<std::sync::Mutex<Vec<StagePlan>>>,
+}
+
+#[cfg(test)]
+impl RegEngine for RecordingEngine {
+    fn describe(&self) -> Value {
+        CpuReferenceEngine.describe()
+    }
+
+    fn label(&self) -> String {
+        CpuReferenceEngine.label()
+    }
+
+    fn register(
+        &self,
+        plan: &LinearPlan,
+        recipe: &SynRecipe,
+        fixed: &[Volume<f64>],
+        moving: &[Volume<f64>],
+        iso_mm: Option<f64>,
+    ) -> fastwarp_reg::Result<RegisterOutput> {
+        CpuReferenceEngine.register(plan, recipe, fixed, moving, iso_mm)
+    }
+
+    fn rigid(
+        &self,
+        recipe: &LinearRecipe,
+        fixed: &Volume<f64>,
+        moving: &Volume<f64>,
+    ) -> fastwarp_reg::Result<RigidRegistrationResult> {
+        CpuReferenceEngine.rigid(recipe, fixed, moving)
+    }
+
+    fn rigid_from(
+        &self,
+        recipe: &LinearRecipe,
+        fixed: &Volume<f64>,
+        moving: &Volume<f64>,
+        initial: AffineTransform,
+    ) -> fastwarp_reg::Result<RigidRegistrationResult> {
+        CpuReferenceEngine.rigid_from(recipe, fixed, moving, initial)
+    }
+
+    fn register_stages_cancellable(
+        &self,
+        plan: &StagePlan,
+        fixed: &[Volume<f64>],
+        moving: &[Volume<f64>],
+        iso_mm: Option<f64>,
+        cancel: Option<&AtomicBool>,
+    ) -> fastwarp_reg::Result<StagesOutput> {
+        if let Ok(mut plans) = self.plans.lock() {
+            plans.push(plan.clone());
+        }
+        CpuReferenceEngine.register_stages_cancellable(plan, fixed, moving, iso_mm, cancel)
+    }
+}
+
 /// Decides what to do when the finest registration grid cannot fit the GPU (`specs/04` §5.4).
 /// `auto` falls back to ANTs and returns the note for `reg_note`; an explicit `wgpu` is an error
-/// naming the remedy; `None` caps (CPU reference) always fits. Pure and unit-tested.
+/// naming the remedy; `None` caps (CPU reference) always fits. `scrf_mask_dims` plans the
+/// subcortical refine stage too (`norm_grid::plan_syn_capacity`). Pure and unit-tested.
 pub(crate) fn capacity_gate(
     requested: RegBackend,
     grid_dims: [usize; 3],
     channels: usize,
     caps: Option<&fastwarp_gpu::CapacityCaps>,
+    scrf_mask_dims: Option<[usize; 3]>,
 ) -> Result<Option<String>, String> {
     let Some(caps) = caps else {
         return Ok(None);
     };
-    match fastwarp_gpu::plan_capacity(grid_dims, channels, caps) {
+    match crate::norm_grid::plan_syn_capacity(grid_dims, channels, scrf_mask_dims, caps) {
         Ok(_) => Ok(None),
         Err(e) if requested == RegBackend::Auto => Ok(Some(format!(
             "the GPU cannot fit the registration grid {grid_dims:?}: {e}; the run continues on ANTs"
@@ -1160,20 +1294,43 @@ mod tests {
             memory_budget: u64::MAX,
         };
         let dims = [128, 128, 128];
-        let note = capacity_gate(RegBackend::Auto, dims, 2, Some(&small)).unwrap();
+        let note = capacity_gate(RegBackend::Auto, dims, 2, Some(&small), None).unwrap();
         assert!(note.is_some(), "auto must fall back with a note");
         assert!(note.unwrap().contains("continues on ANTs"));
-        let e = capacity_gate(RegBackend::Wgpu, dims, 2, Some(&small)).unwrap_err();
+        let e = capacity_gate(RegBackend::Wgpu, dims, 2, Some(&small), None).unwrap_err();
         assert!(e.contains("128, 128, 128"), "{e}");
         assert!(e.contains("displacement field"), "{e}");
         assert!(
             e.contains("--norm-isotropic-mm 1.0") && e.contains("--reg-backend ants"),
             "{e}"
         );
-        assert!(capacity_gate(RegBackend::Auto, [4, 4, 4], 1, Some(&small))
+        assert!(
+            capacity_gate(RegBackend::Auto, [4, 4, 4], 1, Some(&small), None)
+                .unwrap()
+                .is_none()
+        );
+        let roomy = fastwarp_gpu::CapacityCaps {
+            max_storage_buffer_binding_size: u64::MAX,
+            memory_budget: u64::MAX,
+        };
+        let plain = fastwarp_gpu::plan_capacity([16; 3], 1, &roomy)
             .unwrap()
-            .is_none());
-        assert!(capacity_gate(RegBackend::Wgpu, dims, 2, None)
+            .level_total_bytes;
+        let just = fastwarp_gpu::CapacityCaps {
+            memory_budget: plain,
+            ..roomy
+        };
+        assert!(
+            capacity_gate(RegBackend::Auto, [16; 3], 1, Some(&just), None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            capacity_gate(RegBackend::Auto, [16; 3], 1, Some(&just), Some([8; 3]))
+                .unwrap()
+                .is_some_and(|n| n.contains("continues on ANTs"))
+        );
+        assert!(capacity_gate(RegBackend::Wgpu, dims, 2, None, None)
             .unwrap()
             .is_none());
     }

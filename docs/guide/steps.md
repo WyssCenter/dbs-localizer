@@ -53,6 +53,17 @@ coarser step by step, with a warning (a grid you chose is never changed). The no
 warps go to `normalization/transformations/` as `.h5` files, together with the linear part as
 ITK `.mat` files. The run then pauses for the [registration review](review.md).
 
+A *subcortical refine* (as Lead-DBS's option of that name, after Schönecker et al. 2009) adds one
+more SyN stage that only the region of a coarse subcortical mask of the template drives. It is off
+by default while it is being validated; set the environment variable `DBSLOC_ANTS_SCRF=1` to turn
+it on for `dbsloc run`. It uses the subcortical mask of a Lead-DBS installation when the Lead-DBS
+atlases directory points to one, the mask of the template's own space when the installation has
+one; the program's own mask is not shipped yet, so for now the option needs that Lead-DBS
+directory. Before any registration the step checks that the mask can be read, is not empty and
+overlaps the template, and otherwise stops with `E_SCRF_mask`; `dbsloc run --plan` shows the mask
+or the error. With `DBSLOC_ANTS_SCRF` unset an approved normalization is kept as it is; with `1`
+or `0` it is redone when it was made otherwise, or with another mask.
+
 For a template in another space than MNI152NLin2009bAsym, the step also builds (once, and keeps)
 a registration from the bundled template to it, so that the reconstruction can also be reported
 in MNI152NLin2009bAsym space and the atlases can be shown on the chosen template.

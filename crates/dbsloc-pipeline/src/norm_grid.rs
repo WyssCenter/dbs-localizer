@@ -98,15 +98,46 @@ pub fn step_candidates(voxel: f64) -> Vec<f64> {
     out
 }
 
+/// The pre-flight capacity plan of the normalization on the registration grid `grid_dims`
+/// (`specs/04` §5.4): the whole-brain SyN stage as one full-resolution level, and with the
+/// subcortical refine (`scrf_mask_dims`, the grid size of its fixed mask; `specs/04` §5.2a)
+/// the refine stage after it, as `register_stages` runs them, with its levels and mask.
+pub fn plan_syn_capacity(
+    grid_dims: [usize; 3],
+    channels: usize,
+    scrf_mask_dims: Option<[usize; 3]>,
+    caps: &CapacityCaps,
+) -> Result<fastwarp_gpu::CapacityPlan, fastwarp_gpu::CapacityError> {
+    let main = fastwarp_gpu::SynStageCapacity {
+        shrink_factors: &[1],
+        mask_dims: &[],
+        mattes: false,
+    };
+    let refine_levels = crate::ants_argv::scrf_syn_recipe(channels).shrink_factors;
+    let masks: Vec<[usize; 3]> = scrf_mask_dims.into_iter().collect();
+    let mut stages = vec![main];
+    if !masks.is_empty() {
+        stages.push(fastwarp_gpu::SynStageCapacity {
+            shrink_factors: &refine_levels,
+            mask_dims: &masks,
+            mattes: false,
+        });
+    }
+    fastwarp_gpu::plan_capacity_syn_stages(grid_dims, grid_dims, channels, &stages, caps)
+}
+
 /// Resolves `grid` for `template` with `channels` SyN channels. `caps` are the device limits when
 /// the registration runs on the GPU (`None` on ANTs: no capacity model, the default is the
 /// template's voxel size). A template that cannot be read keeps
 /// [`DEFAULT_NORM_ISOTROPIC_MM`]; the stage reports the unreadable template itself.
+/// `scrf_mask_dims` is the mask grid size of the subcortical refine when it runs
+/// ([`plan_syn_capacity`]).
 pub fn resolve_for_template(
     grid: NormGrid,
     template: Option<&Path>,
     channels: usize,
     caps: Option<&CapacityCaps>,
+    scrf_mask_dims: Option<[usize; 3]>,
 ) -> ResolvedNormGrid {
     match grid {
         NormGrid::Mm(mm) => return ResolvedNormGrid::explicit(Some(mm)),
@@ -128,12 +159,13 @@ pub fn resolve_for_template(
         return ResolvedNormGrid::template(voxel);
     };
     let dims_at = |mm: f64| crate::resample::resampled_grid(header.size(), header.spacing(), mm).0;
-    let first = match fastwarp_gpu::plan_capacity(dims_at(voxel), channels, caps) {
+    let fits = |mm: f64| plan_syn_capacity(dims_at(mm), channels, scrf_mask_dims, caps);
+    let first = match fits(voxel) {
         Ok(_) => return ResolvedNormGrid::template(voxel),
         Err(e) => e,
     };
     for mm in step_candidates(voxel).into_iter().skip(1) {
-        if fastwarp_gpu::plan_capacity(dims_at(mm), channels, caps).is_ok() {
+        if fits(mm).is_ok() {
             let reason = first.to_string();
             return ResolvedNormGrid {
                 mm: Some(mm),
@@ -160,12 +192,14 @@ pub fn resolve(
     opts: &RunOptions,
     channels: usize,
     caps: Option<&CapacityCaps>,
+    scrf_mask_dims: Option<[usize; 3]>,
 ) -> ResolvedNormGrid {
     resolve_for_template(
         opts.norm_isotropic_mm,
         opts.normalization_template.as_deref(),
         channels,
         caps,
+        scrf_mask_dims,
     )
 }
 
@@ -227,9 +261,9 @@ mod tests {
             memory_budget: 1,
         };
         let t = template("explicit", [0.5; 3], [8, 8, 8]);
-        let r = resolve_for_template(NormGrid::Mm(0.5), Some(&t), 2, Some(&caps));
+        let r = resolve_for_template(NormGrid::Mm(0.5), Some(&t), 2, Some(&caps), None);
         assert_eq!(r, ResolvedNormGrid::explicit(Some(0.5)));
-        let r = resolve_for_template(NormGrid::Full, Some(&t), 2, Some(&caps));
+        let r = resolve_for_template(NormGrid::Full, Some(&t), 2, Some(&caps), None);
         assert_eq!(r, ResolvedNormGrid::explicit(None));
         cleanup(&t);
     }
@@ -238,17 +272,17 @@ mod tests {
     fn the_default_is_the_template_voxel_size() {
         let one = template("one", [1.0; 3], [8, 6, 4]);
         assert_eq!(
-            resolve_for_template(NormGrid::Template, Some(&one), 1, None),
+            resolve_for_template(NormGrid::Template, Some(&one), 1, None, None),
             ResolvedNormGrid::template(1.0)
         );
         let half = template("half", [0.5; 3], [8, 6, 4]);
         assert_eq!(
-            resolve_for_template(NormGrid::Template, Some(&half), 1, None),
+            resolve_for_template(NormGrid::Template, Some(&half), 1, None, None),
             ResolvedNormGrid::template(0.5)
         );
         let aniso = template("aniso", [0.7, 0.7, 1.2], [8, 6, 4]);
         assert_eq!(
-            resolve_for_template(NormGrid::Template, Some(&aniso), 1, None),
+            resolve_for_template(NormGrid::Template, Some(&aniso), 1, None, None),
             ResolvedNormGrid::template(0.7)
         );
         assert_eq!(template_default_mm(&half), Some(0.5));
@@ -261,11 +295,11 @@ mod tests {
     fn an_unreadable_template_keeps_the_one_millimetre_fallback() {
         let missing = Path::new("/nonexistent/t1.nii.gz");
         assert_eq!(
-            resolve_for_template(NormGrid::Template, Some(missing), 1, None),
+            resolve_for_template(NormGrid::Template, Some(missing), 1, None, None),
             ResolvedNormGrid::template(DEFAULT_NORM_ISOTROPIC_MM)
         );
         assert_eq!(
-            resolve_for_template(NormGrid::Template, None, 1, None),
+            resolve_for_template(NormGrid::Template, None, 1, None, None),
             ResolvedNormGrid::template(DEFAULT_NORM_ISOTROPIC_MM)
         );
     }
@@ -278,7 +312,7 @@ mod tests {
             memory_budget: u64::MAX,
         };
         assert_eq!(
-            resolve_for_template(NormGrid::Template, Some(&t), 2, Some(&fits_all)),
+            resolve_for_template(NormGrid::Template, Some(&t), 2, Some(&fits_all), None),
             ResolvedNormGrid::template(0.5)
         );
         let voxels = |mm: f64| {
@@ -291,7 +325,7 @@ mod tests {
             max_storage_buffer_binding_size: voxels(0.8) * 12,
             memory_budget: u64::MAX,
         };
-        let r = resolve_for_template(NormGrid::Template, Some(&t), 2, Some(&tight));
+        let r = resolve_for_template(NormGrid::Template, Some(&t), 2, Some(&tight), None);
         assert_eq!(r.mm, Some(0.8));
         assert_eq!(r.source, NormGridSource::Capacity);
         assert_eq!(r.template_mm, Some(0.5));
@@ -311,14 +345,14 @@ mod tests {
             memory_budget: needed(1.5).unwrap(),
         };
         assert!(needed(1.0).unwrap() > coarse.memory_budget);
-        let r = resolve_for_template(NormGrid::Template, Some(&t), 2, Some(&coarse));
+        let r = resolve_for_template(NormGrid::Template, Some(&t), 2, Some(&coarse), None);
         assert_eq!((r.mm, r.source), (Some(1.5), NormGridSource::Capacity));
         let nothing = CapacityCaps {
             max_storage_buffer_binding_size: 1,
             memory_budget: 1,
         };
         assert_eq!(
-            resolve_for_template(NormGrid::Template, Some(&t), 2, Some(&nothing)),
+            resolve_for_template(NormGrid::Template, Some(&t), 2, Some(&nothing), None),
             ResolvedNormGrid::template(0.5)
         );
         cleanup(&t);
@@ -329,9 +363,57 @@ mod tests {
         let t = template("opts", [0.5; 3], [8, 8, 8]);
         let mut o = RunOptions::new("/nonexistent", "1");
         o.normalization_template = Some(t.clone());
-        assert_eq!(resolve(&o, 1, None).mm, Some(0.5));
+        assert_eq!(resolve(&o, 1, None, None).mm, Some(0.5));
         o.norm_isotropic_mm = NormGrid::Mm(2.0);
-        assert_eq!(resolve(&o, 1, None).mm, Some(2.0));
+        assert_eq!(resolve(&o, 1, None, None).mm, Some(2.0));
+        cleanup(&t);
+    }
+
+    #[test]
+    fn the_subcortical_refine_plans_both_syn_stages_and_can_step_the_grid() {
+        let t = template("scrf", [0.5; 3], [40, 40, 40]);
+        let fits_all = CapacityCaps {
+            max_storage_buffer_binding_size: u64::MAX,
+            memory_budget: u64::MAX,
+        };
+        let dims = |mm: f64| crate::resample::resampled_grid([40, 40, 40], [0.5; 3], mm).0;
+        let mask = Some([30, 30, 30]);
+        let need = |mm: f64, mask: Option<[usize; 3]>| {
+            plan_syn_capacity(dims(mm), 2, mask, &fits_all)
+                .unwrap()
+                .level_total_bytes
+        };
+        assert_eq!(
+            plan_syn_capacity(dims(0.5), 2, None, &fits_all),
+            fastwarp_gpu::plan_capacity(dims(0.5), 2, &fits_all)
+        );
+        let refine_only = fastwarp_gpu::plan_capacity_syn_masked(
+            dims(0.5),
+            dims(0.5),
+            2,
+            &[4, 4, 2, 1],
+            &[[30, 30, 30]],
+            false,
+            &fits_all,
+        )
+        .unwrap()
+        .level_total_bytes;
+        let prior_field = dims(0.5).iter().product::<usize>() as u64 * 12;
+        assert!(refine_only + prior_field > need(0.5, None));
+        assert_eq!(need(0.5, mask), refine_only + prior_field);
+        let plain_only = CapacityCaps {
+            max_storage_buffer_binding_size: u64::MAX,
+            memory_budget: need(0.5, None),
+        };
+        assert_eq!(
+            resolve_for_template(NormGrid::Template, Some(&t), 2, Some(&plain_only), None),
+            ResolvedNormGrid::template(0.5)
+        );
+        let r = resolve_for_template(NormGrid::Template, Some(&t), 2, Some(&plain_only), mask);
+        assert_eq!(r.source, NormGridSource::Capacity);
+        let stepped = r.mm.unwrap();
+        assert!(stepped > 0.5);
+        assert!(need(stepped, mask) <= plain_only.memory_budget);
         cleanup(&t);
     }
 }

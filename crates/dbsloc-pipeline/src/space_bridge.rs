@@ -273,6 +273,7 @@ pub(crate) fn ensure_bridge_with(
         Some(src.target_t1),
         channels,
         caps.as_ref(),
+        None,
     );
     if let Some(note) = &grid.note {
         log(
@@ -287,7 +288,13 @@ pub(crate) fn ensure_bridge_with(
 
     if reg.engine.is_some() {
         if let Some(dims) = finest_grid_of(src.target_t1, grid_mm) {
-            match crate::reg_backend::capacity_gate(reg.requested, dims, channels, caps.as_ref()) {
+            match crate::reg_backend::capacity_gate(
+                reg.requested,
+                dims,
+                channels,
+                caps.as_ref(),
+                None,
+            ) {
                 Ok(Some(note)) => {
                     log(tx, format!("dbsloc: note: bridge: {note}"));
                     reg = RegChoice {
@@ -414,6 +421,7 @@ fn build_in(
                 iso_mm: grid_mm,
                 tmp_prefix: &prefix,
                 cancel,
+                scrf_mask: None,
             },
             &fixed,
             &moving,

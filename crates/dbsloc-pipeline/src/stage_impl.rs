@@ -36,8 +36,7 @@ use fastwarp_reg::{MaskVolume, Volume};
 
 use crate::ants_argv::{
     build_ants_apply_transforms_argv, build_ants_ct_coarse_argv, build_ants_ct_coreg_argv,
-    build_ants_mr_coreg_argv, build_ants_syn_argv, build_ants_syn_multispectral_argv,
-    build_n4_argv,
+    build_ants_mr_coreg_argv, build_ants_normalize_argv, build_n4_argv,
 };
 use crate::bids::Subject;
 use crate::bundled_bin::find_binary;
@@ -2142,6 +2141,8 @@ pub(crate) struct NormTools<'a> {
     pub apply: Option<PathBuf>,
     pub reg: RegChoice,
     pub cancel: Option<&'a AtomicBool>,
+    /// The subcortical refine mask when `run_normalize` resolved it before the capacity check.
+    pub scrf: Option<ScrfMask>,
 }
 
 type ToolExec<'a> = dyn FnMut(&[String]) -> PipelineResult<()> + 'a;
@@ -2163,16 +2164,33 @@ pub fn run_normalize(
     let mut reg =
         crate::reg_backend::choose_for_run(opts.backend_for(crate::stages::Stage::Normalize))
             .map_err(|e| PipelineError::Message(format!("normalize: {e}")))?;
+    let template = opts
+        .normalization_template
+        .as_deref()
+        .filter(|t| t.is_file());
+    let scrf = match template {
+        Some(t) if opts.scrf_on() => Some(resolve_scrf_mask(
+            t,
+            opts,
+            &derivatives::norm_work_dir(sub),
+            cancel,
+            tx,
+        )?),
+        _ => None,
+    };
+    let scrf_dims = scrf.as_ref().map(|s| s.dims);
     if reg.engine.is_some() {
         let channels = norm_channel_count(sub, opts);
         let caps = reg.engine.as_deref().and_then(|e| e.capacity_caps());
-        let grid = crate::norm_grid::resolve(opts, channels, caps.as_ref());
-        let template = opts
-            .normalization_template
-            .as_deref()
-            .filter(|t| t.is_file());
+        let grid = crate::norm_grid::resolve(opts, channels, caps.as_ref(), scrf_dims);
         if let Some(dims) = template.and_then(|t| finest_grid_of(t, grid.mm)) {
-            match crate::reg_backend::capacity_gate(reg.requested, dims, channels, caps.as_ref()) {
+            match crate::reg_backend::capacity_gate(
+                reg.requested,
+                dims,
+                channels,
+                caps.as_ref(),
+                scrf_dims,
+            ) {
                 Ok(Some(note)) => {
                     log(tx, format!("dbsloc: note: normalize: {note}"));
                     reg = RegChoice {
@@ -2200,6 +2218,7 @@ pub fn run_normalize(
         },
         reg,
         cancel,
+        scrf,
     };
     let mut exec = |argv: &[String]| {
         let mut cmd = command_from(argv, opts);
@@ -2360,6 +2379,7 @@ fn norm_channels_json(
     template: &Path,
     channels: &NormChannels,
     grid: &ResolvedNormGrid,
+    scrf: Option<&ScrfMask>,
     reg: Option<&Map<String, Value>>,
 ) -> Value {
     let engine = reg
@@ -2410,6 +2430,12 @@ fn norm_channels_json(
         "template_space".into(),
         json!(crate::template_catalog::infer_space(template)),
     );
+    m.insert("ants_scrf".into(), json!(scrf.is_some()));
+    if let Some(scrf) = scrf {
+        m.insert("scrf_mask".into(), path_json(&scrf.resolved));
+        m.insert("scrf_mask_sha256".into(), json!(scrf.sha256));
+        m.insert("mask_source".into(), json!(scrf.source.as_str()));
+    }
     if let Some(reg) = reg {
         for (k, v) in reg {
             m.insert(k.clone(), v.clone());
@@ -2492,6 +2518,7 @@ pub fn approved_outputs_match(sub: &Subject, opts: &RunOptions) -> Result<(), St
             }
         }
     }
+    scrf_approved_match(record.as_ref(), template, opts)?;
     let Some(rec) = record else {
         return Ok(());
     };
@@ -2565,6 +2592,234 @@ pub fn approved_outputs_match(sub: &Subject, opts: &RunOptions) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// The subcortical refine part of [`approved_outputs_match`] (`specs/04` §5.2a): nothing when
+/// the run does not ask (`ants_scrf` unset); otherwise the record (a missing record or key counts
+/// as off) must match, and with the refine on its mask source and mask SHA-256 too.
+fn scrf_approved_match(
+    record: Option<&Value>,
+    template: &Path,
+    opts: &RunOptions,
+) -> Result<(), String> {
+    let Some(want) = opts.ants_scrf else {
+        return Ok(());
+    };
+    let had = record
+        .and_then(|r| r.get("ants_scrf"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if had != want {
+        let (made, asks) = if had {
+            ("with", "without it")
+        } else {
+            ("without", "for it")
+        };
+        return Err(format!(
+            "the approved outputs were made {made} the subcortical refine stage (ants_scrf), this run asks {asks}"
+        ));
+    }
+    let Some(rec) = record.filter(|_| want) else {
+        return Ok(());
+    };
+    let plan = plan_scrf_mask(template, opts)?;
+    let have_source = rec
+        .get("mask_source")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    if have_source != plan.masks.source.as_str() {
+        return Err(format!(
+            "the approved outputs were made with the subcortical mask of source {have_source}, this run uses source {}",
+            plan.masks.source.as_str()
+        ));
+    }
+    let have_sha = rec
+        .get("scrf_mask_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    if have_sha != plan.sha256 {
+        return Err(format!(
+            "the approved outputs were made with another subcortical mask (SHA-256 {have_sha}), this run uses {} (SHA-256 {})",
+            plan.masks.coarse.display(),
+            plan.sha256
+        ));
+    }
+    Ok(())
+}
+
+/// The coarse subcortical mask of the subcortical refine (`specs/04` §5.2a), resolved and checked
+/// but not yet carried to the template space.
+pub(crate) struct ScrfPlan {
+    pub masks: crate::subcortical_mask::SubcorticalMasks,
+    /// SHA-256 of the resolved mask file (method log key `scrf_mask_sha256`).
+    pub sha256: String,
+    /// The mask, cropped to its voxels inside.
+    pub mask: fastwarp_reg::MaskVolume,
+    /// Whether the mask reaches the template space only through the template bridge.
+    pub bridged: bool,
+}
+
+impl ScrfPlan {
+    /// The grid size of the mask the registration reads, for the capacity plan: the cropped mask,
+    /// or for a bridged mask its extent on the template's finest voxel size.
+    pub fn capacity_dims(&self, template: &Path) -> [usize; 3] {
+        let grid = self.mask.grid();
+        if !self.bridged {
+            return grid.size();
+        }
+        let voxel = crate::norm_grid::template_default_mm(template).unwrap_or(1.0);
+        let (size, spacing) = (grid.size(), grid.spacing());
+        [0, 1, 2].map(|a| ((size[a] as f64 * spacing[a]) / voxel).ceil().max(1.0) as usize)
+    }
+}
+
+/// Resolves and checks the coarse mask of the subcortical refine for `template` (`specs/04`
+/// §5.2a) before any registration: the file exists and reads, has a voxel inside and, when it
+/// lies in the template's own space, overlaps the template grid. Runs no bridge.
+pub(crate) fn plan_scrf_mask(template: &Path, opts: &RunOptions) -> Result<ScrfPlan, String> {
+    let space = crate::template_catalog::infer_space(template);
+    let masks =
+        crate::subcortical_mask::resolve_installed(opts.leaddbs_atlases_dir.as_deref(), &space);
+    crate::subcortical_mask::require(&masks.coarse, "normalize")?;
+    let mask = crate::subcortical_mask::load_mask(&masks.coarse)
+        .map_err(|e| format!("normalize: E_SCRF_mask: {e}"))?;
+    let bridged = masks.space != space;
+    if !bridged {
+        if let Ok(grid) = fastwarp_reg::nifti_io::read_grid(template) {
+            if !crate::subcortical_mask::overlaps(&mask, &grid) {
+                return Err(format!(
+                    "normalize: E_SCRF_mask: the subcortical mask {} does not overlap the template {}",
+                    masks.coarse.display(),
+                    template.display()
+                ));
+            }
+        }
+    }
+    let sha256 = crate::sha256::file_sha256_hex(&masks.coarse)
+        .map_err(|e| format!("normalize: E_SCRF_mask: {}: {e}", masks.coarse.display()))?;
+    Ok(ScrfPlan {
+        masks,
+        sha256,
+        mask,
+        bridged,
+    })
+}
+
+/// The mask file a normalization with `ants_scrf` reads, as a lock input (`specs/00` §6). With
+/// `ants_scrf` unset, the mask the approved record names when it was made with the refine, so an
+/// approval written with the refine on stays valid.
+pub(crate) fn scrf_lock_input(sub: &Subject, opts: &RunOptions) -> Option<PathBuf> {
+    match opts.ants_scrf {
+        Some(false) => return None,
+        None => {
+            let rec = read_norm_channels(sub)?;
+            if rec.get("ants_scrf").and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            return rec
+                .get("scrf_mask")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+        }
+        Some(true) => {}
+    }
+    let template = opts.normalization_template.as_deref()?;
+    let space = crate::template_catalog::infer_space(template);
+    let masks =
+        crate::subcortical_mask::resolve_installed(opts.leaddbs_atlases_dir.as_deref(), &space);
+    masks.coarse.is_file().then_some(masks.coarse)
+}
+
+/// The coarse subcortical mask the registration reads (`specs/04` §5.2a). A mask carried
+/// through the template bridge lives in the work folder and is removed when this is dropped.
+pub(crate) struct ScrfMask {
+    pub source: crate::subcortical_mask::MaskSource,
+    /// The mask file as resolved (`specs/18` §3.3a).
+    pub resolved: PathBuf,
+    /// SHA-256 of `resolved`.
+    pub sha256: String,
+    /// The mask the registration reads: `resolved`, or for another template space the mask
+    /// carried onto the template's grid through the template bridge (`specs/04` §5.4a).
+    pub used: PathBuf,
+    /// The grid size of `used` cropped to its voxels inside (capacity plan).
+    pub dims: [usize; 3],
+    bridged: bool,
+}
+
+impl Drop for ScrfMask {
+    fn drop(&mut self) {
+        if self.bridged {
+            let _ = std::fs::remove_file(&self.used);
+        }
+    }
+}
+
+fn resolve_scrf_mask(
+    template: &Path,
+    opts: &RunOptions,
+    work: &Path,
+    cancel: Option<&AtomicBool>,
+    tx: Option<&mpsc::Sender<RunEvent>>,
+) -> PipelineResult<ScrfMask> {
+    let plan = plan_scrf_mask(template, opts).map_err(PipelineError::Message)?;
+    if let Some(note) = &plan.masks.note {
+        log(tx, format!("dbsloc: note: normalize: {note}"));
+    }
+    log(
+        tx,
+        format!(
+            "[normalize] subcortical refine (ants_scrf): coarse mask {} (source {}, space {})",
+            plan.masks.coarse.display(),
+            plan.masks.source.as_str(),
+            plan.masks.space
+        ),
+    );
+    let mut out = ScrfMask {
+        source: plan.masks.source,
+        resolved: plan.masks.coarse.clone(),
+        sha256: plan.sha256.clone(),
+        used: plan.masks.coarse.clone(),
+        dims: plan.mask.grid().size(),
+        bridged: false,
+    };
+    if !plan.bridged {
+        return Ok(out);
+    }
+    let space = crate::template_catalog::infer_space(template);
+    let bridge = match crate::space_bridge::ensure_bridge(template, opts, cancel, tx) {
+        Ok(Some(bridge)) => bridge,
+        Ok(None) => {
+            return Err(PipelineError::Message(format!(
+                "normalize: E_SCRF_mask: the subcortical mask lies in {} and reaches the \
+                 template space {space} only through the template bridge, which {} disables",
+                plan.masks.space,
+                crate::space_bridge::BRIDGE_DISABLE_ENV
+            )))
+        }
+        Err(PipelineError::Cancelled) => return Err(PipelineError::Cancelled),
+        Err(e) => {
+            return Err(PipelineError::Message(format!(
+                "normalize: E_SCRF_mask: the template bridge to {space}: {e}"
+            )))
+        }
+    };
+    std::fs::create_dir_all(work)?;
+    out.used = work.join("scrf_coarse_mask.nii.gz");
+    out.bridged = true;
+    bridge
+        .warp_image_to_target(&out.resolved, template, &out.used, true)
+        .map_err(|e| {
+            PipelineError::Message(format!(
+                "normalize: E_SCRF_mask: carrying the subcortical mask to {space}: {e}"
+            ))
+        })?;
+    let carried = crate::subcortical_mask::load_mask(&out.used).map_err(|e| {
+        PipelineError::Message(format!(
+            "normalize: E_SCRF_mask: the subcortical mask carried to {space}: {e}"
+        ))
+    })?;
+    out.dims = carried.grid().size();
+    Ok(out)
 }
 
 struct NormTransformPaths<'a> {
@@ -2678,8 +2933,28 @@ pub(crate) fn normalize_with(
             format!("dbsloc: note: normalize: registration backend ants: {r}"),
         );
     }
+    let resolved_here;
+    let scrf: Option<&ScrfMask> = match (&tools.scrf, opts.scrf_on()) {
+        (Some(s), true) => Some(s),
+        (None, true) => {
+            resolved_here = resolve_scrf_mask(
+                template,
+                opts,
+                &derivatives::norm_work_dir(sub),
+                tools.cancel,
+                tx,
+            )?;
+            Some(&resolved_here)
+        }
+        (_, false) => None,
+    };
     let caps = native.and_then(|e| e.capacity_caps());
-    let grid = crate::norm_grid::resolve(opts, norm_channel_count(sub, opts), caps.as_ref());
+    let grid = crate::norm_grid::resolve(
+        opts,
+        norm_channel_count(sub, opts),
+        caps.as_ref(),
+        scrf.map(|s| s.dims),
+    );
     if let Some(note) = &grid.note {
         log(
             tx,
@@ -2696,6 +2971,7 @@ pub(crate) fn normalize_with(
             require_3d(&t2.template, "normalize")?;
         }
     }
+    let scrf_mask = scrf.map(|s| s.used.as_path());
 
     std::fs::create_dir_all(&sub.norm_dir)?;
     std::fs::create_dir_all(derivatives::norm_transform_dir(sub))?;
@@ -2802,6 +3078,7 @@ pub(crate) fn normalize_with(
                         .collect::<Vec<_>>(),
                     tmp_prefix: &tmp_prefix,
                     cancel: tools.cancel,
+                    scrf_mask,
                 },
                 tx,
             )?;
@@ -2811,6 +3088,7 @@ pub(crate) fn normalize_with(
                 template,
                 &channels,
                 &grid,
+                scrf,
                 Some(&reg_record(&tools.reg, Some(extra))),
             );
             stage_norm_affines(&staged, &transforms, &linear, &mut rec)?;
@@ -2881,24 +3159,15 @@ pub(crate) fn normalize_with(
             t2_moving,
             tx,
         )?;
-        let argv = match &reg_t2 {
-            Some((m2, t2)) => build_ants_syn_multispectral_argv(
-                ants,
-                &reg_moving,
-                &reg_template,
-                m2,
-                t2,
-                &tmp_prefix,
-                &opts.ants_extra,
-            ),
-            None => build_ants_syn_argv(
-                ants,
-                &reg_moving,
-                &reg_template,
-                &tmp_prefix,
-                &opts.ants_extra,
-            ),
-        };
+        let argv = build_ants_normalize_argv(
+            ants,
+            &reg_moving,
+            &reg_template,
+            reg_t2.as_ref().map(|(m2, t2)| (m2.as_path(), t2.as_path())),
+            scrf_mask,
+            &tmp_prefix,
+            &opts.ants_extra,
+        );
         exec(&argv).map_err(with_oom_hint)?;
         if let Some(apply_bin) = apply_bin {
             for item in &items {
@@ -2923,6 +3192,7 @@ pub(crate) fn normalize_with(
             template,
             &channels,
             &grid,
+            scrf,
             Some(&reg_record(&tools.reg, None)),
         );
         stage_norm_affines(&staged, &transforms, &linear, &mut rec)?;
@@ -4213,6 +4483,7 @@ fn launch_scene3d(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ants_argv::{build_ants_syn_argv, build_ants_syn_multispectral_argv};
 
     fn scratch(name: &str) -> (PathBuf, Subject) {
         let d = std::env::temp_dir().join(format!("dbsloc_stage_{name}_{}", std::process::id()));
@@ -4825,6 +5096,7 @@ mod tests {
             apply: Some(PathBuf::from("antsApplyTransforms")),
             reg: RegChoice::ants(RegBackend::Ants),
             cancel: None,
+            scrf: None,
         }
     }
 
@@ -5270,6 +5542,447 @@ mod tests {
         let _ = std::fs::remove_dir_all(&case.root);
     }
 
+    fn mask_at(p: &Path, origin: [f64; 3], fill: bool) {
+        use fastwarp_reg::{Grid, Volume};
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let g = Grid::new(
+            [24, 24, 24],
+            [1.0; 3],
+            origin,
+            fastwarp_reg::linalg::IDENTITY3,
+        )
+        .unwrap();
+        let data: Vec<f32> = (0..g.num_voxels())
+            .map(|lin| {
+                let inside = g.ijk(lin).iter().all(|c| (6..18).contains(c));
+                if inside && fill {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        Volume::from_vec(g, data).unwrap().save_nifti(p).unwrap();
+    }
+
+    /// The origin that centres the cube of [`mask_at`] on the template.
+    fn mask_origin(template: &Path) -> [f64; 3] {
+        let g = fastwarp_reg::nifti_io::read_grid(template).unwrap();
+        let s = g.size();
+        let c = g.index_to_point([0, 1, 2].map(|a| (s[a] as f64 - 1.0) / 2.0));
+        c.map(|v| v - 11.5)
+    }
+
+    fn cube_mask(p: &Path, template: &Path) {
+        mask_at(p, mask_origin(template), true);
+    }
+
+    fn scrf_leaddbs_dir(lead: &Path, space: &str, template: &Path) -> PathBuf {
+        let dir = lead
+            .join("templates")
+            .join("space")
+            .join(space)
+            .join("subcortical");
+        cube_mask(&dir.join("secondstepmask.nii"), template);
+        cube_mask(&dir.join("thirdstepmask.nii"), template);
+        dir.join("secondstepmask.nii")
+    }
+
+    /// A normalization case in the template space `space` with `ants_scrf` on, a Lead-DBS folder
+    /// that holds both subcortical masks of that space, and an empty folder in place of the
+    /// installed resources; returns the coarse mask and the guard of that folder.
+    fn scrf_case_in(
+        name: &str,
+        with_t2: bool,
+        write: fn(&Path),
+        space: &str,
+    ) -> (
+        NormCase,
+        PathBuf,
+        crate::subcortical_mask::TestResourcesRoot,
+    ) {
+        let mut case = norm_case_with(name, with_t2, false, write);
+        std::fs::write(
+            case.t1_tpl.parent().unwrap().join("template.json"),
+            format!(r#"{{"space": "{space}"}}"#),
+        )
+        .unwrap();
+        let lead = case.root.join("leaddbs");
+        let mask = scrf_leaddbs_dir(&lead, space, &case.t1_tpl);
+        case.opts.leaddbs_atlases_dir = Some(lead);
+        case.opts.ants_scrf = Some(true);
+        let guard = crate::subcortical_mask::test_resources_root(case.root.join("app"));
+        (case, mask, guard)
+    }
+
+    fn scrf_case(
+        name: &str,
+        with_t2: bool,
+        write: fn(&Path),
+    ) -> (
+        NormCase,
+        PathBuf,
+        crate::subcortical_mask::TestResourcesRoot,
+    ) {
+        scrf_case_in(name, with_t2, write, crate::subcortical_mask::MASK_SPACE)
+    }
+
+    #[test]
+    fn ants_scrf_on_ants_adds_the_masked_syn_stage_and_records_the_mask() {
+        let (case, mask, _root) = scrf_case("scrf_ants", true, nii);
+        let (res, calls) = run_fake(&case, false);
+        res.unwrap();
+        let sub = &case.sub;
+        let anchor = sub.anchor_best().unwrap();
+        let t2_pfx = coreg_work_prefix(sub, NORM_T2_CHANNEL);
+        assert_eq!(calls.len(), 2, "{calls:#?}");
+        assert_eq!(
+            calls[1],
+            build_ants_normalize_argv(
+                Path::new("antsRegistration"),
+                anchor,
+                &case.t1_tpl,
+                Some((&suffixed(&t2_pfx, "_Warped.nii.gz"), &case.t2_tpl)),
+                Some(&mask),
+                &norm_work_prefix(sub),
+                &[],
+            )
+        );
+        assert!(calls[1].contains(&format!("[{},NULL]", mask.display())));
+        let rec = read_norm_channels(sub).unwrap();
+        assert_eq!(rec["ants_scrf"], json!(true));
+        assert_eq!(rec["mask_source"], json!("leaddbs"));
+        assert_eq!(rec["scrf_mask"], path_json(&mask));
+        assert_eq!(
+            rec["scrf_mask_sha256"],
+            json!(crate::sha256::file_sha256_hex(&mask).unwrap())
+        );
+        assert_eq!(rec["template_space"], json!("MNI152NLin2009bAsym"));
+        assert_eq!(scrf_lock_input(sub, &case.opts), Some(mask.clone()));
+        approved_outputs_match(sub, &case.opts).unwrap();
+        let mut unset = case.opts.clone();
+        unset.ants_scrf = None;
+        approved_outputs_match(sub, &unset).unwrap();
+        assert_eq!(scrf_lock_input(sub, &unset), Some(absolute(&mask)));
+        let mut off = case.opts.clone();
+        off.ants_scrf = Some(false);
+        let e = approved_outputs_match(sub, &off).unwrap_err();
+        assert!(
+            e.contains(
+                "made with the subcortical refine stage (ants_scrf), this run asks without it"
+            ),
+            "{e}"
+        );
+        let [x, y, z] = mask_origin(&case.t1_tpl);
+        mask_at(&mask, [x + 1.0, y, z], true);
+        let e = approved_outputs_match(sub, &case.opts).unwrap_err();
+        assert!(
+            e.starts_with("the approved outputs were made with another subcortical mask (SHA-256 ")
+                && e.contains(&crate::sha256::file_sha256_hex(&mask).unwrap()),
+            "{e}"
+        );
+        cube_mask(&mask, &case.t1_tpl);
+        approved_outputs_match(sub, &case.opts).unwrap();
+        let mut own = case.opts.clone();
+        own.leaddbs_atlases_dir = None;
+        cube_mask(
+            &crate::subcortical_mask::own_mask_dir(Some(&case.root.join("app")))
+                .join(crate::subcortical_mask::OWN_COARSE_FILE),
+            &case.t1_tpl,
+        );
+        let e = approved_outputs_match(sub, &own).unwrap_err();
+        assert!(
+            e.contains("subcortical mask of source leaddbs, this run uses source dbsloc"),
+            "{e}"
+        );
+        strip_record_keys(&case, &["ants_scrf"]);
+        approved_outputs_match(sub, &off).unwrap();
+        approved_outputs_match(sub, &unset).unwrap();
+        let e = approved_outputs_match(sub, &case.opts).unwrap_err();
+        assert!(
+            e.contains(
+                "made without the subcortical refine stage (ants_scrf), this run asks for it"
+            ),
+            "{e}"
+        );
+        let _ = std::fs::remove_file(derivatives::norm_method_log(sub));
+        approved_outputs_match(sub, &off).unwrap();
+        let e = approved_outputs_match(sub, &case.opts).unwrap_err();
+        assert!(
+            e.contains("made without the subcortical refine stage"),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn normalize_without_ants_scrf_records_it_off_and_keeps_the_plain_argv() {
+        for ask in [None, Some(false)] {
+            let (mut case, _, _root) = scrf_case("scrf_off", false, nii);
+            case.opts.ants_scrf = ask;
+            let (res, calls) = run_fake(&case, false);
+            res.unwrap();
+            assert!(
+                !calls.iter().flatten().any(|a| a == "--masks"),
+                "{calls:#?}"
+            );
+            let rec = read_norm_channels(&case.sub).unwrap();
+            assert_eq!(rec["ants_scrf"], json!(false));
+            assert!(rec.get("mask_source").is_none() && rec.get("scrf_mask").is_none());
+            let _ = std::fs::remove_dir_all(&case.root);
+        }
+    }
+
+    #[test]
+    fn ants_scrf_without_leaddbs_masks_uses_ours_or_fails_before_any_registration() {
+        let (mut case, _, _root) = scrf_case("scrf_nomask", false, nii);
+        let empty = case.root.join("empty_leaddbs");
+        std::fs::create_dir_all(&empty).unwrap();
+        case.opts.leaddbs_atlases_dir = Some(empty);
+        let own = crate::subcortical_mask::own_mask_dir(Some(&case.root.join("app")))
+            .join(crate::subcortical_mask::OWN_COARSE_FILE);
+        let (res, calls) = run_fake(&case, false);
+        let e = res.unwrap_err().to_string();
+        assert_eq!(
+            e,
+            format!(
+                "normalize: E_SCRF_mask: missing template mask {}; reinstall the program or set a \
+                 Lead-DBS folder (specs/17)",
+                own.display()
+            )
+        );
+        assert!(calls.is_empty(), "{calls:#?}");
+        assert!(!derivatives::norm_method_log(&case.sub).exists());
+        assert!(no_partials(&case.sub.norm_dir));
+        cube_mask(&own, &case.t1_tpl);
+        let (res, _) = run_fake(&case, false);
+        res.unwrap();
+        let rec = read_norm_channels(&case.sub).unwrap();
+        assert_eq!(rec["mask_source"], json!("dbsloc"));
+        assert_eq!(rec["scrf_mask"], path_json(&own));
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn an_empty_or_misplaced_mask_fails_on_both_backends_before_any_registration() {
+        for (name, origin, fill, want) in [
+            (
+                "scrf_empty",
+                [0.0; 3],
+                false,
+                "the mask has no voxel inside",
+            ),
+            (
+                "scrf_away",
+                [500.0; 3],
+                true,
+                "does not overlap the template",
+            ),
+        ] {
+            let (case, mask, _root) = scrf_case(name, false, nii);
+            mask_at(&mask, origin, fill);
+            let (res, calls) = run_fake(&case, false);
+            let e = res.unwrap_err().to_string();
+            assert!(
+                e.starts_with("normalize: E_SCRF_mask: ") && e.contains(want),
+                "{e}"
+            );
+            assert!(calls.is_empty(), "{calls:#?}");
+            let engine = crate::reg_backend::RecordingEngine::default();
+            let plans = engine.plans.clone();
+            let tools = native_tools(Box::new(engine));
+            let mut exec = never_exec;
+            let e = normalize_with(&case.sub, &case.opts, &tools, &mut exec, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.starts_with("normalize: E_SCRF_mask: ") && e.contains(want),
+                "{e}"
+            );
+            assert!(plans.lock().unwrap().is_empty());
+            assert!(!derivatives::norm_method_log(&case.sub).exists());
+            let mut ants = case.opts.clone();
+            ants.reg_backend = RegBackend::Ants;
+            let plan = crate::plan_run(&ants).unwrap();
+            let j = plan.to_json(&ants);
+            assert_eq!(j["ants_scrf"], json!(true));
+            assert!(j["scrf_mask"].is_null());
+            assert!(j["scrf_mask_error"].as_str().unwrap().contains(want), "{j}");
+            assert!(
+                plan.warnings.iter().any(|w| w.contains(want)),
+                "{:?}",
+                plan.warnings
+            );
+            let _ = std::fs::remove_dir_all(&case.root);
+        }
+    }
+
+    #[test]
+    fn the_plan_shows_the_scrf_mask_and_locks_on_it() {
+        let (mut case, mask, _root) = scrf_case("scrf_plan", false, nii);
+        case.opts.fingerprint_locks = true;
+        case.opts.reg_backend = RegBackend::Ants;
+        let plan = crate::plan_run(&case.opts).unwrap();
+        let j = plan.to_json(&case.opts);
+        assert_eq!(j["ants_scrf"], json!(true));
+        assert_eq!(j["scrf_mask"], json!(mask.to_string_lossy()));
+        assert!(j["scrf_mask_error"].is_null());
+        let norm = &plan.lock_input_paths.as_ref().unwrap()["normalize"];
+        assert_eq!(norm.last(), Some(&mask));
+        case.opts.ants_scrf = None;
+        let plan = crate::plan_run(&case.opts).unwrap();
+        let j = plan.to_json(&case.opts);
+        assert!(j["ants_scrf"].is_null() && j["scrf_mask"].is_null());
+        assert!(!plan.lock_input_paths.as_ref().unwrap()["normalize"].contains(&mask));
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn an_unset_scrf_keeps_a_fingerprinted_approval_made_with_the_refine() {
+        let (mut case, mask, _root) = scrf_case("scrf_lockkeep", false, nii);
+        case.opts.fingerprint_locks = true;
+        case.opts.reg_backend = RegBackend::Ants;
+        let (res, _) = run_fake(&case, false);
+        res.unwrap();
+        let inputs = |o: &RunOptions| {
+            crate::plan_run(o)
+                .unwrap()
+                .lock_input_paths
+                .unwrap()
+                .remove("normalize")
+                .unwrap()
+        };
+        let approved = inputs(&case.opts);
+        assert_eq!(approved.last(), Some(&mask));
+        let lock = case.root.join("normalize.json");
+        crate::locks::write_approval(&lock, true, None, &approved, None).unwrap();
+        let mut unset = case.opts.clone();
+        unset.ants_scrf = None;
+        assert!(crate::locks::lock_allows_skip(&lock, Some(&inputs(&unset))).unwrap());
+        approved_outputs_match(&case.sub, &unset).unwrap();
+        let mut off = case.opts.clone();
+        off.ants_scrf = Some(false);
+        assert!(!crate::locks::lock_allows_skip(&lock, Some(&inputs(&off))).unwrap());
+        assert!(approved_outputs_match(&case.sub, &off).is_err());
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn another_space_uses_its_own_leaddbs_mask_without_a_bridge() {
+        let (case, mask, _root) = scrf_case_in("scrf_space", false, nii, "MNI152NLin6Asym");
+        let plan = plan_scrf_mask(&case.t1_tpl, &case.opts).unwrap();
+        assert!(!plan.bridged);
+        assert_eq!(plan.masks.coarse, mask);
+        assert_eq!(plan.capacity_dims(&case.t1_tpl), [12, 12, 12]);
+        let (res, calls) = run_fake(&case, false);
+        res.unwrap();
+        assert!(
+            calls
+                .last()
+                .unwrap()
+                .contains(&format!("[{},NULL]", mask.display())),
+            "{calls:#?}"
+        );
+        let rec = read_norm_channels(&case.sub).unwrap();
+        assert_eq!(rec["scrf_mask"], path_json(&mask));
+        assert_eq!(rec["template_space"], json!("MNI152NLin6Asym"));
+        let mut reference_only = case.opts.clone();
+        let lead = case.root.join("leaddbs_reference");
+        scrf_leaddbs_dir(&lead, crate::subcortical_mask::MASK_SPACE, &case.t1_tpl);
+        reference_only.leaddbs_atlases_dir = Some(lead);
+        let plan = plan_scrf_mask(&case.t1_tpl, &reference_only).unwrap();
+        assert!(plan.bridged);
+        assert_eq!(plan.masks.space, crate::subcortical_mask::MASK_SPACE);
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn a_bridged_mask_is_removed_when_the_normalization_ends() {
+        let dir = std::env::temp_dir().join(format!("dbsloc_scrf_drop_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let used = dir.join("scrf_coarse_mask.nii.gz");
+        let keep = dir.join("secondstepmask.nii");
+        for (bridged, path) in [(true, &used), (false, &keep)] {
+            std::fs::write(path, b"x").unwrap();
+            drop(ScrfMask {
+                source: crate::subcortical_mask::MaskSource::LeadDbs,
+                resolved: keep.clone(),
+                sha256: String::new(),
+                used: path.clone(),
+                dims: [1; 3],
+                bridged,
+            });
+        }
+        assert!(!used.exists());
+        assert!(keep.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_normalize_with_ants_scrf_hands_the_engine_the_masked_refine_stage() {
+        let (case, mask, _root) = scrf_case("scrf_native", false, blob);
+        let engine = crate::reg_backend::RecordingEngine::default();
+        let plans = engine.plans.clone();
+        let tools = native_tools(Box::new(engine));
+        let mut exec = never_exec;
+        normalize_with(&case.sub, &case.opts, &tools, &mut exec, None).unwrap();
+        let plans = plans.lock().unwrap();
+        assert_eq!(plans.len(), 1);
+        let plan = &plans[0];
+        assert_eq!(plan.linear.len(), 2);
+        assert!(plan.linear.iter().all(|l| l.mask.is_none()));
+        assert_eq!(plan.syn.len(), 2);
+        assert!(plan.syn[0].fixed_mask.is_none() && plan.syn[0].moving_mask.is_none());
+        assert_eq!(plan.syn[0].shrink_factors, vec![8, 4, 2, 1]);
+        let refine = &plan.syn[1];
+        assert_eq!(refine.iterations, vec![200, 50, 10, 0]);
+        assert_eq!(refine.shrink_factors, vec![4, 4, 2, 1]);
+        assert_eq!(refine.smoothing_sigmas, vec![2.0, 2.0, 1.0, 1.0]);
+        assert_eq!(
+            refine.sigma_units,
+            fastwarp_reg::pyramid::SigmaUnits::Voxels
+        );
+        assert!((refine.convergence_threshold - 1e-6).abs() < 1e-15);
+        assert_eq!(refine.convergence_window, 7);
+        assert!(refine.moving_mask.is_none());
+        let fixed = refine.fixed_mask.as_ref().unwrap();
+        assert_eq!(fixed.grid().size(), [12, 12, 12]);
+        assert_eq!(fixed.grid().origin(), [6.0; 3]);
+        let space = crate::template_catalog::infer_space(&case.t1_tpl);
+        let forward = read_transform_file(&derivatives::norm_forward(&case.sub, &space)).unwrap();
+        assert_eq!(forward.len(), 2);
+        assert!(derivatives::norm_anchor_image(&case.sub, &space).is_file());
+        assert!(no_partials(&case.sub.norm_dir));
+        let rec = read_record(&case);
+        assert_eq!(rec["ants_scrf"], json!(true));
+        assert_eq!(rec["mask_source"], json!("leaddbs"));
+        assert_eq!(rec["scrf_mask"], path_json(&mask));
+        assert_eq!(rec["reg_backend"], json!("wgpu"));
+        assert_eq!(rec["reg_syn_levels"].as_array().map(Vec::len), Some(2));
+        assert_eq!(rec["reg_scrf_levels"].as_array().map(Vec::len), Some(2));
+        for key in [
+            "reg_rigid_levels",
+            "reg_affine_levels",
+            "reg_affine_parameters",
+        ] {
+            assert!(rec.get(key).is_some(), "record lacks {key}: {rec}");
+        }
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn an_engine_without_stage_lists_refuses_the_scrf_registration() {
+        let (case, _, _root) = scrf_case("scrf_refused", false, blob);
+        let tools = native_tools(Box::new(FailingEngine));
+        let mut exec = never_exec;
+        let e = normalize_with(&case.sub, &case.opts, &tools, &mut exec, None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("runs no stage lists"), "{e}");
+        assert!(no_partials(&case.sub.norm_dir));
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
     #[test]
     fn approved_outputs_follow_the_multispectral_mode_and_t2_template() {
         let case = norm_case("match_ms", true, false);
@@ -5446,6 +6159,7 @@ mod tests {
                 engine: Some(engine),
             },
             cancel: None,
+            scrf: None,
         }
     }
 

@@ -74,6 +74,11 @@ pub fn build(s: &Summary<'_>) -> Value {
     if let Some(l) = lip {
         out.insert("lock_input_paths".into(), l.clone());
     }
+    if s.plan.get("ants_scrf").is_some_and(|v| !v.is_null()) {
+        for key in ["ants_scrf", "scrf_mask", "scrf_mask_error"] {
+            out.insert(key.into(), s.plan.get(key).cloned().unwrap_or(Value::Null));
+        }
+    }
     if s.interrupted {
         out.insert("interrupted".into(), json!(true));
     }
@@ -161,5 +166,34 @@ mod tests {
             interrupted: false,
         });
         assert_eq!(v["warnings"], json!(["x"]));
+    }
+
+    #[test]
+    fn the_subcortical_refine_and_its_mask_are_shown_when_asked() {
+        let planned = vec!["normalize".to_owned()];
+        let r = rows();
+        let build_with = |plan: &Value| {
+            build(&Summary {
+                plan,
+                apply: false,
+                planned: &planned,
+                rows: &r,
+                profile: false,
+                interrupted: false,
+            })
+        };
+        let plan = json!({"subj_id": "1", "ants_scrf": true, "scrf_mask": "/lead/secondstepmask.nii", "scrf_mask_error": null});
+        let v = build_with(&plan);
+        assert_eq!(v["ants_scrf"], json!(true));
+        assert_eq!(v["scrf_mask"], json!("/lead/secondstepmask.nii"));
+        assert!(v.get("scrf_mask_error").is_some_and(Value::is_null));
+        let plan = json!({"subj_id": "1", "ants_scrf": true, "scrf_mask": null, "scrf_mask_error": "normalize: E_SCRF_mask: x"});
+        assert_eq!(
+            build_with(&plan)["scrf_mask_error"],
+            json!("normalize: E_SCRF_mask: x")
+        );
+        let plan = json!({"subj_id": "1", "ants_scrf": null, "scrf_mask": null});
+        let v = build_with(&plan);
+        assert!(v.get("ants_scrf").is_none() && v.get("scrf_mask").is_none());
     }
 }
