@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: 2026 Wyss Center for Bio and Neuroengineering
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""Parse `specs/09_electrode_models.md` table §6.1, emit `dbsloc/electrodes/data/catalogue.json`."""
+"""
+Parse `specs/09_electrode_models.md` table §6.1, emit `dbsloc/electrodes/data/catalogue.json`.
+
+Directional rows also get the `metal` field from `scripts/data/electrode_metal_parts.json`
+(`specs/20` §5), written by `scripts/measure_marker_geometry.py`.
+"""
 
 import argparse
 import json
@@ -12,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "specs" / "09_electrode_models.md"
 OUT = ROOT / "dbsloc" / "electrodes" / "data" / "catalogue.json"
+METAL = ROOT / "scripts" / "data" / "electrode_metal_parts.json"
 
 MARKERS: dict[str, tuple[float, float | None]] = {
     "medtronic_b33005": (14.4, 2.3),
@@ -148,10 +154,24 @@ class CatalogueError(Exception):
     pass
 
 
+def _metal_by_matfname() -> dict[str, object]:
+    payload = json.loads(METAL.read_text(encoding="utf-8"))
+    return dict(payload["models"])
+
+
 def build_rows() -> list[dict[str, object]]:
     rows = _parse_table()
     if len(rows) != 73:
         raise CatalogueError(f"got {len(rows)} rows, expected 73")
+    metal = _metal_by_matfname()
+    directed = {str(x["matfname"]) for x in rows if x["isdirected"]}
+    if set(metal) != directed:
+        raise CatalogueError(
+            f"{METAL.name} covers {sorted(metal)}, expected the directional models "
+            f"{sorted(directed)}"
+        )
+    for x in rows:
+        x["metal"] = metal.get(str(x["matfname"]))
     smart = next(x for x in rows if x["matfname"] == "smartflow_ngs-nc-06")
     if isinstance(smart, dict) and "contact_diameter" in smart:
         smart["contact_diameter"] = 0.27

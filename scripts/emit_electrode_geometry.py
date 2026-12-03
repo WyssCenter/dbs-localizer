@@ -7,7 +7,7 @@ Emit the resolved electrode geometry that ``dbsloc-reconstruct`` embeds.
 The Rust reconstruct path needs the same per-contact model coordinates the Python path builds,
 but the derivation lives in :mod:`dbsloc.electrodes.archetypes` and
 :mod:`dbsloc.electrodes.layout` (spacing overrides, ``etageidx`` archetypes, segment azimuths,
-array span, tail fiducial level, segment arc).
+array span, tail fiducial level, segment arc, the metal parts of ``specs/20`` §5).
 Rather than port that to Rust and let the two drift, the derivation runs once here and the
 result is checked in as data. ``tests/test_electrode_geometry_export.py`` regenerates it and
 fails on any difference, so a catalogue or layout change that is not re-emitted breaks the
@@ -93,10 +93,29 @@ def build_payload() -> dict[str, Any]:
                     side: list(contact_names(spec, side)) for side in SIDES
                 },
                 "level_names": {side: list(level_names(spec, side)) for side in SIDES},
+                "metal_parts": [
+                    {
+                        "kind": p.kind,
+                        "z0_mm": _r(p.z0_mm),
+                        "z1_mm": _r(p.z1_mm),
+                        "r_in_mm": _r(p.r_in_mm),
+                        "r_out_mm": _r(p.r_out_mm),
+                        "arc0_deg": [_r(v) for v in p.arc0_deg],
+                        "arc1_deg": [_r(v) for v in p.arc1_deg],
+                        **(
+                            {"knots": [[_r(v) for v in k] for k in p.knots]}
+                            if p.knots
+                            else {}
+                        ),
+                        "material": p.material,
+                        "source": p.source,
+                    }
+                    for p in layout.metal_parts
+                ],
             }
         )
     return {
-        "schema": 3,
+        "schema": 4,
         "generator": "scripts/emit_electrode_geometry.py",
         "source": (
             "dbsloc/electrodes/data/catalogue.json via dbsloc.electrodes.layout"

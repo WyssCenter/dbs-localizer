@@ -60,6 +60,18 @@ def test_exported_geometry_agrees_with_the_python_model() -> None:
             assert row["name_start"][side] == rule.start(side), row["elmodel"]
             assert row["contact_names"][side] == list(contact_names(spec, side))
             assert row["level_names"][side] == list(level_names(spec, side))
+        assert len(row["metal_parts"]) == len(layout.metal_parts), row["elmodel"]
+        for got, want in zip(row["metal_parts"], layout.metal_parts, strict=True):
+            assert got["kind"] == want.kind, row["elmodel"]
+            assert got["material"] == want.material, row["elmodel"]
+            assert got["source"] == want.source, row["elmodel"]
+            for key in ("z0_mm", "z1_mm", "r_in_mm", "r_out_mm"):
+                assert got[key] == pytest.approx(getattr(want, key)), row["elmodel"]
+            assert got["arc0_deg"] == pytest.approx(list(want.arc0_deg))
+            assert got["arc1_deg"] == pytest.approx(list(want.arc1_deg))
+            assert ("knots" in got) == bool(want.knots), row["elmodel"]
+            for gk, wk in zip(got.get("knots", []), want.knots, strict=True):
+                assert gk == pytest.approx(list(wk)), row["elmodel"]
 
 
 @pytest.mark.parametrize(

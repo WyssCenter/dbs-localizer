@@ -1,0 +1,575 @@
+{
+  "schema": 1,
+  "generator": "scripts/measure_marker_geometry.py",
+  "method": "outer surface binned at 1 deg and 0.05 mm; interval ends fitted linearly in z; radii rounded to 0.005 mm, z to 0.05 mm, angles to 1 deg",
+  "models": {
+    "abbott_directed_05": {
+      "outer_diameter_mm": null,
+      "outer_diameter_source": "catalogue lead_diameter",
+      "contact_r_in_mm": 0.295,
+      "contact_r_in_source": "inner radius, Lead-DBS templates/electrode_models/Abbott_Directed_05/Contacts/ con1.1.node sha256:f9e3c80a3dc653ffd167e9f12ea9d963470e79f2d5c30a01db7fe69a2db44125, con1.1.face sha256:c4cf4add786868405f7c9c1f47da9e92750adc061a3433887ad615c4fae730f2",
+      "tip_r_in_mm": null,
+      "tip_r_in_source": null,
+      "markers": [
+        {
+          "kind": "marker",
+          "z0_mm": 10.0,
+          "z1_mm": 10.25,
+          "r_in_mm": 0.295,
+          "r_out_mm": 0.635,
+          "arc0_deg": [
+            0.0,
+            360.0
+          ],
+          "arc1_deg": [
+            0.0,
+            360.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Abbott_Directed_05/Contacts/ con9.1.node sha256:e5e70b83593d3e5b4b55e11134639e2d63ef189ce586ce871fc4dcaccf0cc4fa, con9.1.face sha256:fbe3876597336523a80d19b3106cfa6f549fe19715ec22ff340d124d30e88d3b",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        },
+        {
+          "kind": "marker",
+          "z0_mm": 10.25,
+          "z1_mm": 11.25,
+          "r_in_mm": 0.295,
+          "r_out_mm": 0.635,
+          "arc0_deg": [
+            14.0,
+            166.0
+          ],
+          "arc1_deg": [
+            14.0,
+            166.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Abbott_Directed_05/Contacts/ con9.1.node sha256:e5e70b83593d3e5b4b55e11134639e2d63ef189ce586ce871fc4dcaccf0cc4fa, con9.1.face sha256:fbe3876597336523a80d19b3106cfa6f549fe19715ec22ff340d124d30e88d3b",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        },
+        {
+          "kind": "marker",
+          "z0_mm": 11.25,
+          "z1_mm": 11.5,
+          "r_in_mm": 0.295,
+          "r_out_mm": 0.635,
+          "arc0_deg": [
+            0.0,
+            360.0
+          ],
+          "arc1_deg": [
+            0.0,
+            360.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Abbott_Directed_05/Contacts/ con9.1.node sha256:e5e70b83593d3e5b4b55e11134639e2d63ef189ce586ce871fc4dcaccf0cc4fa, con9.1.face sha256:fbe3876597336523a80d19b3106cfa6f549fe19715ec22ff340d124d30e88d3b",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        }
+      ]
+    },
+    "abbott_directed_15": {
+      "outer_diameter_mm": null,
+      "outer_diameter_source": "catalogue lead_diameter",
+      "contact_r_in_mm": 0.295,
+      "contact_r_in_source": "inner radius, Lead-DBS templates/electrode_models/Abbott_Directed_15/Contacts/ con1.1.node sha256:f9e3c80a3dc653ffd167e9f12ea9d963470e79f2d5c30a01db7fe69a2db44125, con1.1.face sha256:c4cf4add786868405f7c9c1f47da9e92750adc061a3433887ad615c4fae730f2",
+      "tip_r_in_mm": null,
+      "tip_r_in_source": null,
+      "markers": [
+        {
+          "kind": "marker",
+          "z0_mm": 13.0,
+          "z1_mm": 13.25,
+          "r_in_mm": 0.295,
+          "r_out_mm": 0.635,
+          "arc0_deg": [
+            0.0,
+            360.0
+          ],
+          "arc1_deg": [
+            0.0,
+            360.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Abbott_Directed_15/Contacts/ con9.1.node sha256:d7c6cdd967e27dd93714989080b5e4b89c6562f89bd31ca01b6fb799838d1822, con9.1.face sha256:fbe3876597336523a80d19b3106cfa6f549fe19715ec22ff340d124d30e88d3b",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        },
+        {
+          "kind": "marker",
+          "z0_mm": 13.25,
+          "z1_mm": 14.25,
+          "r_in_mm": 0.295,
+          "r_out_mm": 0.635,
+          "arc0_deg": [
+            14.0,
+            166.0
+          ],
+          "arc1_deg": [
+            14.0,
+            166.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Abbott_Directed_15/Contacts/ con9.1.node sha256:d7c6cdd967e27dd93714989080b5e4b89c6562f89bd31ca01b6fb799838d1822, con9.1.face sha256:fbe3876597336523a80d19b3106cfa6f549fe19715ec22ff340d124d30e88d3b",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        },
+        {
+          "kind": "marker",
+          "z0_mm": 14.25,
+          "z1_mm": 14.5,
+          "r_in_mm": 0.295,
+          "r_out_mm": 0.635,
+          "arc0_deg": [
+            0.0,
+            360.0
+          ],
+          "arc1_deg": [
+            0.0,
+            360.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Abbott_Directed_15/Contacts/ con9.1.node sha256:d7c6cdd967e27dd93714989080b5e4b89c6562f89bd31ca01b6fb799838d1822, con9.1.face sha256:fbe3876597336523a80d19b3106cfa6f549fe19715ec22ff340d124d30e88d3b",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        }
+      ]
+    },
+    "aleva_directstim_directed": {
+      "outer_diameter_mm": null,
+      "outer_diameter_source": "catalogue lead_diameter",
+      "contact_r_in_mm": 0.57,
+      "contact_r_in_source": "inner radius, Lead-DBS templates/electrode_models/Aleva_directSTIM_Directed/Contacts/ con1.1.node sha256:2f3162f9a5f52b45a8a3bf94fcedd8b6eaae4b962c8be9fd9ba0bb7b43584827, con1.1.face sha256:fac6a6846b97834ef80b4d480efeb66e27666c14e2f0cd5ab33bf59849e1f482",
+      "tip_r_in_mm": null,
+      "tip_r_in_source": null,
+      "markers": []
+    },
+    "boston_vercise_cartesia_hx": {
+      "outer_diameter_mm": null,
+      "outer_diameter_source": "catalogue lead_diameter",
+      "contact_r_in_mm": 0.325,
+      "contact_r_in_source": "inner radius, Lead-DBS templates/electrode_models/Boston_Scientific_Vercise_Cartesia_HX/Contacts/ con0.1.node sha256:759ff3ab26799c8b1bf535fa3050a4bac94854425b32197a981358dc722dc074, con0.1.face sha256:f4645acfc6e5cd90305894ea0cb85ee5daf4aadf74b509658aab148f0c84bb63",
+      "tip_r_in_mm": null,
+      "tip_r_in_source": null,
+      "markers": [
+        {
+          "kind": "marker",
+          "z0_mm": 18.5,
+          "z1_mm": 18.7,
+          "r_in_mm": 0.325,
+          "r_out_mm": 0.65,
+          "arc0_deg": [
+            0.0,
+            360.0
+          ],
+          "arc1_deg": [
+            0.0,
+            360.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Boston_Scientific_Vercise_Cartesia_HX/Contacts/ con16.1.node sha256:b6f58bc9c5bc6ec674a8cf8828481ab5a3933b20abada3661c112d546d23d022, con16.1.face sha256:3fdf1fac7559287788d56462108f14aea0b798aa57da1cd5180ec07080587da7",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        },
+        {
+          "kind": "marker",
+          "z0_mm": 18.7,
+          "z1_mm": 21.3,
+          "r_in_mm": 0.325,
+          "r_out_mm": 0.65,
+          "arc0_deg": [
+            29.0,
+            151.0
+          ],
+          "arc1_deg": [
+            29.0,
+            151.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Boston_Scientific_Vercise_Cartesia_HX/Contacts/ con16.1.node sha256:b6f58bc9c5bc6ec674a8cf8828481ab5a3933b20abada3661c112d546d23d022, con16.1.face sha256:3fdf1fac7559287788d56462108f14aea0b798aa57da1cd5180ec07080587da7",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        },
+        {
+          "kind": "marker",
+          "z0_mm": 21.3,
+          "z1_mm": 21.5,
+          "r_in_mm": 0.325,
+          "r_out_mm": 0.65,
+          "arc0_deg": [
+            0.0,
+            360.0
+          ],
+          "arc1_deg": [
+            0.0,
+            360.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Boston_Scientific_Vercise_Cartesia_HX/Contacts/ con16.1.node sha256:b6f58bc9c5bc6ec674a8cf8828481ab5a3933b20abada3661c112d546d23d022, con16.1.face sha256:3fdf1fac7559287788d56462108f14aea0b798aa57da1cd5180ec07080587da7",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        }
+      ]
+    },
+    "boston_vercise_cartesia_x": {
+      "outer_diameter_mm": null,
+      "outer_diameter_source": "catalogue lead_diameter",
+      "contact_r_in_mm": 0.325,
+      "contact_r_in_source": "inner radius, Lead-DBS templates/electrode_models/Boston_Scientific_Vercise_Cartesia_X/Contacts/ con0.1.node sha256:79f628d664366cfd91b47444fe93afcae4fe7198568ba0c98675c26e8aa78473, con0.1.face sha256:df303b8255aa1a004f3ad7690b8105c195a694f5f96d9b6f12b358ed632f5ba8",
+      "tip_r_in_mm": null,
+      "tip_r_in_source": null,
+      "markers": [
+        {
+          "kind": "marker",
+          "z0_mm": 14.5,
+          "z1_mm": 14.7,
+          "r_in_mm": 0.325,
+          "r_out_mm": 0.65,
+          "arc0_deg": [
+            0.0,
+            360.0
+          ],
+          "arc1_deg": [
+            0.0,
+            360.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Boston_Scientific_Vercise_Cartesia_X/Contacts/ con16.1.node sha256:8df0236a3a7224a6d2d699c5c33bf5eb816ad6e1dc1c665aee3a94f092e047f7, con16.1.face sha256:2bcf77a4da8b0daa1c34557daf538f8e188d6db77015b090843fbb9658dde521",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        },
+        {
+          "kind": "marker",
+          "z0_mm": 14.7,
+          "z1_mm": 17.3,
+          "r_in_mm": 0.325,
+          "r_out_mm": 0.65,
+          "arc0_deg": [
+            29.0,
+            151.0
+          ],
+          "arc1_deg": [
+            29.0,
+            151.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Boston_Scientific_Vercise_Cartesia_X/Contacts/ con16.1.node sha256:8df0236a3a7224a6d2d699c5c33bf5eb816ad6e1dc1c665aee3a94f092e047f7, con16.1.face sha256:2bcf77a4da8b0daa1c34557daf538f8e188d6db77015b090843fbb9658dde521",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        },
+        {
+          "kind": "marker",
+          "z0_mm": 17.3,
+          "z1_mm": 17.5,
+          "r_in_mm": 0.325,
+          "r_out_mm": 0.65,
+          "arc0_deg": [
+            0.0,
+            360.0
+          ],
+          "arc1_deg": [
+            0.0,
+            360.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Boston_Scientific_Vercise_Cartesia_X/Contacts/ con16.1.node sha256:8df0236a3a7224a6d2d699c5c33bf5eb816ad6e1dc1c665aee3a94f092e047f7, con16.1.face sha256:2bcf77a4da8b0daa1c34557daf538f8e188d6db77015b090843fbb9658dde521",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        }
+      ]
+    },
+    "boston_vercise_directed": {
+      "outer_diameter_mm": null,
+      "outer_diameter_source": "catalogue lead_diameter",
+      "contact_r_in_mm": 0.3,
+      "contact_r_in_source": "inner radius, Lead-DBS templates/electrode_models/Boston_Vercise_Directed/Contacts/ con2.1.node sha256:1d22cb92cbdc9e5358bae62f1bc71a50bb817feaff5cd7305be6346d3ac64af9, con2.1.face sha256:4776fd29a7fe64681564b8291ca0e092975e284354ead1a9f77fff5b131eb70b",
+      "tip_r_in_mm": 0.0,
+      "tip_r_in_source": "inner radius, Lead-DBS templates/electrode_models/Boston_Vercise_Directed/Contacts/ con1.1.node sha256:7a6a1d6055f595715101fdff2fdb84dff2affc5451527eaa45957eb1f6ce44c6, con1.1.face sha256:40488db03a231ebe8338c88ee20375d3009a939888aa9b11b3c18d1855268055",
+      "markers": [
+        {
+          "kind": "marker",
+          "z0_mm": 9.5,
+          "z1_mm": 10.0,
+          "r_in_mm": 0.3,
+          "r_out_mm": 0.65,
+          "arc0_deg": [
+            0.0,
+            360.0
+          ],
+          "arc1_deg": [
+            0.0,
+            360.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Boston_Vercise_Directed/Contacts/ con9.1.node sha256:09a313689b85a7091f6a46834215f789ced84133f8902ae9e08a20333dff7b6b, con9.1.face sha256:64b56098db0b1f67a89f652d56f3a5a03a419254e97cdd83fc0a77a310d00e35",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        },
+        {
+          "kind": "marker",
+          "z0_mm": 10.0,
+          "z1_mm": 12.0,
+          "r_in_mm": 0.3,
+          "r_out_mm": 0.65,
+          "arc0_deg": [
+            14.0,
+            166.0
+          ],
+          "arc1_deg": [
+            14.0,
+            166.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Boston_Vercise_Directed/Contacts/ con9.1.node sha256:09a313689b85a7091f6a46834215f789ced84133f8902ae9e08a20333dff7b6b, con9.1.face sha256:64b56098db0b1f67a89f652d56f3a5a03a419254e97cdd83fc0a77a310d00e35",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        },
+        {
+          "kind": "marker",
+          "z0_mm": 12.0,
+          "z1_mm": 12.5,
+          "r_in_mm": 0.3,
+          "r_out_mm": 0.65,
+          "arc0_deg": [
+            0.0,
+            360.0
+          ],
+          "arc1_deg": [
+            0.0,
+            360.0
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Boston_Vercise_Directed/Contacts/ con9.1.node sha256:09a313689b85a7091f6a46834215f789ced84133f8902ae9e08a20333dff7b6b, con9.1.face sha256:64b56098db0b1f67a89f652d56f3a5a03a419254e97cdd83fc0a77a310d00e35",
+          "fit_rms_deg": 0.0,
+          "fit_max_deg": 0.0
+        }
+      ]
+    },
+    "medtronic_b33005": {
+      "outer_diameter_mm": 1.36,
+      "outer_diameter_source": "Medtronic SenSight B33005 / B33015 implant manual (2021): lead diameter 1.36 mm",
+      "contact_r_in_mm": 0.4,
+      "contact_r_in_source": "inner radius, Lead-DBS templates/electrode_models/Medtronic_B33005/Contacts/ con1.1.node sha256:2d80a18c32e880c74516a3ea0562d6825e3efa0549449e8d5ae6245130049919, con1.1.face sha256:24f008df0d7acba63bfe5af54d5de0ae5d076bc3e17f132a33e71266064e3291",
+      "tip_r_in_mm": null,
+      "tip_r_in_source": null,
+      "markers": [
+        {
+          "kind": "marker_piece",
+          "z0_mm": 12.0,
+          "z1_mm": 14.3,
+          "r_in_mm": 0.4,
+          "r_out_mm": 0.68,
+          "arc0_deg": [
+            165.0,
+            255.0
+          ],
+          "arc1_deg": [
+            249.0,
+            255.0
+          ],
+          "knots": [
+            [
+              12.0,
+              165.0,
+              255.0
+            ],
+            [
+              12.825,
+              185.0,
+              255.0
+            ],
+            [
+              13.625,
+              209.0,
+              255.0
+            ],
+            [
+              13.975,
+              223.0,
+              255.0
+            ],
+            [
+              14.175,
+              235.0,
+              255.0
+            ],
+            [
+              14.3,
+              249.0,
+              255.0
+            ]
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Medtronic_B33005/Contacts/ con10.1.node sha256:e604265bdff7437a1be688f845d5d8882433b142413a73666e5c153f36b6e4c5, con10.1.face sha256:3cec3223547e2184439e5aa4c31f37c218693b1f0f65bcf9dff10c64caed9102; r_out: Medtronic SenSight B33005 / B33015 implant manual (2021): lead diameter 1.36 mm",
+          "fit_rms_deg": 0.31,
+          "fit_max_deg": 1.6
+        },
+        {
+          "kind": "marker_piece",
+          "z0_mm": 14.5,
+          "z1_mm": 16.8,
+          "r_in_mm": 0.4,
+          "r_out_mm": 0.68,
+          "arc0_deg": [
+            45.0,
+            49.0
+          ],
+          "arc1_deg": [
+            45.0,
+            134.0
+          ],
+          "knots": [
+            [
+              14.5,
+              45.0,
+              49.0
+            ],
+            [
+              14.575,
+              45.0,
+              59.0
+            ],
+            [
+              14.825,
+              45.0,
+              75.0
+            ],
+            [
+              15.225,
+              45.0,
+              91.0
+            ],
+            [
+              15.875,
+              45.0,
+              111.0
+            ],
+            [
+              16.8,
+              45.0,
+              134.0
+            ]
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Medtronic_B33005/Contacts/ con9.1.node sha256:151deb1d44b2d825d862c9039c107021109d8146c84784801434aecf593f5255, con9.1.face sha256:61952ad7e1951445de553b5a50397983410b4e4855f1d9225226c353a5f48419; r_out: Medtronic SenSight B33005 / B33015 implant manual (2021): lead diameter 1.36 mm",
+          "fit_rms_deg": 0.26,
+          "fit_max_deg": 0.86
+        }
+      ]
+    },
+    "medtronic_b33015": {
+      "outer_diameter_mm": 1.36,
+      "outer_diameter_source": "Medtronic SenSight B33005 / B33015 implant manual (2021): lead diameter 1.36 mm",
+      "contact_r_in_mm": 0.4,
+      "contact_r_in_source": "inner radius, Lead-DBS templates/electrode_models/Medtronic_B33015/Contacts/ con1.1.node sha256:00d7e3765a3653629ecd4819a48dcbaa967ab6bf38b2fd8738fdc415fd3c7c33, con1.1.face sha256:510543682e4cdc3c626372b480b3637da37ebfa5e626b96da36aed04cc667292",
+      "tip_r_in_mm": null,
+      "tip_r_in_source": null,
+      "markers": [
+        {
+          "kind": "marker_piece",
+          "z0_mm": 15.0,
+          "z1_mm": 17.3,
+          "r_in_mm": 0.4,
+          "r_out_mm": 0.68,
+          "arc0_deg": [
+            165.0,
+            255.0
+          ],
+          "arc1_deg": [
+            249.0,
+            255.0
+          ],
+          "knots": [
+            [
+              15.0,
+              165.0,
+              255.0
+            ],
+            [
+              15.825,
+              185.0,
+              255.0
+            ],
+            [
+              16.625,
+              209.0,
+              255.0
+            ],
+            [
+              16.975,
+              223.0,
+              255.0
+            ],
+            [
+              17.225,
+              239.0,
+              255.0
+            ],
+            [
+              17.3,
+              249.0,
+              255.0
+            ]
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Medtronic_B33015/Contacts/ con10.1.node sha256:a5daa7b3ed38457b540724ac0056778f0d8dc314ae871ce9d4716bc495a54c34, con10.1.face sha256:11f758b0ed7fb15eb67e2522f26b20b7f15cafcfb5f4ca42f54350dae09c262e; r_out: Medtronic SenSight B33005 / B33015 implant manual (2021): lead diameter 1.36 mm",
+          "fit_rms_deg": 0.26,
+          "fit_max_deg": 0.82
+        },
+        {
+          "kind": "marker_piece",
+          "z0_mm": 17.5,
+          "z1_mm": 19.8,
+          "r_in_mm": 0.4,
+          "r_out_mm": 0.68,
+          "arc0_deg": [
+            45.0,
+            49.0
+          ],
+          "arc1_deg": [
+            45.0,
+            134.0
+          ],
+          "knots": [
+            [
+              17.5,
+              45.0,
+              49.0
+            ],
+            [
+              17.575,
+              45.0,
+              59.0
+            ],
+            [
+              17.825,
+              45.0,
+              75.0
+            ],
+            [
+              18.225,
+              45.0,
+              91.0
+            ],
+            [
+              18.875,
+              45.0,
+              111.0
+            ],
+            [
+              19.8,
+              45.0,
+              134.0
+            ]
+          ],
+          "material": "ptir",
+          "source": "Lead-DBS templates/electrode_models/Medtronic_B33015/Contacts/ con9.1.node sha256:feecf883486c6c6181c6b1933d7fb5ba3ec4a0402d4489378f3f9ea437bbbe43, con9.1.face sha256:4e4f00b4d10d5f955155925e5df0661040fffe390129f132307731dd0960b614; r_out: Medtronic SenSight B33005 / B33015 implant manual (2021): lead diameter 1.36 mm",
+          "fit_rms_deg": 0.26,
+          "fit_max_deg": 0.86
+        }
+      ]
+    }
+  }
+}
