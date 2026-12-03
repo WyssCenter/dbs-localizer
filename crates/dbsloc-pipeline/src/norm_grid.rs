@@ -98,14 +98,23 @@ pub fn step_candidates(voxel: f64) -> Vec<f64> {
     out
 }
 
+/// The voxel size (mm) of the registration grid: `grid_mm`, else the template's finest voxel
+/// size, else [`DEFAULT_NORM_ISOTROPIC_MM`].
+pub fn registration_voxel_mm(grid_mm: Option<f64>, template: &Path) -> f64 {
+    grid_mm
+        .or_else(|| template_default_mm(template))
+        .unwrap_or(DEFAULT_NORM_ISOTROPIC_MM)
+}
+
 /// The pre-flight capacity plan of the normalization on the registration grid `grid_dims`
 /// (`specs/04` §5.4): the whole-brain SyN stage as one full-resolution level, and with the
-/// subcortical refine (`scrf_mask_dims`, the grid size of its fixed mask; `specs/04` §5.2a)
-/// the refine stage after it, as `register_stages` runs them, with its levels and mask.
+/// subcortical refine (`scrf` = the grid size of its fixed mask and the registration voxel size in
+/// mm; `specs/04` §5.2a) the refine stage after it, as `register_stages` runs them, with its
+/// levels for that voxel size and its mask.
 pub fn plan_syn_capacity(
     grid_dims: [usize; 3],
     channels: usize,
-    scrf_mask_dims: Option<[usize; 3]>,
+    scrf: Option<([usize; 3], f64)>,
     caps: &CapacityCaps,
 ) -> Result<fastwarp_gpu::CapacityPlan, fastwarp_gpu::CapacityError> {
     let main = fastwarp_gpu::SynStageCapacity {
@@ -113,8 +122,10 @@ pub fn plan_syn_capacity(
         mask_dims: &[],
         mattes: false,
     };
-    let refine_levels = crate::ants_argv::scrf_syn_recipe(channels).shrink_factors;
-    let masks: Vec<[usize; 3]> = scrf_mask_dims.into_iter().collect();
+    let refine_levels = scrf.map_or_else(Vec::new, |(_, mm)| {
+        crate::ants_argv::scrf_syn_recipe(channels, mm).shrink_factors
+    });
+    let masks: Vec<[usize; 3]> = scrf.map(|(d, _)| d).into_iter().collect();
     let mut stages = vec![main];
     if !masks.is_empty() {
         stages.push(fastwarp_gpu::SynStageCapacity {
@@ -159,7 +170,8 @@ pub fn resolve_for_template(
         return ResolvedNormGrid::template(voxel);
     };
     let dims_at = |mm: f64| crate::resample::resampled_grid(header.size(), header.spacing(), mm).0;
-    let fits = |mm: f64| plan_syn_capacity(dims_at(mm), channels, scrf_mask_dims, caps);
+    let fits =
+        |mm: f64| plan_syn_capacity(dims_at(mm), channels, scrf_mask_dims.map(|d| (d, mm)), caps);
     let first = match fits(voxel) {
         Ok(_) => return ResolvedNormGrid::template(voxel),
         Err(e) => e,
@@ -379,7 +391,7 @@ mod tests {
         let dims = |mm: f64| crate::resample::resampled_grid([40, 40, 40], [0.5; 3], mm).0;
         let mask = Some([30, 30, 30]);
         let need = |mm: f64, mask: Option<[usize; 3]>| {
-            plan_syn_capacity(dims(mm), 2, mask, &fits_all)
+            plan_syn_capacity(dims(mm), 2, mask.map(|m| (m, mm)), &fits_all)
                 .unwrap()
                 .level_total_bytes
         };

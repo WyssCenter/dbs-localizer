@@ -55,7 +55,8 @@ ITK `.mat` files. The run then pauses for the [registration review](review.md).
 
 A *subcortical refine* (as Lead-DBS's option of that name, after Schönecker et al. 2009) adds one
 more SyN stage that only the region of a coarse subcortical mask of the template drives. It is off
-by default while it is being validated; set the environment variable `DBSLOC_ANTS_SCRF=1` to turn
+by default: on the Lead-Tutor test data it made the electrode positions less accurate, so it is
+meant for runs that should follow Lead-DBS; set the environment variable `DBSLOC_ANTS_SCRF=1` to turn
 it on for `dbsloc run`. It uses the subcortical mask of a Lead-DBS installation when the Lead-DBS
 atlases directory points to one, the mask of the template's own space when the installation has
 one; the program's own mask is not shipped yet, so for now the option needs that Lead-DBS

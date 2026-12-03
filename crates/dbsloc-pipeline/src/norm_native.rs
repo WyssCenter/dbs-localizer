@@ -50,8 +50,10 @@ pub(crate) struct NativeNormalize<'a> {
     pub apply: &'a [NativeApply],
     pub tmp_prefix: &'a Path,
     pub cancel: Option<&'a AtomicBool>,
-    /// The fixed mask of the subcortical refine SyN stage (`specs/04` §5.2a); `None` = no stage.
-    pub scrf_mask: Option<&'a Path>,
+    /// The fixed mask of the subcortical refine SyN stage and the registration voxel size in mm
+    /// its schedule is expressed on (`norm_grid::registration_voxel_mm`, `specs/04` §5.2a);
+    /// `None` = no stage.
+    pub scrf: Option<(&'a Path, f64)>,
 }
 
 fn cancelled(cancel: Option<&AtomicBool>) -> PipelineResult<()> {
@@ -243,8 +245,9 @@ pub(crate) struct PairJob<'a> {
     pub iso_mm: Option<f64>,
     pub tmp_prefix: &'a Path,
     pub cancel: Option<&'a AtomicBool>,
-    /// The fixed mask of an extra SyN stage after the whole-brain SyN (`specs/04` §5.2a).
-    pub scrf_mask: Option<&'a Path>,
+    /// The fixed mask of an extra SyN stage after the whole-brain SyN and the registration voxel
+    /// size in mm of its schedule (`specs/04` §5.2a).
+    pub scrf: Option<(&'a Path, f64)>,
 }
 
 fn record_timings(timings: &mut Map<String, Value>, tm: &fastwarp_reg::register::RegisterTimings) {
@@ -277,16 +280,18 @@ fn record_linear(
     extra.insert("reg_affine_parameters".into(), json!(total.parameters()));
 }
 
-/// The cohort stages of `fixed.len()` channels with the subcortical refine SyN stage after them,
-/// its fixed mask read from `mask` (`specs/04` §5.2a).
+/// The cohort stages of `fixed.len()` channels with the subcortical refine SyN stage after them
+/// for a registration grid of `voxel_mm` voxels, its fixed mask read from `mask` (`specs/04`
+/// §5.2a).
 pub(crate) fn scrf_stage_plan(
     channels: usize,
+    voxel_mm: f64,
     mask: &Path,
     stage: &str,
 ) -> PipelineResult<StagePlan> {
     let main = SynRecipe::cohort_channels(channels);
     let mut plan = StagePlan::cohort(&LinearPlan::cohort(), &main);
-    let mut refine = crate::ants_argv::scrf_syn_recipe(channels);
+    let mut refine = crate::ants_argv::scrf_syn_recipe(channels, voxel_mm);
     refine.fixed_mask = Some(
         crate::subcortical_mask::load_mask(mask)
             .map_err(|e| PipelineError::Message(format!("{stage}: E_SCRF_mask: {e}")))?,
@@ -297,7 +302,7 @@ pub(crate) fn scrf_stage_plan(
 
 fn register_stages_and_write(
     job: &PairJob<'_>,
-    mask: &Path,
+    (mask, voxel_mm): (&Path, f64),
     fixed: Vec<Volume<f64>>,
     moving: Vec<Volume<f64>>,
     tx: Option<&mpsc::Sender<RunEvent>>,
@@ -306,7 +311,7 @@ fn register_stages_and_write(
 ) -> PipelineResult<StagesOutput> {
     let engine = job.engine;
     let stage = job.stage;
-    let plan = scrf_stage_plan(fixed.len(), mask, stage)?;
+    let plan = scrf_stage_plan(fixed.len(), voxel_mm, mask, stage)?;
     cancelled(job.cancel)?;
     log(
         tx,
@@ -364,8 +369,9 @@ fn register_and_write(
     extra: &mut Map<String, Value>,
     timings: &mut Map<String, Value>,
 ) -> PipelineResult<CompositePair> {
-    if let Some(mask) = job.scrf_mask {
-        let out = register_stages_and_write(job, mask, fixed, moving, tx, extra, timings)?;
+    if let Some((mask, voxel_mm)) = job.scrf {
+        let out =
+            register_stages_and_write(job, (mask, voxel_mm), fixed, moving, tx, extra, timings)?;
         let t = Instant::now();
         fastwarp_reg::transform::write_composite_pair(job.tmp_prefix, &out.pair)
             .and_then(|()| {
@@ -618,7 +624,7 @@ fn run_inner(
             iso_mm: job.iso_mm,
             tmp_prefix: job.tmp_prefix,
             cancel: job.cancel,
-            scrf_mask: job.scrf_mask,
+            scrf: job.scrf,
         },
         fixed,
         moving,
@@ -776,7 +782,7 @@ mod tests {
             (1, SynRecipe::cohort()),
             (2, SynRecipe::cohort_multispectral()),
         ] {
-            let plan = super::scrf_stage_plan(channels, &mask, "normalize").unwrap();
+            let plan = super::scrf_stage_plan(channels, 0.5, &mask, "normalize").unwrap();
             plan.validate().unwrap();
             assert_eq!(plan.linear.len(), 2);
             assert!(plan.linear.iter().all(|l| l.mask.is_none()));
@@ -790,12 +796,16 @@ mod tests {
                     fixed_mask: None,
                     ..refine.clone()
                 },
-                crate::ants_argv::scrf_syn_recipe(channels)
+                crate::ants_argv::scrf_syn_recipe(channels, 0.5)
             );
+            let one = super::scrf_stage_plan(channels, 1.0, &mask, "normalize").unwrap();
+            assert_eq!(one.syn[1].shrink_factors, vec![2, 2, 1, 1]);
+            assert_eq!(one.syn[1].smoothing_sigmas, vec![1.0, 1.0, 0.5, 0.5]);
+            one.validate().unwrap();
             assert_eq!(refine.iterations, vec![200, 50, 10, 0]);
             assert_eq!(refine.channel_weights, main.channel_weights);
         }
-        let e = super::scrf_stage_plan(1, &dir.join("missing.nii"), "normalize").unwrap_err();
+        let e = super::scrf_stage_plan(1, 0.5, &dir.join("missing.nii"), "normalize").unwrap_err();
         assert!(e.to_string().starts_with("normalize: E_SCRF_mask: "), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }

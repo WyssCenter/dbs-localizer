@@ -2183,13 +2183,14 @@ pub fn run_normalize(
         let channels = norm_channel_count(sub, opts);
         let caps = reg.engine.as_deref().and_then(|e| e.capacity_caps());
         let grid = crate::norm_grid::resolve(opts, channels, caps.as_ref(), scrf_dims);
-        if let Some(dims) = template.and_then(|t| finest_grid_of(t, grid.mm)) {
+        if let Some((t, dims)) = template.and_then(|t| finest_grid_of(t, grid.mm).map(|d| (t, d))) {
+            let voxel = crate::norm_grid::registration_voxel_mm(grid.mm, t);
             match crate::reg_backend::capacity_gate(
                 reg.requested,
                 dims,
                 channels,
                 caps.as_ref(),
-                scrf_dims,
+                scrf_dims.map(|d| (d, voxel)),
             ) {
                 Ok(Some(note)) => {
                     log(tx, format!("dbsloc: note: normalize: {note}"));
@@ -2972,6 +2973,7 @@ pub(crate) fn normalize_with(
         }
     }
     let scrf_mask = scrf.map(|s| s.used.as_path());
+    let scrf_voxel_mm = crate::norm_grid::registration_voxel_mm(grid.mm, template);
 
     std::fs::create_dir_all(&sub.norm_dir)?;
     std::fs::create_dir_all(derivatives::norm_transform_dir(sub))?;
@@ -3078,7 +3080,7 @@ pub(crate) fn normalize_with(
                         .collect::<Vec<_>>(),
                     tmp_prefix: &tmp_prefix,
                     cancel: tools.cancel,
-                    scrf_mask,
+                    scrf: scrf_mask.map(|m| (m, scrf_voxel_mm)),
                 },
                 tx,
             )?;
@@ -3164,7 +3166,7 @@ pub(crate) fn normalize_with(
             &reg_moving,
             &reg_template,
             reg_t2.as_ref().map(|(m2, t2)| (m2.as_path(), t2.as_path())),
-            scrf_mask,
+            scrf_mask.map(|m| (m, scrf_voxel_mm)),
             &tmp_prefix,
             &opts.ants_extra,
         );
@@ -5643,7 +5645,10 @@ mod tests {
                 anchor,
                 &case.t1_tpl,
                 Some((&suffixed(&t2_pfx, "_Warped.nii.gz"), &case.t2_tpl)),
-                Some(&mask),
+                Some((
+                    &mask,
+                    crate::norm_grid::registration_voxel_mm(None, &case.t1_tpl)
+                )),
                 &norm_work_prefix(sub),
                 &[],
             )
@@ -5936,8 +5941,8 @@ mod tests {
         assert_eq!(plan.syn[0].shrink_factors, vec![8, 4, 2, 1]);
         let refine = &plan.syn[1];
         assert_eq!(refine.iterations, vec![200, 50, 10, 0]);
-        assert_eq!(refine.shrink_factors, vec![4, 4, 2, 1]);
-        assert_eq!(refine.smoothing_sigmas, vec![2.0, 2.0, 1.0, 1.0]);
+        assert_eq!(refine.shrink_factors, vec![2, 2, 1, 1]);
+        assert_eq!(refine.smoothing_sigmas, vec![1.0, 1.0, 0.5, 0.5]);
         assert_eq!(
             refine.sigma_units,
             fastwarp_reg::pyramid::SigmaUnits::Voxels
@@ -5968,6 +5973,72 @@ mod tests {
             assert!(rec.get(key).is_some(), "record lacks {key}: {rec}");
         }
         let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn ants_wgpu_and_the_capacity_plan_get_the_same_refine_schedule() {
+        for (name, grid) in [
+            ("scrf_same_tpl", NormGrid::Template),
+            ("scrf_same_2mm", NormGrid::Mm(2.0)),
+            ("scrf_same_full", NormGrid::Full),
+        ] {
+            let (mut case, _mask, _root) = scrf_case(name, false, blob);
+            case.opts.norm_isotropic_mm = grid;
+            let (res, calls) = run_fake(&case, false);
+            res.unwrap();
+            let argv = calls.last().unwrap();
+            let last_after = |flag: &str| {
+                let i = argv.iter().rposition(|a| a == flag).unwrap();
+                argv[i + 1].clone()
+            };
+            let ants = (
+                last_after("--shrink-factors"),
+                last_after("--smoothing-sigmas"),
+            );
+            let engine = crate::reg_backend::RecordingEngine::default();
+            let plans = engine.plans.clone();
+            let tools = native_tools(Box::new(engine));
+            let mut exec = never_exec;
+            normalize_with(&case.sub, &case.opts, &tools, &mut exec, None).unwrap();
+            let refine = plans.lock().unwrap()[0].syn[1].clone();
+            let join = |v: Vec<String>| v.join("x");
+            let wgpu = (
+                join(refine.shrink_factors.iter().map(u32::to_string).collect()),
+                format!(
+                    "{}vox",
+                    join(refine.smoothing_sigmas.iter().map(f64::to_string).collect())
+                ),
+            );
+            assert_eq!(ants, wgpu, "{grid:?}");
+            let resolved = crate::norm_grid::resolve(&case.opts, 1, None, None);
+            let voxel = crate::norm_grid::registration_voxel_mm(resolved.mm, &case.t1_tpl);
+            let recipe = crate::ants_argv::scrf_syn_recipe(1, voxel);
+            assert_eq!(recipe.shrink_factors, refine.shrink_factors, "{grid:?}");
+            assert_eq!(recipe.smoothing_sigmas, refine.smoothing_sigmas, "{grid:?}");
+            let caps = fastwarp_gpu::CapacityCaps {
+                max_storage_buffer_binding_size: u64::MAX,
+                memory_budget: u64::MAX,
+            };
+            let dims = finest_grid_of(&case.t1_tpl, resolved.mm).unwrap();
+            let stages = [
+                fastwarp_gpu::SynStageCapacity {
+                    shrink_factors: &[1],
+                    mask_dims: &[],
+                    mattes: false,
+                },
+                fastwarp_gpu::SynStageCapacity {
+                    shrink_factors: &refine.shrink_factors,
+                    mask_dims: &[[12, 12, 12]],
+                    mattes: false,
+                },
+            ];
+            assert_eq!(
+                crate::norm_grid::plan_syn_capacity(dims, 1, Some(([12, 12, 12], voxel)), &caps),
+                fastwarp_gpu::plan_capacity_syn_stages(dims, dims, 1, &stages, &caps),
+                "{grid:?}"
+            );
+            let _ = std::fs::remove_dir_all(&case.root);
+        }
     }
 
     #[test]

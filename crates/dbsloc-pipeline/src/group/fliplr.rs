@@ -317,7 +317,7 @@ fn build_in_staging(
             iso_mm: None,
             tmp_prefix: &staging.join(WORK_PREFIX),
             cancel,
-            scrf_mask: None,
+            scrf: None,
         },
         &fixed,
         &moving,

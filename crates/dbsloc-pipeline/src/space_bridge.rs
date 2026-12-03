@@ -421,7 +421,7 @@ fn build_in(
                 iso_mm: grid_mm,
                 tmp_prefix: &prefix,
                 cancel,
-                scrf_mask: None,
+                scrf: None,
             },
             &fixed,
             &moving,

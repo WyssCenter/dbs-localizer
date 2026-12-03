@@ -1108,19 +1108,20 @@ impl RegEngine for RecordingEngine {
 
 /// Decides what to do when the finest registration grid cannot fit the GPU (`specs/04` §5.4).
 /// `auto` falls back to ANTs and returns the note for `reg_note`; an explicit `wgpu` is an error
-/// naming the remedy; `None` caps (CPU reference) always fits. `scrf_mask_dims` plans the
-/// subcortical refine stage too (`norm_grid::plan_syn_capacity`). Pure and unit-tested.
+/// naming the remedy; `None` caps (CPU reference) always fits. `scrf` (mask grid size, registration
+/// voxel mm) plans the subcortical refine stage too (`norm_grid::plan_syn_capacity`). Pure and
+/// unit-tested.
 pub(crate) fn capacity_gate(
     requested: RegBackend,
     grid_dims: [usize; 3],
     channels: usize,
     caps: Option<&fastwarp_gpu::CapacityCaps>,
-    scrf_mask_dims: Option<[usize; 3]>,
+    scrf: Option<([usize; 3], f64)>,
 ) -> Result<Option<String>, String> {
     let Some(caps) = caps else {
         return Ok(None);
     };
-    match crate::norm_grid::plan_syn_capacity(grid_dims, channels, scrf_mask_dims, caps) {
+    match crate::norm_grid::plan_syn_capacity(grid_dims, channels, scrf, caps) {
         Ok(_) => Ok(None),
         Err(e) if requested == RegBackend::Auto => Ok(Some(format!(
             "the GPU cannot fit the registration grid {grid_dims:?}: {e}; the run continues on ANTs"
@@ -1325,11 +1326,15 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            capacity_gate(RegBackend::Auto, [16; 3], 1, Some(&just), Some([8; 3]))
-                .unwrap()
-                .is_some_and(|n| n.contains("continues on ANTs"))
-        );
+        assert!(capacity_gate(
+            RegBackend::Auto,
+            [16; 3],
+            1,
+            Some(&just),
+            Some(([8; 3], 1.0))
+        )
+        .unwrap()
+        .is_some_and(|n| n.contains("continues on ANTs")));
         assert!(capacity_gate(RegBackend::Wgpu, dims, 2, None, None)
             .unwrap()
             .is_none());
