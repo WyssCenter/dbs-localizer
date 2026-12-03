@@ -205,6 +205,7 @@ fn list_items(list: &str) -> impl Iterator<Item = &str> {
         .filter(|e| !e.is_empty())
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn choose_proxy(list: &str, scheme: &str) -> Option<String> {
     let mut fallback = None;
     for entry in list_items(list) {
@@ -229,6 +230,7 @@ pub(crate) fn choose_proxy(list: &str, scheme: &str) -> Option<String> {
     fallback
 }
 
+#[cfg(any(windows, test))]
 fn proxy_uri(server: &str) -> Option<String> {
     let server = server.trim_end_matches('/');
     if server.is_empty() {
@@ -244,6 +246,7 @@ fn proxy_uri(server: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn bypassed(bypass: &str, host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     list_items(bypass).any(|entry| {
@@ -256,6 +259,7 @@ pub(crate) fn bypassed(bypass: &str, host: &str) -> bool {
     })
 }
 
+#[cfg(any(windows, test))]
 fn glob(pattern: &[u8], text: &[u8]) -> bool {
     let (mut p, mut t) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
