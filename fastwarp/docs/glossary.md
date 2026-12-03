@@ -27,7 +27,7 @@ Centre of mass
 
 Channel
   One image of a set that is registered together, for example a T1-weighted and a T2-weighted
-  scan of the same subject. FastWarp registers one or two channels.
+  scan of the same subject. FastWarp registers any number of channels.
 
 Coregistration
   Aligning two images of the same subject, for example a CT onto an MRI scan, usually with a
@@ -36,6 +36,11 @@ Coregistration
 Composite transform
   One file that holds a chain of transforms applied in order. FastWarp writes
   `Composite.h5`, an {term}`affine` followed by a {term}`displacement field`, and its inverse.
+
+Cost-function masking
+  Leaving a region out of a registration's metric with a mask: voxels outside the mask add no
+  value and no gradient, so a lesion or a resection cavity does not drive the deformation. ANTs
+  takes the masks as `--masks [fixedMask,movingMask]`. See [Masks](guide/normalization.md#masks).
 
 Cross-correlation
   The similarity measure of the {term}`SyN` stage: the correlation of the two images'

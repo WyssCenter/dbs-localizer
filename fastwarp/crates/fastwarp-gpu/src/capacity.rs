@@ -25,22 +25,52 @@ const LARGEST_BINDING_BYTES_PER_VOXEL: u64 = 3 * 4;
 /// shrunk (`tests/syn_parity.rs`, `the_capacity_plan_bounds_the_pool_peak_of_a_two_level_run`);
 /// the idle buffers of coarser levels and of the device self-test are planned separately.
 const LEVEL_BYTES_PER_VOXEL_TWO_CHANNELS: u64 = 188;
-/// What a second channel adds (two smoothed and two warped images, with the derivative fields
-/// accumulated one channel at a time); one channel measured 165.7 B/voxel.
+/// What each channel after the first adds (two smoothed and two warped images, with the derivative
+/// fields accumulated one channel at a time); one channel measured 165.7 B/voxel.
 const LEVEL_BYTES_PER_VOXEL_PER_CHANNEL: u64 = 20;
 /// Each channel keeps one smoothed moving image on the moving image's own grid for the whole
 /// level (`syn.rs`, `syn_fields`); the per-voxel figures above count it on the fixed grid.
 const MOVING_IMAGE_BYTES_PER_VOXEL: u64 = 4;
+/// What masks add per voxel of a level (`syn.rs`, `StageMasks::validity`, and
+/// `wgpu_backend.rs`, `cc_evaluate_masked`): the image of valid voxels and the sixth window
+/// plane with its sum (12 B/voxel), and the per-workgroup counts of valid voxels, rounded up.
+/// Both masks on a 96^3 run added 21.5 B/voxel to the pool peak, the two masks' own 8 B/voxel
+/// included, so 13.5 B/voxel for the level itself; the 0.5 B/voxel above this constant is
+/// covered by the slack of the per-level figures (188 against 180.2 measured for two channels,
+/// 168 against 165.7 for one), which the plan adds for every kept level
+/// (`tests/syn_parity.rs`, `the_capacity_plan_bounds_the_pool_peak_of_a_masked_run`).
+const MASK_BYTES_PER_VOXEL: u64 = 13;
+/// A mask stays on its own grid for the whole stage, one `f32` per voxel.
+const MASK_IMAGE_BYTES_PER_VOXEL: u64 = 4;
+/// What masks add per voxel of a level when the stage has a Mattes MI channel: the fixed and the
+/// moving mask resampled on their own for it, besides the image of valid voxels of CC
+/// (`syn.rs`, `StageMasks::resolve`).
+const MATTES_MASK_BYTES_PER_VOXEL: u64 = 8;
+/// What a SyN stage after another one holds besides its own working set: the collapsed forward
+/// field of the earlier SyN stages, for the whole stage (`syn.rs`, `syn_fields`). Its inverse
+/// stays on the host until the stage ends; it is uploaded after the stage's four fields have
+/// gone back to the buffer pool, so it reuses one of their buffers instead of adding to the peak
+/// (`tests/syn_parity.rs`, `the_capacity_plan_bounds_the_pool_peak_of_two_syn_stages`). The
+/// field lies on the grid of the last level; counting it on the fixed grid over-counts when the
+/// stages end at a shrink factor above 1.
+const PRIOR_FIELD_BYTES_PER_VOXEL: u64 = 12;
 /// The share of the per-voxel figures held by the nine displacement fields of a level.
 const LEVEL_FIELD_BYTES_PER_VOXEL: u64 = 9 * 12;
 const SYN_WORKGROUP: [u64; 3] = [8, 8, 4];
+/// Voxels per workgroup of the dense Mattes histogram on small grids, and the most workgroups it
+/// uses on large ones (`wgpu_backend/mi/dense.rs`).
+const MATTES_CHUNK: u64 = 4096;
+const MATTES_MAX_GROUPS: u64 = 4096;
+/// Bytes of one 64-bit histogram of the dense Mattes metric: 1024 joint cells and 32 marginals.
+const MATTES_HISTOGRAM_BYTES: u64 = 1056 * 8;
+const MATTES_MAX_STRIPES: u64 = 64;
 const SYN_REDUCTION_GROUP: u64 = 256;
 const SYN_REDUCTION_MAX_GROUPS_X: u64 = 32768;
 
-/// Bytes the device self-test of `WgpuBackend::new` leaves idle in the buffer pool (581,040 on
-/// every adapter measured; `tests/syn_parity.rs` checks the bound). Each buffer is below
+/// Bytes the device self-test of `WgpuBackend::new` leaves idle in the buffer pool (846,096 on
+/// the adapter measured; `tests/syn_parity.rs` checks the bound). Each buffer is below
 /// [`RETAIN_FLOOR_BYTES`], so no level transition frees them.
-pub const SELFTEST_POOL_BYTES: u64 = 600 << 10;
+pub const SELFTEST_POOL_BYTES: u64 = 896 << 10;
 
 /// Environment override of the device memory budget, in mebibytes.
 pub const MEMORY_BUDGET_ENV: &str = "FASTWARP_GPU_MEMORY_BUDGET_MB";
@@ -158,7 +188,110 @@ pub struct CapacityCaps {
     pub memory_budget: u64,
 }
 
+pub fn host_available_bytes() -> Option<u64> {
+    host_available()
+}
+
+#[cfg(target_os = "linux")]
+fn host_available() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    let host = kib.checked_mul(1024)?;
+    let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    Some(
+        match cgroup_room(&groups, std::path::Path::new("/sys/fs/cgroup")) {
+            Some(room) => host.min(room),
+            None => host,
+        },
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_room(groups: &str, root: &std::path::Path) -> Option<u64> {
+    let read = |p: std::path::PathBuf| -> Option<u64> {
+        std::fs::read_to_string(p).ok()?.trim().parse().ok()
+    };
+    let mut best: Option<u64> = None;
+    for line in groups.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(_), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (base, limit, usage) = if controllers.is_empty() {
+            (root.to_path_buf(), "memory.max", "memory.current")
+        } else if controllers.split(',').any(|c| c == "memory") {
+            (
+                root.join("memory"),
+                "memory.limit_in_bytes",
+                "memory.usage_in_bytes",
+            )
+        } else {
+            continue;
+        };
+        let mut dir = base.join(path.trim_start_matches('/'));
+        loop {
+            if let (Some(max), Some(used)) = (read(dir.join(limit)), read(dir.join(usage))) {
+                let room = max.saturating_sub(used);
+                best = Some(best.map_or(room, |b| b.min(room)));
+            }
+            if dir == base || !dir.pop() {
+                break;
+            }
+        }
+    }
+    best
+}
+
+#[cfg(windows)]
+fn host_available() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0).then_some(status.avail_phys)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn host_available() -> Option<u64> {
+    None
+}
+
 impl CapacityCaps {
+    pub fn budget_is_guess(ctx: &GpuContext) -> bool {
+        let env = crate::device::env_var(MEMORY_BUDGET_ENV);
+        let set = env
+            .as_deref()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some();
+        !set && ctx.memory.is_none()
+    }
+
     pub fn from_context(ctx: &GpuContext) -> Self {
         let shares = matches!(ctx.info.device_type.as_str(), "IntegratedGpu" | "Cpu");
         Self::build(&ctx.caps, ctx.memory, shares)
@@ -217,12 +350,12 @@ pub struct CapacityPlan {
 /// Why a grid cannot fit.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CapacityError {
-    /// The largest binding (the three-plane displacement field, or a larger moving image)
-    /// exceeds `max_storage_buffer_binding_size`.
+    /// The largest binding (the three-plane displacement field, or a larger moving image or
+    /// mask) exceeds `max_storage_buffer_binding_size`.
     #[error(
         "the finest registration level {dims:?} needs a storage binding of {need} bytes \
-         (the three-plane displacement field, or the moving image when that is larger), but the \
-         device binds at most {limit} bytes per storage buffer"
+         (the three-plane displacement field, or the moving image or a mask when that is larger), \
+         but the device binds at most {limit} bytes per storage buffer"
     )]
     Binding {
         /// Grid dimensions of the finest level.
@@ -299,19 +432,50 @@ pub fn plan_capacity_pair(
     plan_capacity_syn(grid_dims, moving_dims, channels, &[1], caps)
 }
 
+/// Voxels per workgroup of the dense Mattes histogram on a grid of `voxels`: 4096, or more (a
+/// multiple of 256) so that at most 4096 workgroups and partial histograms are needed.
+pub(crate) fn mattes_chunk(voxels: u64) -> u64 {
+    voxels
+        .div_ceil(MATTES_MAX_GROUPS)
+        .div_ceil(256)
+        .saturating_mul(256)
+        .max(MATTES_CHUNK)
+}
+
+/// The largest binding of a dense Mattes pair evaluation besides the images and fields: the
+/// partial histograms of every workgroup.
+fn mattes_partials_bytes(voxels: u64) -> u64 {
+    voxels
+        .div_ceil(mattes_chunk(voxels))
+        .max(1)
+        .saturating_mul(MATTES_HISTOGRAM_BYTES)
+}
+
+/// What a dense Mattes pair evaluation acquires besides its two derivative fields: the partial
+/// histograms, the stripe sums, the two merged histograms, the two ratio tables and the range
+/// partials. Bounded by about 35 MB whatever the grid.
+fn mattes_histogram_bytes(voxels: u64) -> u64 {
+    let groups = voxels.div_ceil(mattes_chunk(voxels)).max(1);
+    let stripes = groups.div_ceil(groups.div_ceil(MATTES_MAX_STRIPES));
+    mattes_partials_bytes(voxels)
+        .saturating_add((stripes + 2).saturating_mul(MATTES_HISTOGRAM_BYTES))
+        .saturating_add(2 * 1024 * 4)
+        .saturating_add(groups.saturating_mul(16) + 16)
+}
+
 fn voxel_count(dims: [usize; 3]) -> u64 {
     dims.iter()
         .fold(1u64, |acc, d| acc.saturating_mul(*d as u64))
 }
 
-fn syn_partial_bytes(dims: [usize; 3], voxels: u64) -> u64 {
+fn syn_partial_bytes(dims: [usize; 3], voxels: u64, masked: bool) -> u64 {
     let groups = dims.iter().zip(SYN_WORKGROUP).fold(1u64, |acc, (d, w)| {
         acc.saturating_mul((*d as u64).div_ceil(w))
     });
     let items = voxels.div_ceil(SYN_REDUCTION_GROUP).max(1);
     let x = items.min(SYN_REDUCTION_MAX_GROUPS_X);
     groups
-        .saturating_mul(4 + 8 + 8)
+        .saturating_mul(4 + 8 + 8 + if masked { 4 } else { 0 })
         .saturating_add(x.saturating_mul(items.div_ceil(x)).saturating_mul(4))
 }
 
@@ -319,7 +483,8 @@ fn syn_partial_bytes(dims: [usize; 3], voxels: u64) -> u64 {
 /// grid: the finest level's working set, plus the buffers of every coarser level that the pool
 /// keeps (those below [`RETAIN_FLOOR_BYTES`], or all of a level that follows a larger one), the
 /// last field resampled from the previous level (idle until the next trim, which one channel
-/// never reaches), plus [`SELFTEST_POOL_BYTES`].
+/// never reaches), the histogram buffers of a dense Mattes evaluation, plus
+/// [`SELFTEST_POOL_BYTES`].
 pub fn plan_capacity_syn(
     grid_dims: [usize; 3],
     moving_dims: [usize; 3],
@@ -327,14 +492,52 @@ pub fn plan_capacity_syn(
     shrink_factors: &[u32],
     caps: &CapacityCaps,
 ) -> Result<CapacityPlan, CapacityError> {
+    plan_capacity_syn_masked(
+        grid_dims,
+        moving_dims,
+        channels,
+        shrink_factors,
+        &[],
+        false,
+        caps,
+    )
+}
+
+/// Like [`plan_capacity_syn`] for a SyN stage with masks: `mask_dims` holds the grid size of
+/// each mask given (the fixed mask, the moving mask, or both). Each mask stays on its own grid
+/// for the whole stage, and every level adds the image of valid voxels and the extra window
+/// plane of the masked metric, and with `mattes` (a Mattes MI channel) the two masks resampled on
+/// their own.
+pub fn plan_capacity_syn_masked(
+    grid_dims: [usize; 3],
+    moving_dims: [usize; 3],
+    channels: usize,
+    shrink_factors: &[u32],
+    mask_dims: &[[usize; 3]],
+    mattes: bool,
+    caps: &CapacityCaps,
+) -> Result<CapacityPlan, CapacityError> {
     let voxels = voxel_count(grid_dims);
     let moving_voxels = voxel_count(moving_dims);
     let channels = channels.max(1) as u64;
+    let masked = !mask_dims.is_empty();
+    let mask_bytes: Vec<u64> = mask_dims
+        .iter()
+        .map(|d| voxel_count(*d).saturating_mul(MASK_IMAGE_BYTES_PER_VOXEL))
+        .collect();
     let largest_binding_bytes = voxels
         .saturating_mul(LARGEST_BINDING_BYTES_PER_VOXEL)
-        .max(moving_voxels.saturating_mul(MOVING_IMAGE_BYTES_PER_VOXEL));
+        .max(moving_voxels.saturating_mul(MOVING_IMAGE_BYTES_PER_VOXEL))
+        .max(mask_bytes.iter().copied().max().unwrap_or(0))
+        .max(mattes_partials_bytes(voxels));
     let per_voxel = LEVEL_BYTES_PER_VOXEL_TWO_CHANNELS - LEVEL_BYTES_PER_VOXEL_PER_CHANNEL
-        + LEVEL_BYTES_PER_VOXEL_PER_CHANNEL * (channels - 1);
+        + LEVEL_BYTES_PER_VOXEL_PER_CHANNEL.saturating_mul(channels - 1)
+        + if masked { MASK_BYTES_PER_VOXEL } else { 0 }
+        + if masked && mattes {
+            MATTES_MASK_BYTES_PER_VOXEL
+        } else {
+            0
+        };
     let moving_excess = moving_voxels
         .saturating_sub(voxels)
         .saturating_mul(MOVING_IMAGE_BYTES_PER_VOXEL)
@@ -367,7 +570,7 @@ pub fn plan_capacity_syn(
             };
             level
                 .saturating_mul(kept_per_voxel)
-                .saturating_add(syn_partial_bytes(dims, level))
+                .saturating_add(syn_partial_bytes(dims, level, masked))
         })
         .fold(0u64, u64::saturating_add);
     let stale_field_bytes = coarser
@@ -381,6 +584,8 @@ pub fn plan_capacity_syn(
         .saturating_add(moving_excess)
         .saturating_add(coarser_bytes)
         .saturating_add(stale_field_bytes)
+        .saturating_add(mask_bytes.iter().fold(0u64, |a, b| a.saturating_add(*b)))
+        .saturating_add(mattes_histogram_bytes(voxels))
         .saturating_add(SELFTEST_POOL_BYTES);
     if largest_binding_bytes > caps.max_storage_buffer_binding_size {
         return Err(CapacityError::Binding {
@@ -403,6 +608,69 @@ pub fn plan_capacity_syn(
         binding_limit: caps.max_storage_buffer_binding_size,
         memory_budget: caps.memory_budget,
     })
+}
+
+/// One SyN stage for [`plan_capacity_syn_stages`]: its levels and the grid sizes of the masks it
+/// uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SynStageCapacity<'a> {
+    /// The shrink factor of each level.
+    pub shrink_factors: &'a [u32],
+    /// The grid size of each mask the stage uses (none, the fixed mask, the moving mask or both).
+    pub mask_dims: &'a [[usize; 3]],
+    /// Whether a channel of the stage uses Mattes MI.
+    pub mattes: bool,
+}
+
+/// Like [`plan_capacity_syn_masked`] for SyN stages run one after the other, as
+/// `register_stages` runs them: the backend frees its idle buffers before each stage, so each
+/// stage is planned on its own, and every stage after the first also holds the collapsed field of
+/// the earlier ones on the fixed grid (12 bytes per voxel). Returns the plan of the stage that
+/// needs the most device memory (an empty list as one stage of one full-resolution level). Pure;
+/// no device is touched.
+pub fn plan_capacity_syn_stages(
+    grid_dims: [usize; 3],
+    moving_dims: [usize; 3],
+    channels: usize,
+    stages: &[SynStageCapacity<'_>],
+    caps: &CapacityCaps,
+) -> Result<CapacityPlan, CapacityError> {
+    let Some((first, rest)) = stages.split_first() else {
+        return plan_capacity_syn(grid_dims, moving_dims, channels, &[1], caps);
+    };
+    let unbudgeted = CapacityCaps {
+        memory_budget: u64::MAX,
+        ..*caps
+    };
+    let prior = voxel_count(grid_dims).saturating_mul(PRIOR_FIELD_BYTES_PER_VOXEL);
+    let stage_plan = |stage: &SynStageCapacity<'_>| {
+        plan_capacity_syn_masked(
+            grid_dims,
+            moving_dims,
+            channels,
+            stage.shrink_factors,
+            stage.mask_dims,
+            stage.mattes,
+            &unbudgeted,
+        )
+    };
+    let mut plan = stage_plan(first)?;
+    for stage in rest {
+        let mut later = stage_plan(stage)?;
+        later.level_total_bytes = later.level_total_bytes.saturating_add(prior);
+        if later.level_total_bytes > plan.level_total_bytes {
+            plan = later;
+        }
+    }
+    plan.memory_budget = caps.memory_budget;
+    if plan.level_total_bytes > caps.memory_budget {
+        return Err(CapacityError::Memory {
+            dims: grid_dims,
+            need: plan.level_total_bytes,
+            budget: caps.memory_budget,
+        });
+    }
+    Ok(plan)
 }
 
 /// Bytes of the record of one Mattes MI sample (`wgpu_backend/mi.rs`).
@@ -496,6 +764,44 @@ pub fn plan_capacity_linear(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+mod cgroup_tests {
+    use super::cgroup_room;
+    use std::fs;
+    use std::path::Path;
+
+    fn put(dir: &Path, name: &str, value: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(name), value).unwrap();
+    }
+
+    #[test]
+    fn the_smallest_room_of_the_cgroup_and_its_parents_counts() {
+        let root = std::env::temp_dir().join(format!("fw-cgroup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let job = root.join("slurm/job_1");
+        let step = job.join("step_0");
+        put(&root.join("slurm"), "memory.max", "max");
+        put(&root.join("slurm"), "memory.current", "100");
+        put(&job, "memory.max", "8000");
+        put(&job, "memory.current", "3000");
+        put(&step, "memory.max", "max");
+        put(&step, "memory.current", "2000");
+        assert_eq!(cgroup_room("0::/slurm/job_1/step_0\n", &root), Some(5000));
+        let v1 = root.join("memory/job_2");
+        put(&v1, "memory.limit_in_bytes", "4000");
+        put(&v1, "memory.usage_in_bytes", "1500");
+        assert_eq!(
+            cgroup_room("5:cpu,cpuacct:/job_2\n4:memory:/job_2\n", &root),
+            Some(2500)
+        );
+        assert_eq!(cgroup_room("0::/elsewhere\n", &root), None);
+        assert_eq!(cgroup_room("", &root), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use fastwarp_reg::linear::LinearRecipe;
@@ -535,6 +841,83 @@ mod tests {
     }
 
     #[test]
+    fn several_syn_stages_are_planned_one_by_one_with_the_earlier_field() {
+        let dims = [96, 96, 96];
+        let n = 96u64 * 96 * 96;
+        let caps = arc();
+        let full: &[u32] = &[4, 2, 1];
+        let fine: &[u32] = &[1];
+        let mask = [[64, 64, 64]];
+        let stage = |shrink_factors, mask_dims| SynStageCapacity {
+            shrink_factors,
+            mask_dims,
+            mattes: false,
+        };
+        let one = plan_capacity_syn_masked(dims, dims, 2, full, &[], false, &caps).unwrap();
+        let alone =
+            plan_capacity_syn_stages(dims, dims, 2, &[stage(full, &[][..])], &caps).unwrap();
+        assert_eq!(alone, one);
+        let twice = plan_capacity_syn_stages(
+            dims,
+            dims,
+            2,
+            &[stage(full, &[][..]), stage(full, &[][..])],
+            &caps,
+        )
+        .unwrap();
+        assert_eq!(twice.level_total_bytes, one.level_total_bytes + 12 * n);
+        let masked_second = plan_capacity_syn_stages(
+            dims,
+            dims,
+            2,
+            &[stage(full, &[][..]), stage(fine, &mask[..])],
+            &caps,
+        )
+        .unwrap();
+        let fine_masked =
+            plan_capacity_syn_masked(dims, dims, 2, fine, &mask, false, &caps).unwrap();
+        assert_eq!(
+            masked_second.level_total_bytes,
+            (fine_masked.level_total_bytes + 12 * n).max(one.level_total_bytes)
+        );
+        let masked_first = plan_capacity_syn_stages(
+            dims,
+            dims,
+            2,
+            &[stage(full, &mask[..]), stage(fine, &[][..])],
+            &caps,
+        )
+        .unwrap();
+        let full_masked =
+            plan_capacity_syn_masked(dims, dims, 2, full, &mask, false, &caps).unwrap();
+        assert!(masked_first.level_total_bytes >= full_masked.level_total_bytes);
+        let tight = CapacityCaps {
+            memory_budget: twice.level_total_bytes - 1,
+            ..caps
+        };
+        assert!(plan_capacity_syn_masked(dims, dims, 2, full, &[], false, &tight).is_ok());
+        match plan_capacity_syn_stages(
+            dims,
+            dims,
+            2,
+            &[stage(full, &[][..]), stage(full, &[][..])],
+            &tight,
+        ) {
+            Err(CapacityError::Memory { need, budget, .. }) => {
+                assert_eq!(
+                    (need, budget),
+                    (twice.level_total_bytes, tight.memory_budget)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            plan_capacity_syn_stages(dims, dims, 2, &[], &caps).unwrap(),
+            plan_capacity_pair(dims, dims, 2, &caps).unwrap()
+        );
+    }
+
+    #[test]
     fn budget_defaults_to_the_capped_buffer_proxy_minus_the_reserve_and_the_env_overrides_it() {
         std::env::remove_var("DBSLOC_GPU_MEMORY_BUDGET_MB");
         std::env::remove_var(MEMORY_BUDGET_ENV);
@@ -557,6 +940,42 @@ mod tests {
             caps.max_storage_buffer_binding_size
         );
         std::env::remove_var(MEMORY_BUDGET_ENV);
+    }
+
+    #[test]
+    fn the_planner_follows_the_webgpu_default_limits() {
+        let limits = wgpu::Limits::default();
+        let granted = GpuCaps::from_limits(&limits);
+        assert_eq!(
+            granted.max_storage_buffer_binding_size,
+            limits.max_storage_buffer_binding_size
+        );
+        assert_eq!(granted.max_buffer_size, limits.max_buffer_size);
+        let cohort = [193, 229, 193];
+        let derived = CapacityCaps {
+            max_storage_buffer_binding_size: granted.max_storage_buffer_binding_size,
+            memory_budget: 0,
+        };
+        match plan_capacity(cohort, 1, &derived) {
+            Err(CapacityError::Memory {
+                budget: 0, need, ..
+            }) => assert!(need > 0),
+            other => panic!("expected a memory refusal at budget 0, got {other:?}"),
+        }
+        let budgeted = CapacityCaps {
+            memory_budget: 8 * GIB,
+            ..derived
+        };
+        let plan = plan_capacity(cohort, 1, &budgeted).unwrap();
+        assert!(plan.largest_binding_bytes <= limits.max_storage_buffer_binding_size);
+        assert_eq!(plan.binding_limit, limits.max_storage_buffer_binding_size);
+        match plan_capacity([256, 256, 256], 1, &budgeted) {
+            Err(CapacityError::Binding { limit, need, .. }) => {
+                assert_eq!(limit, limits.max_storage_buffer_binding_size);
+                assert!(need > limit);
+            }
+            other => panic!("expected a binding refusal, got {other:?}"),
+        }
     }
 
     fn vulkan(bytes: u64) -> Option<DeviceMemory> {
@@ -738,13 +1157,13 @@ mod tests {
         assert!(plan.largest_binding_bytes < GIB, "{plan:?}");
         assert_eq!(
             plan.level_total_bytes,
-            197 * 233 * 189 * 188 + SELFTEST_POOL_BYTES
+            197 * 233 * 189 * 188 + mattes_histogram_bytes(197 * 233 * 189) + SELFTEST_POOL_BYTES
         );
         assert!(plan.level_total_bytes < 17 * GIB, "{plan:?}");
         let one = plan_capacity([197, 233, 189], 1, &arc()).expect("one channel must fit");
         assert_eq!(
             one.level_total_bytes,
-            197 * 233 * 189 * 168 + SELFTEST_POOL_BYTES
+            197 * 233 * 189 * 168 + mattes_histogram_bytes(197 * 233 * 189) + SELFTEST_POOL_BYTES
         );
     }
 
@@ -758,12 +1177,14 @@ mod tests {
             (plan_capacity([10, 10, 10], channels, &caps)
                 .unwrap()
                 .level_total_bytes
+                - mattes_histogram_bytes(1000)
                 - SELFTEST_POOL_BYTES)
                 / 1000
         };
         assert_eq!(per_voxel(1), 168);
         assert_eq!(per_voxel(2), 188);
         assert_eq!(per_voxel(3), 208);
+        assert_eq!(per_voxel(4), 228);
         assert_eq!(per_voxel(0), 168);
     }
 
@@ -774,7 +1195,7 @@ mod tests {
         assert!(plan.largest_binding_bytes < GIB, "{plan:?}");
         assert_eq!(
             plan.level_total_bytes,
-            394 * 466 * 378 * 188 + SELFTEST_POOL_BYTES
+            394 * 466 * 378 * 188 + mattes_histogram_bytes(394 * 466 * 378) + SELFTEST_POOL_BYTES
         );
         assert!(plan.level_total_bytes < 17 * GIB, "{plan:?}");
     }
@@ -826,7 +1247,7 @@ mod tests {
 
     #[test]
     fn a_moving_grid_of_the_fixed_size_or_smaller_plans_like_the_fixed_grid_alone() {
-        for channels in [1, 2] {
+        for channels in [1, 2, 3, 4] {
             let alone = plan_capacity([197, 233, 189], channels, &arc()).unwrap();
             let same =
                 plan_capacity_pair([197, 233, 189], [197, 233, 189], channels, &arc()).unwrap();
@@ -841,7 +1262,7 @@ mod tests {
     fn a_larger_moving_grid_adds_its_excess_image_bytes_for_every_channel() {
         let fixed = 10 * 10 * 10;
         let moving = 20 * 20 * 20;
-        for channels in [1u64, 2] {
+        for channels in [1u64, 2, 3, 4] {
             let plan =
                 plan_capacity_pair([10, 10, 10], [20, 20, 20], channels as usize, &unlimited())
                     .unwrap();
@@ -979,7 +1400,7 @@ mod tests {
 
     #[test]
     fn a_single_full_resolution_level_plans_like_the_pair() {
-        for channels in [1, 2] {
+        for channels in [1, 2, 3, 4] {
             let pair = plan_capacity_pair([48; 3], [60; 3], channels, &unlimited()).unwrap();
             let syn = plan_capacity_syn([48; 3], [60; 3], channels, &[1], &unlimited()).unwrap();
             assert_eq!(syn, pair);
@@ -994,11 +1415,14 @@ mod tests {
 
     #[test]
     fn a_coarse_level_below_the_retain_floor_is_kept_whole() {
-        let partials = syn_partial_bytes([24; 3], 24u64.pow(3));
+        let partials = syn_partial_bytes([24; 3], 24u64.pow(3), false);
         assert_eq!(partials, 3 * 3 * 6 * 20 + 54 * 4);
         assert_eq!(
             syn_total([48; 3], 1, &[2, 1]),
-            (48u64.pow(3) + 24u64.pow(3)) * 168 + partials + SELFTEST_POOL_BYTES
+            (48u64.pow(3) + 24u64.pow(3)) * 168
+                + partials
+                + mattes_histogram_bytes(48u64.pow(3))
+                + SELFTEST_POOL_BYTES
         );
         assert_eq!(
             syn_total([48; 3], 2, &[2, 1]) - syn_total([48; 3], 2, &[1]),
@@ -1016,17 +1440,17 @@ mod tests {
         assert!(images_only * 4 < RETAIN_FLOOR_BYTES && images_only * 12 >= RETAIN_FLOOR_BYTES);
         assert_eq!(
             syn_total([100; 3], 1, &[2, 1]) - syn_total([100; 3], 1, &[1]),
-            images_only * 60 + syn_partial_bytes([50; 3], images_only) + images_only * 12
+            images_only * 60 + syn_partial_bytes([50; 3], images_only, false) + images_only * 12
         );
         let above = 128u64.pow(3);
         assert_eq!(
             syn_total([256; 3], 2, &[2, 1]) - syn_total([256; 3], 2, &[1]),
-            syn_partial_bytes([128; 3], above) + above * 12
+            syn_partial_bytes([128; 3], above, false) + above * 12
         );
         let small = 24u64.pow(3);
         assert_eq!(
             syn_total([48; 3], 1, &[2, 1]) - syn_total([48; 3], 1, &[1]),
-            small * 168 + syn_partial_bytes([24; 3], small)
+            small * 168 + syn_partial_bytes([24; 3], small, false)
         );
     }
 
@@ -1041,7 +1465,7 @@ mod tests {
             .to_string();
         assert_eq!(
             text,
-            "the SyN stage on the registration grid [197, 233, 189] needs 1658214780 bytes of device \
+            "the SyN stage on the registration grid [197, 233, 189] needs 1677001964 bytes of device \
              memory, but the budget is 1073741824 bytes"
         );
     }
@@ -1051,7 +1475,7 @@ mod tests {
         let f4 = 64u64.pow(3);
         assert_eq!(
             syn_total([256; 3], 1, &[4, 2, 1]) - syn_total([256; 3], 1, &[2, 1]),
-            syn_partial_bytes([64; 3], f4)
+            syn_partial_bytes([64; 3], f4, false)
         );
     }
 
@@ -1060,7 +1484,7 @@ mod tests {
         let level = 128u64.pow(3);
         assert_eq!(
             syn_total([256; 3], 1, &[1, 2]) - syn_total([256; 3], 1, &[1]),
-            level * 168 + syn_partial_bytes([128; 3], level)
+            level * 168 + syn_partial_bytes([128; 3], level, false)
         );
         assert_eq!(
             syn_total([256; 3], 1, &[4, 2, 4, 1]) - syn_total([256; 3], 1, &[4, 2, 1]),
@@ -1070,11 +1494,38 @@ mod tests {
 
     #[test]
     fn the_cohort_pyramid_adds_little_to_a_large_grid() {
-        for channels in [1, 2] {
+        for channels in [1, 2, 3, 4] {
             let single = syn_total([197, 233, 189], channels, &[1]);
             let cohort = syn_total([197, 233, 189], channels, &[8, 4, 2, 1]);
             assert!(cohort > single);
             assert!(cohort - single < single / 50, "{cohort} vs {single}");
         }
+    }
+
+    #[test]
+    fn the_dense_mattes_histogram_stays_bounded_on_large_grids() {
+        assert_eq!(mattes_chunk(1000), 4096);
+        assert_eq!(mattes_chunk(4096 * 4096), 4096);
+        assert_eq!(mattes_chunk(4096 * 4096 + 1), 4352);
+        for n in [1u64, 1 << 20, 256 * 256 * 256, 512 * 512 * 512, 1 << 32] {
+            let groups = n.div_ceil(mattes_chunk(n));
+            assert!(groups <= MATTES_MAX_GROUPS, "{n}: {groups}");
+            assert!(mattes_partials_bytes(n) <= 128 << 20, "{n}");
+            assert!(mattes_histogram_bytes(n) < 40_000_000, "{n}");
+        }
+    }
+
+    #[test]
+    fn masks_with_a_mattes_channel_add_the_two_resampled_masks() {
+        let dims = [64; 3];
+        let n = 64u64.pow(3);
+        let mask = [[64; 3], [64; 3]];
+        let caps = arc();
+        let cc = plan_capacity_syn_masked(dims, dims, 2, &[1], &mask, false, &caps).unwrap();
+        let mi = plan_capacity_syn_masked(dims, dims, 2, &[1], &mask, true, &caps).unwrap();
+        assert_eq!(mi.level_total_bytes - cc.level_total_bytes, n * 8);
+        let open = plan_capacity_syn_masked(dims, dims, 2, &[1], &[], true, &caps).unwrap();
+        let open_cc = plan_capacity_syn_masked(dims, dims, 2, &[1], &[], false, &caps).unwrap();
+        assert_eq!(open, open_cc);
     }
 }

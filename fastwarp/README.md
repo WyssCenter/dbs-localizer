@@ -6,19 +6,27 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/WyssCenter/fastwarp/blob/main/LICENSE)
 [![Documentation](https://readthedocs.org/projects/fastwarp/badge/?version=latest)](https://fastwarp.readthedocs.io)
 
-FastWarp registers 3-D images on the GPU. It runs the rigid, affine and SyN registration of
+FastWarp registers 3D images on the GPU. It runs the rigid, affine and SyN registration of
 [ANTs](https://github.com/ANTsX/ANTs) on a graphics card and writes the same transform files as
 ANTs, so the rest of an ANTs-based pipeline can stay as it is. It is meant for people who build
 or run neuroimaging pipelines, for example to normalize brain MRI onto a template.
 
-- A full normalization (centre of mass, Rigid, Affine, SyN) in one call, with one or two
+- A full normalization (centre of mass, Rigid, Affine, SyN) in one call, with one or more
   channels such as T1w + T2w.
 - Rigid and affine fits of one image pair, several in a row on images prepared once.
 - Resampling and field composition like `antsApplyTransforms`, on the CPU.
+- Joint label fusion like `antsJointFusion`, on the CPU.
 - A command line, `fastwarp`, for the same steps on NIfTI files.
 - Runs on Vulkan (Linux, Windows), Metal (macOS) and DirectX 12 (Windows) through
   [wgpu](https://wgpu.rs). Before a normalization starts, it checks that a GPU is present and
   has enough memory, so a pipeline can fall back to ANTs.
+- Without a GPU, an opt-in CPU engine (`engine="cpu"`, `--engine cpu`) runs the same
+  registration, much more slowly, with results that agree with the GPU's within tolerance.
+- Also runs in a web browser through WebGPU:
+  [try it](https://fastwarp.readthedocs.io/latest/browser.html) on your own GPU, without
+  installing anything or uploading images.
+
+FastWarp is the registration engine of [Wyss DBS Localizer](https://github.com/WyssCenter/dbs-localizer), a tool for localizing deep brain stimulation electrodes, and also works on its own.
 
 **Documentation: <https://fastwarp.readthedocs.io>**
 

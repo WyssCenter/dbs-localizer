@@ -24,16 +24,21 @@
 //! * `init`, `optimizer`, `linear`: centre-of-mass initialisation, parameter scales and ITK's
 //!   conjugate-gradient line-search optimiser, and the `Rigid` / `Affine` Mattes MI stages over a
 //!   metric engine (CPU reference here, GPU in `fastwarp-gpu`).
+//!
+//! * `jlf`: joint label fusion as `antsJointFusion` computes it, on the CPU.
 
 pub mod apply;
 pub mod backend;
 pub mod convergence;
 pub mod cpu;
 pub mod error;
+mod exec;
 pub mod field_ops;
+mod fs_write;
 pub mod grid;
 pub mod init;
 pub mod interp;
+pub mod jlf;
 pub mod linalg;
 pub mod linear;
 pub mod mask;

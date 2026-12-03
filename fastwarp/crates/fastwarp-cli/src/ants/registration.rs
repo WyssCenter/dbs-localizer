@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use fastwarp_reg::linear::LinearKind;
 use fastwarp_reg::pyramid::SigmaUnits;
+use fastwarp_reg::recipe::{SynMetric, COHORT_CC_RADIUS, DEFAULT_MI_BINS};
 use fastwarp_reg::transform::ants_io::{
     with_suffix, AFFINE_SUFFIX, COMPOSITE_SUFFIX, INVERSE_COMPOSITE_SUFFIX,
 };
@@ -18,7 +19,7 @@ use super::{
     unsupported, version_text, Opt, OptSpec, Refusal, Takes,
 };
 use crate::post::Interp;
-use crate::recipe::{kind_name, units_name, GPU_CC_RADIUS_MAX, GPU_MI_BINS};
+use crate::recipe::{kind_name, units_name, GPU_CC_RADIUS_MAX, GPU_MI_BINS, GPU_SYN_MI_BINS};
 
 const PROGRAM: &str = "antsRegistration";
 
@@ -105,13 +106,18 @@ pub struct LinearStageSpec {
     pub fixed_mask: Option<PathBuf>,
 }
 
-/// A `SyN[step,ufv,tfv]` stage with one or two `CC` metrics (channels).
+/// A `SyN[step,ufv,tfv]` stage with one or more `CC` or dense `MI` metrics (channels).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SynStageSpec {
     pub gradient_step: f64,
     pub update_field_variance: f64,
     pub total_field_variance: f64,
+    /// The radius of the CC channels (4, unused, without one).
     pub cc_radius: usize,
+    /// The histogram bins of the MI channels (32, unused, without one).
+    pub mi_bins: usize,
+    /// The metric of each channel.
+    pub channel_metrics: Vec<SynMetric>,
     pub channel_weights: Vec<f64>,
     pub iterations: Vec<u32>,
     pub convergence_threshold: f64,
@@ -119,6 +125,10 @@ pub struct SynStageSpec {
     pub shrink_factors: Vec<u32>,
     pub smoothing_sigmas: Vec<f64>,
     pub sigma_units: SigmaUnits,
+    /// The fixed-image mask of this stage (`--masks [fixed,...]`).
+    pub fixed_mask: Option<PathBuf>,
+    /// The moving-image mask of this stage (`--masks [...,moving]`).
+    pub moving_mask: Option<PathBuf>,
 }
 
 /// One stage, in command-line order.
@@ -131,13 +141,13 @@ pub enum StageSpec {
 /// An `antsRegistration` call FastWarp runs: the images, the start, the stages and the outputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RegistrationPlan {
-    /// Fixed image of each channel (the first metric of the SyN stage first; a linear-only run
-    /// has one channel).
+    /// Fixed image of each channel (the metrics of the first SyN stage, in order; a linear-only
+    /// run has one channel).
     pub fixed: Vec<PathBuf>,
     /// Moving image of each channel.
     pub moving: Vec<PathBuf>,
     pub initial: InitialArg,
-    /// The linear stages, then at most one SyN stage.
+    /// The linear stages, then the SyN stages.
     pub stages: Vec<StageSpec>,
     /// `--winsorize-image-intensities [lower,upper]`; `None`: ANTs' plain rescale to [0, 1].
     pub winsorize: Option<(f64, f64)>,
@@ -161,7 +171,7 @@ pub struct RegistrationPlan {
 }
 
 impl RegistrationPlan {
-    /// Number of channels (1, or 2 with two SyN metrics).
+    /// Number of channels (1, or as many as each SyN stage has metrics).
     pub fn channels(&self) -> usize {
         self.fixed.len()
     }
@@ -174,12 +184,17 @@ impl RegistrationPlan {
         })
     }
 
-    /// The SyN stage, if any.
-    pub fn syn_stage(&self) -> Option<&SynStageSpec> {
-        self.stages.iter().find_map(|s| match s {
+    /// The SyN stages, in order.
+    pub fn syn_stages(&self) -> impl Iterator<Item = &SynStageSpec> {
+        self.stages.iter().filter_map(|s| match s {
             StageSpec::Syn(s) => Some(s),
             StageSpec::Linear(_) => None,
         })
+    }
+
+    /// The first SyN stage, if any.
+    pub fn syn_stage(&self) -> Option<&SynStageSpec> {
+        self.syn_stages().next()
     }
 
     /// Whether ANTs writes `0GenericAffine.mat`: with an initial transform or a linear stage.
@@ -221,7 +236,7 @@ impl RegistrationPlan {
     }
 
     /// The recipe (stage-list form, `fastwarp register --recipe`) of the call. A start from a
-    /// file is given as `{"path": ..., "invert": ...}`; fixed masks are not part of a recipe
+    /// file is given as `{"path": ..., "invert": ...}`; masks are not part of a recipe
     /// (see [`RegistrationPlan::to_json`]). Without `--random-seed` the stages keep the default
     /// seed.
     pub fn recipe_json(&self) -> Value {
@@ -260,6 +275,8 @@ impl RegistrationPlan {
                     "update_field_variance": s.update_field_variance,
                     "total_field_variance": s.total_field_variance,
                     "cc_radius": s.cc_radius,
+                    "mi_bins": s.mi_bins,
+                    "channel_metrics": s.channel_metrics.iter().map(|m| m.name()).collect::<Vec<_>>(),
                     "channel_weights": s.channel_weights,
                     "iterations": s.iterations,
                     "convergence_threshold": s.convergence_threshold,
@@ -296,6 +313,10 @@ impl RegistrationPlan {
                 .linear_stages()
                 .map(|l| l.fixed_mask.as_deref().map(text))
                 .collect::<Vec<_>>(),
+            "syn_masks": self.syn_stages().map(|s| json!({
+                "fixed": s.fixed_mask.as_deref().map(text),
+                "moving": s.moving_mask.as_deref().map(text),
+            })).collect::<Vec<_>>(),
             "prefix": text(&self.prefix),
             "warped": self.warped.as_deref().map(text),
             "inverse_warped": self.inverse_warped.as_deref().map(text),
@@ -323,11 +344,13 @@ refused with exit status 2 before any work. See docs/cli.md.
 Supported:
   -d 3   -o PREFIX | [PREFIX,warped.nii.gz,inverseWarped.nii.gz]
   -r [fixed,moving,1] | Identity | file.mat | [file.mat,1]
-  stages, any number of Rigid / Affine, then at most one SyN:
+  stages, any number of Rigid / Affine, then any number of SyN (same metric images, same last -f):
     -t Rigid[step] | Affine[step]   -m MI[fixed,moving,w,32,Regular,percentage]
-    -t SyN[step,ufv,tfv]            -m CC[fixed,moving,w,radius 1..8] (one or two)
+    -t SyN[step,ufv,tfv]            -m CC[fixed,moving,w,radius 1..8] | MI[fixed,moving,w,bins 5..32]
+                                    (one or more, dense sampling)
     -c [MxN,threshold,window]  -f MxN  -s MxN[vox|mm]
-  -x [fixedMask,NULL] (Rigid / Affine stages)   -w [lower,upper]   -u 0
+  -x [fixedMask,movingMask] (moving mask: SyN stages only; across the SyN stages one fixed and
+     one moving mask file, or NULL)   -w [lower,upper]   -u 0
   -a 0|1   -z 1   -i 0   -n Linear|NearestNeighbor|LanczosWindowedSinc
   --float 0|1   --random-seed N   -v 0|1   --version   -h, --help
 ",
@@ -522,12 +545,11 @@ fn parse_metric(o: &Opt) -> Result<MetricArg, Refusal> {
     let kind = match name.to_ascii_lowercase().as_str() {
         "mi" | "mattes" => MetricKind::Mi,
         "cc" => MetricKind::Cc,
-        "meansquares" | "demons" | "gc" => {
-            return unsupported(
-                format!("metric {name}"),
-                "FastWarp uses MI (Mattes) in Rigid and Affine stages and CC in the SyN stage.",
-            )
-        }
+        "meansquares" | "demons" | "gc" => return unsupported(
+            format!("metric {name}"),
+            "FastWarp uses MI (Mattes) in Rigid and Affine stages and CC or MI (Mattes) in SyN \
+                 stages.",
+        ),
         "icp" | "pse" | "jhct" | "igdm" => {
             return unsupported(
                 format!("metric {name}"),
@@ -743,25 +765,24 @@ fn check_linear_metrics(
 
 fn check_syn_metrics(k: usize, metrics: &[MetricArg]) -> Result<(), Refusal> {
     for m in metrics {
-        if m.kind == MetricKind::Mi {
-            return unsupported(
-                format!("metric {} in a SyN stage", m.name),
-                "FastWarp's SyN stage uses CC.",
-            );
-        }
-    }
-    if metrics.len() > 2 {
-        return unsupported(
-            format!("stage {k}: {} metrics in the SyN stage", metrics.len()),
-            "FastWarp's SyN stage takes one or two CC metrics (channels).",
-        );
-    }
-    for m in metrics {
-        if m.param == 0 || m.param as usize > GPU_CC_RADIUS_MAX {
-            return unsupported(
-                format!("metric CC with radius {}", m.param),
-                format!("the GPU kernels support radius 1 to {GPU_CC_RADIUS_MAX}."),
-            );
+        match m.kind {
+            MetricKind::Cc if m.param == 0 || m.param as usize > GPU_CC_RADIUS_MAX => {
+                return unsupported(
+                    format!("metric {} with radius {}", m.name, m.param),
+                    format!("the GPU kernels support radius 1 to {GPU_CC_RADIUS_MAX}."),
+                );
+            }
+            MetricKind::Mi if !GPU_SYN_MI_BINS.contains(&(m.param as usize)) => {
+                return unsupported(
+                    format!("metric {} with {} bins in a SyN stage", m.name, m.param),
+                    format!(
+                        "the GPU kernels support {} to {} histogram bins.",
+                        GPU_SYN_MI_BINS.start(),
+                        GPU_SYN_MI_BINS.end()
+                    ),
+                );
+            }
+            _ => {}
         }
         let strategy = match m.strategy {
             Strategy::Dense => continue,
@@ -769,16 +790,24 @@ fn check_syn_metrics(k: usize, metrics: &[MetricArg]) -> Result<(), Refusal> {
             Strategy::Random => "Random",
         };
         return unsupported(
-            format!("metric CC with {strategy} sampling"),
-            "FastWarp's CC is dense; leave the sampling strategy out or give None.",
+            format!("metric {} with {strategy} sampling in a SyN stage", m.name),
+            "FastWarp's SyN metrics are dense; leave the sampling strategy out or give None.",
         );
     }
-    if let [a, b] = metrics {
-        if a.param != b.param {
-            return unsupported(
-                format!("stage {k}: CC radii {} and {}", a.param, b.param),
-                "FastWarp's SyN stage uses one radius for both channels.",
-            );
+    for kind in [MetricKind::Cc, MetricKind::Mi] {
+        let mut same = metrics.iter().filter(|m| m.kind == kind);
+        if let Some(first) = same.next() {
+            if let Some(other) = same.find(|m| m.param != first.param) {
+                let (what, unit) = if kind == MetricKind::Cc {
+                    ("CC radii", "one radius for all CC channels")
+                } else {
+                    ("MI bins", "one number of bins for all MI channels")
+                };
+                return unsupported(
+                    format!("stage {k}: {what} {} and {}", first.param, other.param),
+                    format!("FastWarp's SyN stage uses {unit}."),
+                );
+            }
         }
     }
     Ok(())
@@ -804,7 +833,9 @@ fn is_null(text: &str) -> bool {
     )
 }
 
-fn parse_masks(opts: &[Opt], stages: usize) -> Result<Vec<Option<PathBuf>>, Refusal> {
+type StageMasks = (Option<PathBuf>, Option<PathBuf>);
+
+fn parse_masks(opts: &[Opt], stages: usize) -> Result<Vec<StageMasks>, Refusal> {
     let mut masks = Vec::new();
     for o in opts.iter().filter(|o| o.key == "--masks") {
         let v = o.value()?;
@@ -823,23 +854,18 @@ fn parse_masks(opts: &[Opt], stages: usize) -> Result<Vec<Option<PathBuf>>, Refu
         } else {
             (v.to_string(), String::new())
         };
-        if !is_null(&moving) {
-            return unsupported(
-                "a moving-image mask in --masks",
-                "FastWarp has no moving-image mask.",
-            );
-        }
-        let fixed = if is_null(&fixed) {
-            None
-        } else {
-            let p = PathBuf::from(fixed);
+        let image = |name: String| -> Result<Option<PathBuf>, Refusal> {
+            if is_null(&name) {
+                return Ok(None);
+            }
+            let p = PathBuf::from(name);
             check_image_name(&p)?;
-            Some(p)
+            Ok(Some(p))
         };
-        masks.push(fixed);
+        masks.push((image(fixed)?, image(moving)?));
     }
     match masks.len() {
-        0 => Ok(vec![None; stages]),
+        0 => Ok(vec![(None, None); stages]),
         1 => Ok(vec![masks[0].clone(); stages]),
         n if n == stages => Ok(masks),
         n => refuse(format!(
@@ -944,7 +970,7 @@ fn check_flag_value(o: Option<&Opt>, ok: u32, why: &str) -> Result<(), Refusal> 
 ///
 /// Checked later, when the files are read (`fastwarp ants-registration` exits 3 for a file that
 /// cannot be read, 2 for the rest, all before the GPU is opened): that the images and masks exist
-/// and are 3-D NIfTI, that the fixed images of two SyN channels share one grid, that a `-r` file
+/// and are 3D NIfTI, that the fixed images of two SyN channels share one grid, that a `-r` file
 /// holds one invertible affine (not a displacement field or a composite of several transforms),
 /// that the output folders exist. The GPU capacity check follows (exit 5).
 pub fn parse_registration<S: AsRef<str>>(args: &[S]) -> Result<RegistrationCall, Refusal> {
@@ -1113,11 +1139,11 @@ pub fn parse_registration<S: AsRef<str>>(args: &[S]) -> Result<RegistrationCall,
     let kinds: Vec<TransformKind> = parsed.iter().map(|p| p.transform.kind).collect();
     let syn_at = kinds.iter().position(|k| *k == TransformKind::Syn);
     if let Some(at) = syn_at {
-        if at + 1 != kinds.len() {
+        if kinds[at..].iter().any(|k| *k != TransformKind::Syn) {
             let order: Vec<&str> = kinds.iter().map(|k| k.name()).collect();
             return unsupported(
                 format!("stage order {}", order.join(", ")),
-                "FastWarp runs the linear stages first and at most one SyN stage, last.",
+                "FastWarp runs the linear stages first, then the SyN stages.",
             );
         }
     }
@@ -1133,6 +1159,35 @@ pub fn parse_registration<S: AsRef<str>>(args: &[S]) -> Result<RegistrationCall,
         "the first stage"
     };
     for (i, p) in parsed.iter().enumerate() {
+        let same_channels = p.metrics.len() == fixed.len()
+            && p.metrics
+                .iter()
+                .zip(fixed.iter().zip(&moving))
+                .all(|(m, (f, v))| same_path(&m.fixed, f) && same_path(&m.moving, v));
+        if p.transform.kind == TransformKind::Syn && !same_channels {
+            let images: Vec<String> = p
+                .metrics
+                .iter()
+                .map(|m| format!("{}, {}", m.fixed.display(), m.moving.display()))
+                .collect();
+            let first: Vec<String> = fixed
+                .iter()
+                .zip(&moving)
+                .map(|(f, m)| format!("{}, {}", f.display(), m.display()))
+                .collect();
+            return unsupported(
+                format!(
+                    "stage {} with the metric images {}",
+                    i + 1,
+                    images.join("; ")
+                ),
+                format!(
+                    "FastWarp's SyN stages register the same channels, the images of the first \
+                     SyN stage's metrics in the same order ({}).",
+                    first.join("; ")
+                ),
+            );
+        }
         let m = &p.metrics[0];
         if p.transform.kind != TransformKind::Syn
             && !(same_path(&m.fixed, &fixed[0]) && same_path(&m.moving, &moving[0]))
@@ -1184,22 +1239,33 @@ pub fn parse_registration<S: AsRef<str>>(args: &[S]) -> Result<RegistrationCall,
 
     let masks = parse_masks(&opts, parsed.len())?;
     let mut stages = Vec::with_capacity(parsed.len());
-    for (p, mask) in parsed.into_iter().zip(masks) {
+    for (p, (fixed_mask, moving_mask)) in parsed.into_iter().zip(masks) {
         let s = p.schedule;
         match p.transform.kind {
             TransformKind::Syn => {
-                if mask.is_some() {
-                    return unsupported(
-                        "a fixed-image mask on the SyN stage (--masks)",
-                        "FastWarp's SyN stage has no mask; give NULL for that stage.",
-                    );
-                }
                 let t = &p.transform.params;
                 stages.push(StageSpec::Syn(SynStageSpec {
                     gradient_step: t[0],
                     update_field_variance: t.get(1).copied().unwrap_or(3.0),
                     total_field_variance: t.get(2).copied().unwrap_or(0.0),
-                    cc_radius: p.metrics[0].param as usize,
+                    cc_radius: p
+                        .metrics
+                        .iter()
+                        .find(|m| m.kind == MetricKind::Cc)
+                        .map_or(COHORT_CC_RADIUS, |m| m.param as usize),
+                    mi_bins: p
+                        .metrics
+                        .iter()
+                        .find(|m| m.kind == MetricKind::Mi)
+                        .map_or(DEFAULT_MI_BINS, |m| m.param as usize),
+                    channel_metrics: p
+                        .metrics
+                        .iter()
+                        .map(|m| match m.kind {
+                            MetricKind::Cc => SynMetric::Cc,
+                            MetricKind::Mi => SynMetric::Mattes,
+                        })
+                        .collect(),
                     channel_weights: p.metrics.iter().map(|m| m.weight).collect(),
                     iterations: s.iterations,
                     convergence_threshold: s.threshold,
@@ -1207,9 +1273,23 @@ pub fn parse_registration<S: AsRef<str>>(args: &[S]) -> Result<RegistrationCall,
                     shrink_factors: s.shrink,
                     smoothing_sigmas: s.sigmas,
                     sigma_units: s.units,
+                    fixed_mask,
+                    moving_mask,
                 }));
             }
             kind => {
+                if moving_mask.is_some() {
+                    let name = if kind == TransformKind::Rigid {
+                        "Rigid"
+                    } else {
+                        "Affine"
+                    };
+                    return unsupported(
+                        format!("a moving-image mask on the {name} stage (--masks)"),
+                        "FastWarp applies a moving-image mask to SyN stages only; give NULL as \
+                         the moving mask of that stage.",
+                    );
+                }
                 let m = &p.metrics[0];
                 stages.push(StageSpec::Linear(LinearStageSpec {
                     kind: if kind == TransformKind::Rigid {
@@ -1225,14 +1305,74 @@ pub fn parse_registration<S: AsRef<str>>(args: &[S]) -> Result<RegistrationCall,
                     smoothing_sigmas: s.sigmas,
                     sigma_units: s.units,
                     sampling_percentage: m.percentage.unwrap_or(1.0),
-                    fixed_mask: mask,
+                    fixed_mask,
                 }));
             }
         }
     }
-    if let Some(StageSpec::Syn(syn)) = stages.last() {
-        if syn.channel_weights.iter().sum::<f64>() <= 0.0 {
-            return refuse("the weights of the SyN metrics must not all be 0");
+    for stage in &stages {
+        if let StageSpec::Syn(syn) = stage {
+            if syn.channel_weights.iter().sum::<f64>() <= 0.0 {
+                return refuse("the weights of the SyN metrics must not all be 0");
+            }
+        }
+    }
+    let syn_at_stage: Vec<(usize, &SynStageSpec)> = stages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match s {
+            StageSpec::Syn(syn) => Some((i + 1, syn)),
+            StageSpec::Linear(_) => None,
+        })
+        .collect();
+    if let Some((first_k, first)) = syn_at_stage.first() {
+        let last = |s: &SynStageSpec| s.shrink_factors.last().copied().unwrap_or(1);
+        if let Some((k, s)) = syn_at_stage.iter().find(|(_, s)| last(s) != last(first)) {
+            return unsupported(
+                format!("stage {k} ending with shrink factor {}", last(s)),
+                format!(
+                    "FastWarp's SyN stages end with the same shrink factor, so that their fields \
+                     share one grid (stage {first_k} ends with {}).",
+                    last(first)
+                ),
+            );
+        }
+    }
+    let syn_specs: Vec<&SynStageSpec> = stages
+        .iter()
+        .filter_map(|s| match s {
+            StageSpec::Syn(syn) => Some(syn),
+            StageSpec::Linear(_) => None,
+        })
+        .collect();
+    for (which, files) in [
+        (
+            "fixed",
+            syn_specs
+                .iter()
+                .filter_map(|s| s.fixed_mask.clone())
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "moving",
+            syn_specs
+                .iter()
+                .filter_map(|s| s.moving_mask.clone())
+                .collect(),
+        ),
+    ] {
+        if let Some(other) = files.iter().find(|p| !same_path(p, &files[0])) {
+            return unsupported(
+                format!(
+                    "a second {which}-image mask {} for the SyN stages (--masks; the first is {})",
+                    other.display(),
+                    files[0].display()
+                ),
+                format!(
+                    "FastWarp's SyN stages share one {which}-image mask; give the same file or \
+                     NULL for each SyN stage."
+                ),
+            );
         }
     }
 
@@ -1327,7 +1467,8 @@ mod tests {
                  "shrink_factors": [2, 1], "smoothing_sigmas": [1.0, 0.0], "sigma_units": "vox",
                  "bins": 32, "sampling_percentage": 0.25},
                 {"transform": "syn", "gradient_step": 0.1, "update_field_variance": 3.0,
-                 "total_field_variance": 0.0, "cc_radius": 2, "channel_weights": [1.0],
+                 "total_field_variance": 0.0, "cc_radius": 2, "mi_bins": 32,
+                 "channel_metrics": ["cc"], "channel_weights": [1.0],
                  "iterations": [5, 3], "convergence_threshold": 1e-6, "convergence_window": 10,
                  "shrink_factors": [2, 1], "smoothing_sigmas": [1.0, 0.0], "sigma_units": "vox"}
             ],
@@ -1337,7 +1478,7 @@ mod tests {
         let r = Recipe::from_json(&p.recipe_json(), 1).unwrap();
         assert_eq!(r.plan.linear.len(), 2);
         assert_eq!(r.plan.winsorize, None);
-        assert_eq!(r.plan.syn.as_ref().unwrap().cc_radius, 2);
+        assert_eq!(r.plan.syn[0].cc_radius, 2);
     }
 
     #[test]
@@ -1466,6 +1607,84 @@ mod tests {
     }
 
     #[test]
+    fn mi_metrics_in_a_syn_stage_are_channels_and_mix_with_cc() {
+        for spelled in [
+            "MI",
+            "Mattes",
+            "mattes",
+            "MI[f.nii,m.nii,1,32,None]",
+            "MI[f.nii,m.nii,1,32,None,0.3]",
+        ] {
+            let metric = if spelled.contains('[') {
+                spelled.to_string()
+            } else {
+                format!("{spelled}[f.nii,m.nii,1,32]")
+            };
+            let p = plan(&format!("-t SyN[0.2,3,0] -m {metric} -c 5 -f 1 -s 0 -o o_"));
+            let s = p.syn_stage().unwrap();
+            assert_eq!(s.channel_metrics, vec![SynMetric::Mattes], "{spelled}");
+            assert_eq!(s.mi_bins, 32);
+            let r = Recipe::from_json(&p.recipe_json(), 1).unwrap();
+            assert_eq!(r.plan.syn[0].metrics(), vec![SynMetric::Mattes]);
+        }
+        let p = plan(
+            "-t SyN[0.2,3,0] -m CC[t1f.nii,t1m.nii,1,3] -m MI[t2f.nii,t2m.nii,0.5,16] \
+             -m CC[t3f.nii,t3m.nii,0.5,3] -c 5 -f 1 -s 0 -o o_",
+        );
+        let s = p.syn_stage().unwrap();
+        assert_eq!(p.channels(), 3);
+        assert_eq!(
+            s.channel_metrics,
+            vec![SynMetric::Cc, SynMetric::Mattes, SynMetric::Cc]
+        );
+        assert_eq!((s.cc_radius, s.mi_bins), (3, 16));
+        assert_eq!(s.channel_weights, vec![1.0, 0.5, 0.5]);
+        let json = p.recipe_json();
+        assert_eq!(
+            json["stages"][0]["channel_metrics"],
+            json!(["cc", "mi", "cc"])
+        );
+        let r = Recipe::from_json(&json, 3).unwrap();
+        assert_eq!(r.plan.syn[0].mi_bins, 16);
+        assert_eq!(r.plan.syn[0].cc_radius, 3);
+        assert_eq!(
+            r.plan.syn[0].to_ants_args(&[("a", "b"), ("c", "d"), ("e", "f")])[5],
+            "MI[c,d,0.5,16]"
+        );
+        let only_mi = plan(
+            "-r [f.nii,m.nii,1] -t Rigid[0.1] -m MI[f.nii,m.nii,1,32,Regular,0.25] -c 5 -f 1 -s 0 \
+             -t SyN[0.2,3,0] -m MI[f.nii,m.nii,1,32] -c [100x70x50x0,1e-6,10] -f 8x4x2x1 \
+             -s 3x2x1x0vox -x [fm.nii,NULL] -x [fm.nii,mm.nii] -o o_",
+        );
+        let s = only_mi.syn_stage().unwrap();
+        assert_eq!(s.cc_radius, COHORT_CC_RADIUS);
+        assert_eq!(s.moving_mask, Some(PathBuf::from("mm.nii")));
+        assert!(Recipe::from_json(&only_mi.recipe_json(), 1).is_ok());
+    }
+
+    #[test]
+    fn three_four_and_five_cc_metrics_are_channels() {
+        let p = plan(
+            "-t SyN[0.2,3,0] -m CC[a.nii,b.nii,1,4] -m CC[c.nii,d.nii,1,4] -m CC[e.nii,f.nii,1,4] \
+             -c 5 -f 1 -s 0 -o o_",
+        );
+        assert_eq!(p.channels(), 3);
+        assert_eq!(p.moving[2], PathBuf::from("f.nii"));
+        assert!(Recipe::from_json(&p.recipe_json(), 3).is_ok());
+        let p = plan(
+            "-t SyN[0.2,3,0] -m CC[a.nii,b.nii,1,4] -m CC[c.nii,d.nii,1,4] -m CC[e.nii,f.nii,1,4] \
+             -m CC[g.nii,h.nii,1,4] -c 5 -f 1 -s 0 -o o_",
+        );
+        assert_eq!(p.channels(), 4);
+        let p = plan(
+            "-t SyN[0.2,3,0] -m CC[a.nii,b.nii,1,4] -m CC[c.nii,d.nii,1,4] -m CC[e.nii,f.nii,1,4] \
+             -m CC[g.nii,h.nii,1,4] -m CC[i.nii,j.nii,1,4] -c 5 -f 1 -s 0 -o o_",
+        );
+        assert_eq!(p.channels(), 5);
+        assert!(Recipe::from_json(&p.recipe_json(), 5).is_ok());
+    }
+
+    #[test]
     fn masks_options_seed_and_flags() {
         let p = plan(&format!(
             "{LIN} -x [mask.nii.gz,NULL] -o o_ --float -v -a 0 -z 1 -i 0 -u 0 -p 0 \
@@ -1487,8 +1706,84 @@ mod tests {
         assert_eq!(masks, vec![None, Some(PathBuf::from("a.nii"))]);
         let j = per_stage.to_json();
         assert_eq!(j["fixed_masks"], json!([null, "a.nii"]));
+        assert_eq!(j["syn_masks"], json!([{"fixed": null, "moving": null}]));
+        let syn = plan(&format!(
+            "-r [f.nii.gz,m.nii.gz,1] {LIN} {SYN} -x [a.nii,NULL] -x NULL -x [f.nii,m.nii.gz] -o o_"
+        ));
+        let s = syn.syn_stage().unwrap();
+        assert_eq!(s.fixed_mask, Some(PathBuf::from("f.nii")));
+        assert_eq!(s.moving_mask, Some(PathBuf::from("m.nii.gz")));
+        let j = syn.to_json();
+        assert_eq!(j["fixed_masks"], json!(["a.nii", null]));
+        assert_eq!(
+            j["syn_masks"],
+            json!([{"fixed": "f.nii", "moving": "m.nii.gz"}])
+        );
+        let once = plan(&format!("{SYN} -x [f.nii,m.nii] -o o_"));
+        let s = once.syn_stage().unwrap();
+        assert_eq!(
+            (s.fixed_mask.clone(), s.moving_mask.clone()),
+            (Some(PathBuf::from("f.nii")), Some(PathBuf::from("m.nii")))
+        );
+        assert_eq!(
+            plan(&full("-x mask.nii")).syn_stage().unwrap().fixed_mask,
+            Some(PathBuf::from("mask.nii"))
+        );
+        assert_eq!(
+            plan(&format!("{LIN} -o o_")).to_json()["syn_masks"],
+            json!([])
+        );
         assert_eq!(j["initial"], json!("com"));
         assert_eq!(j["files"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn several_syn_stages_take_their_masks_per_stage() {
+        let p = plan(&format!(
+            "-r [f.nii.gz,m.nii.gz,1] {LIN} {SYN} {SYN} -x NULL -x NULL -x [NA,lesion.nii] \
+             -x [subcortical.nii,lesion.nii] -o o_"
+        ));
+        assert_eq!(p.syn_stages().count(), 2);
+        let masks: Vec<_> = p
+            .syn_stages()
+            .map(|s| (s.fixed_mask.clone(), s.moving_mask.clone()))
+            .collect();
+        let lesion = Some(PathBuf::from("lesion.nii"));
+        assert_eq!(
+            masks,
+            vec![
+                (None, lesion.clone()),
+                (Some(PathBuf::from("subcortical.nii")), lesion)
+            ]
+        );
+        let j = p.to_json();
+        assert_eq!(
+            j["syn_masks"],
+            json!([
+                {"fixed": null, "moving": "lesion.nii"},
+                {"fixed": "subcortical.nii", "moving": "lesion.nii"}
+            ])
+        );
+        let stages = p.recipe_json()["stages"].as_array().unwrap().clone();
+        assert_eq!(stages.len(), 4);
+        assert_eq!(stages[3]["transform"], json!("syn"));
+        let r = crate::recipe::Recipe::from_json(&p.recipe_json(), 1).unwrap();
+        assert_eq!(r.plan.syn.len(), 2);
+        assert_eq!(
+            p.transform_files(),
+            vec![
+                PathBuf::from("o_0GenericAffine.mat"),
+                PathBuf::from("o_1Warp.nii.gz"),
+                PathBuf::from("o_1InverseWarp.nii.gz")
+            ]
+        );
+        let p = plan(&format!("{SYN} {SYN} -x [NA,NA] -x [mask.nii,NA] -o o_"));
+        let fixed: Vec<_> = p.syn_stages().map(|s| s.fixed_mask.clone()).collect();
+        assert_eq!(fixed, vec![None, Some(PathBuf::from("mask.nii"))]);
+        let once = plan(&format!("{SYN} {SYN} -x [mask.nii,m.nii] -o o_"));
+        assert!(once
+            .syn_stages()
+            .all(|s| s.fixed_mask.is_some() && s.moving_mask.is_some()));
     }
 
     #[test]
@@ -1506,8 +1801,8 @@ mod tests {
     #[test]
     fn every_refusal_has_its_message() {
         let cases: Vec<(String, &str)> = vec![
-            (full("").replace("-d 3", "-d 2"), "-d 2 is not supported: FastWarp registers and resamples 3-D images."),
-            (full("").replace("-d 3", "-d 4"), "-d 4 is not supported: FastWarp registers and resamples 3-D images."),
+            (full("").replace("-d 3", "-d 2"), "-d 2 is not supported: FastWarp registers and resamples 3D images."),
+            (full("").replace("-d 3", "-d 4"), "-d 4 is not supported: FastWarp registers and resamples 3D images."),
             (LIN.to_string(), "--output is required"),
             (full("-j state.h5"), "-j is not supported: FastWarp cannot save or restore the state of a registration."),
             (full("--restore-state s.h5"), "--restore-state is not supported: FastWarp cannot save or restore the state of a registration."),
@@ -1529,8 +1824,9 @@ mod tests {
             (full("-u"), "-u needs a value, 0 or 1"),
             (full("--minc 1"), "--minc 1 is not supported: FastWarp writes ITK transform files."),
             (full("--foo 1"), "unknown option --foo"),
-            (full("-x [f.nii.gz,m.nii.gz]"), "a moving-image mask in --masks is not supported: FastWarp has no moving-image mask."),
-            (full("-x mask.nii.gz"), "a fixed-image mask on the SyN stage (--masks) is not supported: FastWarp's SyN stage has no mask; give NULL for that stage."),
+            (full("-x [f.nii.gz,m.nii.gz]"), "a moving-image mask on the Rigid stage (--masks) is not supported: FastWarp applies a moving-image mask to SyN stages only; give NULL as the moving mask of that stage."),
+            (full("-x [NULL,NULL] -x [a.nii,m.nii] -x [a.nii,m.nii]"), "a moving-image mask on the Affine stage (--masks) is not supported: FastWarp applies a moving-image mask to SyN stages only; give NULL as the moving mask of that stage."),
+            (full("-x [NULL,m.mha]"), "image m.mha is not supported: FastWarp reads and writes NIfTI images (.nii, .nii.gz) only."),
             (full("-x NULL -x NULL -x a.nii -x NULL"), "--masks is given 4 times for 3 stages: give it once or once per stage"),
             (full("-x a.mha"), "image a.mha is not supported: FastWarp reads and writes NIfTI images (.nii, .nii.gz) only."),
             (full("-w [0.9,0.1]"), "-w [0.9,0.1]: expected quantiles with 0 <= lower < upper <= 1"),
@@ -1543,11 +1839,14 @@ mod tests {
             ("-t Exponential[0.1,3,0] -m CC[f.nii,m.nii,1,4] -c 5 -f 1 -s 0 -o o_".into(), "transform Exponential is not supported: FastWarp runs Rigid, Affine and SyN."),
             ("-t Foo[0.1] -m CC[f.nii,m.nii,1,4] -c 5 -f 1 -s 0 -o o_".into(), "unknown transform Foo[0.1]"),
             ("-t Rigid -m MI[f.nii,m.nii,1,32,Regular,0.2] -c 5 -f 1 -s 0 -o o_".into(), "-t Rigid: expected Rigid[gradientStep]"),
-            ("-t SyN[0.1] -m MI[f.nii,m.nii,1,32] -c 5 -f 1 -s 0 -o o_".into(), "metric MI in a SyN stage is not supported: FastWarp's SyN stage uses CC."),
-            ("-t SyN[0.1] -m Mattes[f.nii,m.nii,1,32,Regular,0.2] -c 5 -f 1 -s 0 -o o_".into(), "metric Mattes in a SyN stage is not supported: FastWarp's SyN stage uses CC."),
-            ("-t SyN[0.1] -m MeanSquares[f.nii,m.nii,1,0] -c 5 -f 1 -s 0 -o o_".into(), "metric MeanSquares is not supported: FastWarp uses MI (Mattes) in Rigid and Affine stages and CC in the SyN stage."),
-            ("-t SyN[0.1] -m Demons[f.nii,m.nii,1,0] -c 5 -f 1 -s 0 -o o_".into(), "metric Demons is not supported: FastWarp uses MI (Mattes) in Rigid and Affine stages and CC in the SyN stage."),
-            ("-t Rigid[0.1] -m GC[f.nii,m.nii,1,1,Regular,0.25] -c 5 -f 1 -s 0 -o o_".into(), "metric GC is not supported: FastWarp uses MI (Mattes) in Rigid and Affine stages and CC in the SyN stage."),
+            ("-t SyN[0.1] -m Mattes[f.nii,m.nii,1,32,Regular,0.2] -c 5 -f 1 -s 0 -o o_".into(), "metric Mattes with Regular sampling in a SyN stage is not supported: FastWarp's SyN metrics are dense; leave the sampling strategy out or give None."),
+            ("-t SyN[0.1] -m MI[f.nii,m.nii,1,32,Random,0.2] -c 5 -f 1 -s 0 -o o_".into(), "metric MI with Random sampling in a SyN stage is not supported: FastWarp's SyN metrics are dense; leave the sampling strategy out or give None."),
+            ("-t SyN[0.1] -m MI[f.nii,m.nii,1,64] -c 5 -f 1 -s 0 -o o_".into(), "metric MI with 64 bins in a SyN stage is not supported: the GPU kernels support 5 to 32 histogram bins."),
+            ("-t SyN[0.1] -m MI[f.nii,m.nii,1,4] -c 5 -f 1 -s 0 -o o_".into(), "metric MI with 4 bins in a SyN stage is not supported: the GPU kernels support 5 to 32 histogram bins."),
+            ("-t SyN[0.1] -m MI[f.nii,m.nii,1,32] -m MI[f2.nii,m2.nii,1,16] -c 5 -f 1 -s 0 -o o_".into(), "stage 1: MI bins 32 and 16 is not supported: FastWarp's SyN stage uses one number of bins for all MI channels."),
+            ("-t SyN[0.1] -m MeanSquares[f.nii,m.nii,1,0] -c 5 -f 1 -s 0 -o o_".into(), "metric MeanSquares is not supported: FastWarp uses MI (Mattes) in Rigid and Affine stages and CC or MI (Mattes) in SyN stages."),
+            ("-t SyN[0.1] -m Demons[f.nii,m.nii,1,0] -c 5 -f 1 -s 0 -o o_".into(), "metric Demons is not supported: FastWarp uses MI (Mattes) in Rigid and Affine stages and CC or MI (Mattes) in SyN stages."),
+            ("-t Rigid[0.1] -m GC[f.nii,m.nii,1,1,Regular,0.25] -c 5 -f 1 -s 0 -o o_".into(), "metric GC is not supported: FastWarp uses MI (Mattes) in Rigid and Affine stages and CC or MI (Mattes) in SyN stages."),
             ("-t Rigid[0.1] -m ICP[f.vtk,m.vtk,1] -c 5 -f 1 -s 0 -o o_".into(), "metric ICP is not supported: FastWarp has no point-set metrics."),
             ("-t Rigid[0.1] -m CC[f.nii,m.nii,1,4] -c 5 -f 1 -s 0 -o o_".into(), "metric CC in a Rigid stage is not supported: FastWarp's Rigid and Affine stages use MI (Mattes)."),
             ("-t Affine[0.1] -m MI[f.nii,m.nii,1,64,Regular,0.2] -c 5 -f 1 -s 0 -o o_".into(), "metric MI with 64 bins is not supported: the GPU kernels use 32 histogram bins."),
@@ -1558,13 +1857,17 @@ mod tests {
             ("-t Affine[0.1] -m MI[f.nii,m.nii,1,32,Regular,0.2,1] -c 5 -f 1 -s 0 -o o_".into(), "metric MI with useGradientFilter 1 is not supported: FastWarp does not smooth the metric gradient."),
             ("-t Affine[0.1] -m MI[f.nii,m.nii,1,32,Regular,0.2] -m MI[f.nii,m.nii,1,32,Regular,0.2] -c 5 -f 1 -s 0 -o o_".into(), "stage 1: 2 metrics in the Affine stage is not supported: FastWarp's Rigid and Affine stages use one MI metric."),
             ("-t SyN[0.1] -m CC[f.nii,m.nii,1,9] -c 5 -f 1 -s 0 -o o_".into(), "metric CC with radius 9 is not supported: the GPU kernels support radius 1 to 8."),
-            ("-t SyN[0.1] -m CC[f.nii,m.nii,1,4,Regular,0.5] -c 5 -f 1 -s 0 -o o_".into(), "metric CC with Regular sampling is not supported: FastWarp's CC is dense; leave the sampling strategy out or give None."),
-            ("-t SyN[0.1] -m CC[f.nii,m.nii,1,4] -m CC[a.nii,b.nii,1,2] -c 5 -f 1 -s 0 -o o_".into(), "stage 1: CC radii 4 and 2 is not supported: FastWarp's SyN stage uses one radius for both channels."),
-            ("-t SyN[0.1] -m CC[f.nii,m.nii,1,4] -m CC[a.nii,b.nii,1,4] -m CC[c.nii,d.nii,1,4] -c 5 -f 1 -s 0 -o o_".into(), "stage 1: 3 metrics in the SyN stage is not supported: FastWarp's SyN stage takes one or two CC metrics (channels)."),
+            ("-t SyN[0.1] -m CC[f.nii,m.nii,1,4,Regular,0.5] -c 5 -f 1 -s 0 -o o_".into(), "metric CC with Regular sampling in a SyN stage is not supported: FastWarp's SyN metrics are dense; leave the sampling strategy out or give None."),
+            ("-t SyN[0.1] -m CC[f.nii,m.nii,1,4] -m CC[a.nii,b.nii,1,2] -c 5 -f 1 -s 0 -o o_".into(), "stage 1: CC radii 4 and 2 is not supported: FastWarp's SyN stage uses one radius for all CC channels."),
+            ("-t SyN[0.1] -m CC[f.nii,m.nii,1,4] -m CC[a.nii,b.nii,1,4] -m CC[c.nii,d.nii,1,2] -c 5 -f 1 -s 0 -o o_".into(), "stage 1: CC radii 4 and 2 is not supported: FastWarp's SyN stage uses one radius for all CC channels."),
             ("-t SyN[0.1] -m CC[f.mha,m.nii,1,4] -c 5 -f 1 -s 0 -o o_".into(), "image f.mha is not supported: FastWarp reads and writes NIfTI images (.nii, .nii.gz) only."),
             ("-t SyN[0.1] -m CC[f.nii,m.nii,1,4] -c 5 -f 1 -s 0 -o [o_,w.mha]".into(), "image w.mha is not supported: FastWarp reads and writes NIfTI images (.nii, .nii.gz) only."),
-            (format!("{SYN} {LIN} -o o_"), "stage order SyN, Rigid, Affine is not supported: FastWarp runs the linear stages first and at most one SyN stage, last."),
-            (format!("{SYN} {SYN} -o o_"), "stage order SyN, SyN is not supported: FastWarp runs the linear stages first and at most one SyN stage, last."),
+            (format!("{SYN} {LIN} -o o_"), "stage order SyN, Rigid, Affine is not supported: FastWarp runs the linear stages first, then the SyN stages."),
+            (format!("{SYN} {SYN} {LIN} -o o_"), "stage order SyN, SyN, Rigid, Affine is not supported: FastWarp runs the linear stages first, then the SyN stages."),
+            (format!("{SYN} {SYN} -x [a.nii,NULL] -x [b.nii,NULL] -o o_"), "a second fixed-image mask b.nii for the SyN stages (--masks; the first is a.nii) is not supported: FastWarp's SyN stages share one fixed-image mask; give the same file or NULL for each SyN stage."),
+            (format!("{LIN} {SYN} {SYN} -x NULL -x NULL -x [NULL,m.nii] -x [f.nii,n.nii] -o o_"), "a second moving-image mask n.nii for the SyN stages (--masks; the first is m.nii) is not supported: FastWarp's SyN stages share one moving-image mask; give the same file or NULL for each SyN stage."),
+            (format!("{LIN} {SYN} -t SyN[0.1,3,0] -m CC[f.nii.gz,m.nii.gz,1,2] -c [5x3,1e-6,10] -f 4x2 -s 1x0vox -o o_"), "stage 4 ending with shrink factor 2 is not supported: FastWarp's SyN stages end with the same shrink factor, so that their fields share one grid (stage 3 ends with 1)."),
+            (format!("{SYN} -t SyN[0.1,3,0] -m CC[f.nii.gz,x.nii.gz,1,2] -c [5x3,1e-6,10] -f 2x1 -s 1x0vox -o o_"), "stage 2 with the metric images f.nii.gz, x.nii.gz is not supported: FastWarp's SyN stages register the same channels, the images of the first SyN stage's metrics in the same order (f.nii.gz, m.nii.gz)."),
             (format!("-t Rigid[0.1] -m MI[f.nii.gz,x.nii.gz,1,32,Regular,0.25] -c 5 -f 1 -s 0 {SYN} -o o_"), "stage 1 with the images f.nii.gz, x.nii.gz is not supported: FastWarp's linear stages register the images of the first SyN metric (f.nii.gz, m.nii.gz)."),
             ("-t SyN[0.1] -m CC[f.nii,m.nii,1,4] -c [5,1e-6,1] -f 1 -s 0 -o o_".into(), "-c [5,1e-6,1]: the convergence window must be at least 2"),
             ("-t SyN[0.1] -m CC[f.nii,m.nii,1,4] -c [5x3,1e-6,10] -f 1 -s 0 -o o_".into(), "stage 1: --convergence gives 2 levels, --shrink-factors 1 and --smoothing-sigmas 1: give one value per level"),

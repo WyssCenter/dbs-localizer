@@ -1026,6 +1026,7 @@ dependencies = [
 name = "fastwarp-core"
 version = "0.2.0"
 dependencies = [
+ "js-sys",
  "nifti",
 ]
 
@@ -1035,9 +1036,11 @@ version = "0.2.0"
 dependencies = [
  "ash",
  "bytemuck",
+ "fastwarp-core",
  "fastwarp-reg",
  "objc2-metal 0.3.2",
  "pollster",
+ "rayon",
  "serde",
  "thiserror 2.0.21",
  "wgpu",

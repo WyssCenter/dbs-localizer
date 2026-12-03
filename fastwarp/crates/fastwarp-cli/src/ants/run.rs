@@ -22,21 +22,22 @@ use fastwarp_reg::transform::{
     read_transform_file, AffineTransform, DisplacementField, TransformChain, TransformElem,
 };
 use fastwarp_reg::{Grid, Volume};
+use rayon::prelude::*;
 use serde_json::json;
 
 use super::{
     interpolation_name, parse_apply, parse_registration, resolve_seed, ApplyCall, ApplyOutput,
     ApplyPlan, InitialArg, PixelType, Refusal, RegistrationCall, RegistrationPlan, StageSpec,
 };
-use crate::commands::print;
-use crate::engine::{self, Failure, SynRun};
+use crate::commands::{engine_request, print};
+use crate::engine::{self, EngineChoice, EngineRequest, Failure, SynRun};
 use crate::recipe::{kind_name, InitialSpec, Recipe};
 use crate::{image, post, CliError, ExitStatus};
 
 const REGISTRATION: &str = "ants-registration";
 const APPLY: &str = "ants-apply-transforms";
 
-fn refused(program: &str, r: Refusal) -> CliError {
+pub(crate) fn refused(program: &str, r: Refusal) -> CliError {
     let message = format!("{program}: {}", r.0);
     if r.is_unsupported() {
         CliError::unsupported(message)
@@ -45,13 +46,13 @@ fn refused(program: &str, r: Refusal) -> CliError {
     }
 }
 
-fn failed(program: &str, e: impl Into<CliError>) -> CliError {
+pub(crate) fn failed(program: &str, e: impl Into<CliError>) -> CliError {
     let mut e = e.into();
     e.message = format!("{program}: {}", e.message);
     e
 }
 
-fn warn(err: &mut dyn Write, program: &str, warnings: &[String]) {
+pub(crate) fn warn(err: &mut dyn Write, program: &str, warnings: &[String]) {
     for w in warnings {
         let _ = writeln!(err, "fastwarp: warning: {program}: {w}");
     }
@@ -67,13 +68,24 @@ pub enum MemoryImage {
     Grid(Grid),
 }
 
+pub fn widen_f32(values: &[f32]) -> Vec<f64> {
+    values.par_iter().map(|&v| f64::from(v)).collect()
+}
+
 /// An output image of an ANTs call kept in memory instead of written: the name the arguments
 /// give it, its grid and its voxels (x fastest).
 #[derive(Clone, Debug)]
 pub struct KeptImage {
     pub name: PathBuf,
     pub grid: Grid,
-    pub data: Vec<f32>,
+    pub data: KeptData,
+}
+
+/// The voxels of a [`KeptImage`]: intensities, or exact labels.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeptData {
+    Real(Vec<f32>),
+    Labels(Vec<u32>),
 }
 
 /// Where the images of an ANTs call come from and go: files, except for the names given here.
@@ -96,13 +108,26 @@ impl Images {
         }
     }
 
-    fn keeps(&self, path: &Path) -> bool {
+    pub(crate) fn keeps(&self, path: &Path) -> bool {
         self.keep.iter().any(|p| p == path)
     }
 
-    fn load(&mut self, path: &Path, role: &str) -> Result<Volume<f64>, CliError> {
+    pub(crate) fn load(&mut self, path: &Path, role: &str) -> Result<Volume<f64>, CliError> {
+        self.load_as(path, role, false)
+    }
+
+    pub(crate) fn load_as(
+        &mut self,
+        path: &Path,
+        role: &str,
+        labels: bool,
+    ) -> Result<Volume<f64>, CliError> {
         let Some(i) = self.inputs.iter().position(|(p, _)| p == path) else {
-            return image::load(path, role);
+            return if labels {
+                image::load_labels(path, role)
+            } else {
+                image::load(path, role)
+            };
         };
         match self.inputs.remove(i).1 {
             MemoryImage::Volume(v) => Ok(v),
@@ -132,7 +157,7 @@ impl Images {
             self.kept.push(KeptImage {
                 name: path.to_path_buf(),
                 grid,
-                data,
+                data: KeptData::Real(data),
             });
             return Ok(false);
         }
@@ -140,7 +165,11 @@ impl Images {
         Ok(true)
     }
 
-    fn check_folder(&self, path: &Path) -> Result<(), CliError> {
+    pub(crate) fn keep(&mut self, image: KeptImage) {
+        self.kept.push(image);
+    }
+
+    pub(crate) fn check_folder(&self, path: &Path) -> Result<(), CliError> {
         if self.keeps(path) {
             return Ok(());
         }
@@ -203,19 +232,28 @@ fn build_recipe(plan: &RegistrationPlan, images: &mut Images) -> Result<Recipe, 
         recipe.check(channels).map_err(CliError::usage)?;
     }
     let mut loaded: Vec<(PathBuf, MaskVolume)> = Vec::new();
-    for (stage, spec) in recipe.plan.linear.iter_mut().zip(plan.linear_stages()) {
-        let Some(path) = &spec.fixed_mask else {
-            continue;
+    let mut load = |path: &Option<PathBuf>| -> Result<Option<MaskVolume>, CliError> {
+        let Some(path) = path else {
+            return Ok(None);
         };
-        let mask = match loaded.iter().find(|(p, _)| p == path) {
+        Ok(Some(match loaded.iter().find(|(p, _)| p == path) {
             Some((_, m)) => m.clone(),
             None => {
                 let m = MaskVolume::from_volume(images.load(path, "--masks")?);
                 loaded.push((path.clone(), m.clone()));
                 m
             }
-        };
-        stage.mask = Some(mask);
+        }))
+    };
+    for (stage, spec) in recipe.plan.linear.iter_mut().zip(plan.linear_stages()) {
+        stage.mask = load(&spec.fixed_mask)?;
+    }
+    for (stage, spec) in recipe.plan.syn.iter_mut().zip(plan.syn_stages()) {
+        stage.fixed_mask = load(&spec.fixed_mask)?;
+        stage.moving_mask = load(&spec.moving_mask)?;
+        stage
+            .validate()
+            .map_err(|e| CliError::usage(format!("--masks: {e}")))?;
     }
     Ok(recipe)
 }
@@ -332,6 +370,7 @@ fn registration_report(plan: &RegistrationPlan, run: &SynRun, iso_mm: f64) -> St
         interpolation_name(plan.interpolation),
     );
     let mut linear = run.linear_stages.iter();
+    let mut syn_index = 0;
     for (i, s) in plan.stages.iter().enumerate() {
         match s {
             StageSpec::Linear(l) => {
@@ -347,7 +386,9 @@ fn registration_report(plan: &RegistrationPlan, run: &SynRun, iso_mm: f64) -> St
                 ));
             }
             StageSpec::Syn(_) => {
-                for l in &run.levels {
+                let index = syn_index;
+                syn_index += 1;
+                for l in run.levels.iter().filter(|l| l.stage == index) {
                     text.push_str(&format!(
                         "stage {} syn level {}: grid {}x{}x{}, iterations {}, energy {:.6}{}\n",
                         i + 1,
@@ -387,15 +428,15 @@ pub(crate) fn registration(
         RegistrationCall::Run(p) => *p,
     };
     warn(err, REGISTRATION, &plan.warnings);
+    let choice = EngineChoice::resolve(None).map_err(|e| failed(REGISTRATION, e))?;
     let env_seed = std::env::var_os("ANTS_RANDOM_SEED").map(|v| v.to_string_lossy().into_owned());
     let verbose = plan.verbose;
-    let done = run_registration(
-        plan,
-        env_seed.as_deref(),
-        Images::default(),
-        RunOptions::default(),
-    )
-    .map_err(|e| failed(REGISTRATION, e))?;
+    let options = RunOptions {
+        engine: engine_request(choice, None, "fastwarp: ants-registration"),
+        ..RunOptions::default()
+    };
+    let done = run_registration(plan, env_seed.as_deref(), Images::default(), options)
+        .map_err(|e| failed(REGISTRATION, e))?;
     warn(err, REGISTRATION, &done.run.warnings);
     if verbose {
         print(out, &done.report)?;
@@ -404,11 +445,12 @@ pub(crate) fn registration(
 }
 
 /// What a registration run beyond its ANTs arguments uses: the registration grid's voxel size
-/// (default: the fixed image's smallest spacing), the GPU and a flag that cancels the run.
+/// (default: the fixed image's smallest spacing), the engine (default: the GPU) and a flag that
+/// cancels the run.
 #[derive(Clone, Debug, Default)]
 pub struct RunOptions {
     pub iso_mm: Option<f64>,
-    pub adapter: Option<String>,
+    pub engine: EngineRequest,
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -425,7 +467,7 @@ pub struct RegistrationOutcome {
 /// Runs a parsed `antsRegistration` plan as `fastwarp ants-registration` does: the seed from
 /// `--random-seed`, else from `ants_random_seed` (the value of `ANTS_RANDOM_SEED`, passed in),
 /// else FastWarp's default; the output folders checked, the start file, masks and images read
-/// (from `images` where it holds them), the fixed images of two channels checked to share a
+/// (from `images` where it holds them), the fixed images of all channels checked to share a
 /// grid, all before the GPU is opened; then the registration and the files ANTs writes.
 pub fn run_registration(
     mut plan: RegistrationPlan,
@@ -478,7 +520,7 @@ pub fn run_registration(
         fixed,
         moving,
         iso_mm,
-        options.adapter,
+        options.engine,
         options.cancel,
         recipe,
         |o, f, m| {
@@ -679,7 +721,10 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].name, PathBuf::from("missing-folder/<warped>.nii"));
         assert!(kept[0].grid.approx_eq(&grid(), 0.0));
-        let back: Vec<f64> = kept[0].data.iter().map(|v| f64::from(*v)).collect();
+        let KeptData::Real(data) = &kept[0].data else {
+            panic!("labels kept for an image");
+        };
+        let back: Vec<f64> = data.iter().map(|v| f64::from(*v)).collect();
         assert_eq!(back, values);
         assert!(!Path::new("missing-folder").exists());
         std::fs::remove_dir_all(&dir).ok();

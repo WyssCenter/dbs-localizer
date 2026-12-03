@@ -12,8 +12,10 @@ pub mod error;
 #[cfg(feature = "dev-tools")]
 pub mod gates;
 pub mod gpu_n4;
+pub mod jlf;
 pub mod kernels;
 pub mod n4_kernels;
+mod oneshot;
 pub mod parity;
 pub mod pool;
 #[cfg(feature = "dev-tools")]
@@ -25,8 +27,9 @@ pub mod syn_kernels;
 pub mod wgpu_backend;
 
 pub use capacity::{
-    memory_budget, plan_capacity, plan_capacity_linear, plan_capacity_pair, plan_capacity_syn,
-    BudgetSource, CapacityCaps, CapacityError, CapacityPlan, DeviceMemory, MemoryFigure,
+    host_available_bytes, memory_budget, plan_capacity, plan_capacity_linear, plan_capacity_pair,
+    plan_capacity_syn, plan_capacity_syn_masked, plan_capacity_syn_stages, BudgetSource,
+    CapacityCaps, CapacityError, CapacityPlan, DeviceMemory, MemoryFigure, SynStageCapacity,
 };
 pub use caps::{CapCheck, GpuCaps, Verdict};
 pub use device::{AdapterRecord, BackendChoice, BackendSelect, GpuContext};
