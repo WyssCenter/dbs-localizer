@@ -84,6 +84,7 @@ SENTINELS = (
     ("crates/dbsloc-viz/assets/brand/dbs-loc-icon-256.png", GPL),
     ("packaging/wix/logo-64.png", GPL),
     ("crates/dbsloc-pacer/Cargo.toml", AGPL),
+    ("crates/dbsloc-ctsim/assets/xcom_mass_attenuation.tsv", "LicenseRef-NIST-XCOM"),
 )
 
 
@@ -514,6 +515,58 @@ def test_agpl_crates_exist_and_are_used() -> None:
                 if _path_target(rel, spec) in AGPL_CRATES:
                     reached.add(Path(rel).parent.name)
     assert reached, "no crate depends on the AGPL-3.0-only crate; update AGPL_CRATES"
+
+
+CTSIM = "dbsloc-ctsim"
+CTSIM_FORBIDDEN = frozenset({"dbsloc-pipeline", "dbsloc-reconstruct"})
+
+
+def test_ctsim_is_a_test_only_crate() -> None:
+    """specs/20 §15 rule 1: the CT simulator is a development dependency only, and it is
+    independent of the pipeline and the reconstruction (no dependency either way)."""
+    manifests = {}
+    for rel in _manifests():
+        if rel.startswith(f"{GPUREG}/"):
+            continue
+        manifests[Path(rel).parent.name] = (
+            rel,
+            tomllib.loads((ROOT / rel).read_text(encoding="utf-8")),
+        )
+    assert CTSIM in manifests, f"{CTSIM} is not a workspace member"
+    problems = []
+    linked: dict[str, set[str]] = {}
+    own: set[str] = set()
+    for crate, (rel, manifest) in manifests.items():
+        linked[crate] = set()
+        for kind, table in _dependency_tables(manifest):
+            for dep, spec in table.items():
+                target = _path_target(rel, spec) or (dep if dep in manifests else None)
+                if target is None:
+                    continue
+                dev = kind.endswith("dev-dependencies")
+                if not dev:
+                    linked[crate].add(target)
+                if crate == CTSIM:
+                    own.add(target)
+                if target == CTSIM and (not dev or crate in CTSIM_FORBIDDEN):
+                    problems.append(
+                        f"{rel}: [{kind}] {dep} -> {CTSIM}: the simulator may only be a "
+                        "development dependency, and never of "
+                        + " or ".join(sorted(CTSIM_FORBIDDEN))
+                    )
+    seen: set[str] = set(own)
+    stack = list(own)
+    while stack:
+        for dep in linked.get(stack.pop(), set()):
+            if dep not in seen:
+                seen.add(dep)
+                stack.append(dep)
+    problems.extend(
+        f"{CTSIM} depends on {crate} (directly, as a development or build dependency, "
+        "or through another crate)"
+        for crate in sorted(seen & CTSIM_FORBIDDEN)
+    )
+    assert not problems, "dbsloc-ctsim dependency problems:\n" + "\n".join(problems)
 
 
 def _licence_text(path: Path) -> str:

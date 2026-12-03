@@ -255,6 +255,24 @@ The OFL permits bundling the fonts with software under any license as long as
 the font files are not sold by themselves and the copyright and license notice
 stay with them; the Reserved Font Name must not be used for a modified font.
 
+NIST XCOM attenuation table (test simulator, not shipped)
+---------------------------------------------------------
+``crates/dbsloc-ctsim/assets/xcom_mass_attenuation.tsv`` holds mass attenuation coefficients
+from XCOM, NIST Standard Reference Database 8 (M.J. Berger, J.H. Hubbell, S.M. Seltzer et
+al., 2010, doi:10.18434/T48G6X), retrieved from https://physics.nist.gov/cgi-bin/Xcom/xcom3_1
+on 2026-12-03. It is used only by the test simulator ``dbsloc-ctsim`` (a development crate
+that no program depends on). Terms: ``LICENSES/LicenseRef-NIST-XCOM.txt`` (a US Government
+work; NIST asks that the data be cited).
+
+The simulator's lead geometry is drawn from dimensions published by the manufacturers, cited
+per value in ``crates/dbsloc-ctsim/src/geometry.rs``: Medtronic SenSight B33005 / B33015
+implant manual (2021), Medtronic 3387 / 3389 implant manual (2019), Boston Scientific Vercise
+surgical implant manual 92328632-10, Abbott Infinity lead and extension kit instructions for
+use ARTEN600102241 A, one secondary review (J Mov Disord 2020) for the Abbott segment width and
+one paper (Hunsche et al., Stereotact Funct Neurosurg 2024, doi:10.1159/000535716) for the
+angle between the fixed edges of the SenSight marker pieces. No figure, text or data of those
+documents is reproduced; only dimensions are used.
+
 Rust libraries built into the programs
 --------------------------------------
 ``dbs-localizer`` and ``dbsloc`` statically link third-party Rust libraries (mostly MIT

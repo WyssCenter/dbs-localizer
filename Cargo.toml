@@ -20,6 +20,7 @@ members = [
     "crates/dbsloc-vat",
     "crates/dbsloc-reports",
     "crates/dbsloc-checkreg",
+    "crates/dbsloc-ctsim",
 ]
 
 [workspace.package]
@@ -30,6 +31,9 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.dev.package.dbsloc-ctsim]
+opt-level = 3
 
 [profile.debugging]
 inherits = "dev"

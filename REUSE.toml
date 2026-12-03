@@ -105,6 +105,13 @@ SPDX-License-Identifier = "LicenseRef-MNI-ICBM2009"
 SPDX-FileComment = "ICBM 2009b T1w / T2w templates subsampled to 1.0 mm and the ICBM 2009c brain mask carried onto that grid (scripts/build_shipped_template.py)."
 
 [[annotations]]
+path = "crates/dbsloc-ctsim/assets/xcom_mass_attenuation.tsv"
+precedence = "closest"
+SPDX-FileCopyrightText = "National Institute of Standards and Technology (NIST XCOM, Standard Reference Database 8; Berger et al. 2010, doi:10.18434/T48G6X)"
+SPDX-License-Identifier = "LicenseRef-NIST-XCOM"
+SPDX-FileComment = "Total mass attenuation coefficients with coherent scattering of H, C, N, O, Na, Mg, Al, P, S, Cl, Ar, K, Ca, Ir and Pt at 10-120 keV in 1 keV steps, retrieved from https://physics.nist.gov/cgi-bin/Xcom/xcom3_1 on 2026-12-03 for the test simulator dbsloc-ctsim (specs/20 section 15); numbers only, reformatted as a table."
+
+[[annotations]]
 path = "resources/licenses/connectomes/**"
 precedence = "closest"
 SPDX-FileCopyrightText = "The respective dataset owners named in each file"

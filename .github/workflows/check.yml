@@ -122,6 +122,9 @@ jobs:
           cargo clippy --locked -p dbsloc-viz --all-targets --features checkreg-viewer -- -D warnings
           cargo clippy --locked -p dbsloc-viz --all-targets --features scene-viewer -- -D warnings
 
+      - name: Clippy dbsloc-ctsim bench driver
+        run: cargo clippy --locked -p dbsloc-ctsim --all-targets --features dev-tools -- -D warnings
+
   rust-tests-workspace:
     name: Rust tests (workspace)
     needs: changes
