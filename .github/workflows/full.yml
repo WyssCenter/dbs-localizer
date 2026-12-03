@@ -139,6 +139,7 @@ jobs:
           -E 'package(dbsloc-pipeline) & kind(lib) & test(=vat::stage::tests::the_wgpu_engine_matches_the_cpu_field_and_records_its_adapter)'
 
       - name: Cargo test CT simulator (whole quick set, sample of the full and null sets)
+        timeout-minutes: 12
         run: cargo nextest run --locked --workspace --profile ci --run-ignored only -E 'package(dbsloc-ctsim)'
 
   pytest:

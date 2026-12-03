@@ -37,7 +37,8 @@ pub enum Variant {
     Las,
     /// CT affine, reconstruction and truth rotated by `ROTATE_DEG` about S.
     Rotate10,
-    /// Re-simulated noise-free with the left lead mirroring the right one (specs/06 §10.7);
+    /// Re-simulated noise-free and without perturbation, the left lead mirroring the right
+    /// one (specs/06 §10.7);
     /// the left roll is compared with minus the right roll of the same case.
     Mirror,
 }
@@ -416,6 +417,7 @@ pub fn make_variant(
         let mirrored = CaseSpec {
             id: format!("{}-mirror", spec.id),
             mirror_pair: true,
+            perturbation: crate::geometry::PerturbScale::None,
             protocol: crate::scanner::Protocol {
                 i0: None,
                 ..spec.protocol.clone()
@@ -585,8 +587,7 @@ fn invariance(all: &[LeadResult]) -> Vec<Verdict> {
             let reference = match (v, r.key.as_str()) {
                 (Variant::Mirror, "2") => mirror_right
                     .get(r.case.as_str())
-                    .and_then(|o| o.roll_deg)
-                    .map(|x| -x),
+                    .map(|o| o.roll_deg.map_or(f64::NAN, |x| -x)),
                 (Variant::Mirror, _) => None,
                 _ => originals
                     .get(&(r.case.as_str(), r.key.as_str()))
@@ -601,7 +602,10 @@ fn invariance(all: &[LeadResult]) -> Vec<Verdict> {
                 reference
             };
             n += 1;
-            let d = r.roll_deg.map_or(180.0, |x| wrap_deg(x - expected).abs());
+            let d = match r.roll_deg {
+                Some(x) if expected.is_finite() => wrap_deg(x - expected).abs(),
+                _ => 180.0,
+            };
             worst = worst.max(d);
             if d <= 1.0 {
                 ok += 1;
@@ -1079,12 +1083,20 @@ mod tests {
             lead("a", Variant::Mirror, "1", Some(39.6)),
             lead("a", Variant::Mirror, "2", Some(-40.3)),
             lead("a", Variant::Las, "1", None),
+            lead("b", Variant::Original, "1", Some(10.0)),
+            lead("b", Variant::Mirror, "1", None),
+            lead("b", Variant::Mirror, "2", Some(-10.0)),
         ];
         let v = invariance(&all);
         let get = |name: &str| v.iter().find(|x| x.scope.starts_with(name)).unwrap();
         assert_eq!(get("crop").pass, Some(false));
         assert_eq!(get("rotate10").pass, Some(true));
-        assert_eq!(get("mirror").pass, Some(true));
+        assert_eq!(get("mirror").n, 2);
+        assert_eq!(
+            get("mirror").pass,
+            Some(false),
+            "a mirror case without the right roll fails"
+        );
         assert_eq!(
             get("las").pass,
             Some(false),

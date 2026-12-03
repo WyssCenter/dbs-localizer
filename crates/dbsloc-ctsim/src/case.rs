@@ -42,10 +42,11 @@ pub struct CaseSpec {
     /// Values for the simulator's own geometry assumptions (wall, marker arc).
     #[serde(default)]
     pub geometry: GeometryOverrides,
-    /// The left lead mirrors the right one about x = 0 in head position, trajectory, roll,
-    /// perturbation and reconstruction error (specs/06 §10.7 mirror phantom; the bench's S6
-    /// variant). The lead itself keeps its handedness (segment order, SenSight pieces, coil),
-    /// because a mirrored lead is no real device; noise is not mirrored.
+    /// The left lead mirrors the right one about x = 0 in head position, trajectory, roll and
+    /// reconstruction error and copies its perturbation unchanged (specs/06 §10.7 mirror
+    /// phantom; the bench's S6 variant runs it with `PerturbScale::None`). The lead itself
+    /// keeps its handedness (segment order, SenSight pieces, coil), because a mirrored lead is
+    /// no real device; noise is not mirrored.
     #[serde(default)]
     pub mirror_pair: bool,
 }
