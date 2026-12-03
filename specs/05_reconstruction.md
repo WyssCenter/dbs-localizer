@@ -317,7 +317,7 @@ Every reader that combines the markers with the electrode model converts: the Pa
 
 ### 8.9 Orientation note
 
-For a directional lead, `x` / `y` are an arbitrary in-plane basis until the orientation stage (`06`) solves the segment azimuth. The TRAC/CORE writers and the PaCER writer (`ct_recon.rs`, `fn build_pacer_reco_json`, since 2026-11-15) then set `meta.orientation` to the string `unresolved: x/y markers are an arbitrary in-plane basis; segment azimuth needs the orientation stage (specs/06)`, so no consumer reads `x` as the segment direction. The orientation stage and manual correction replace it with per-side objects (`06` §10.6; §9a of this spec). A PaCER import (§3.4) is taken as it is and gets no note.
+For a directional lead, `x` / `y` are an arbitrary in-plane basis until the orientation stage (`06`) solves the segment azimuth. The TRAC/CORE writers and the PaCER writer (`ct_recon.rs`, `fn build_pacer_reco_json`, since 2026-11-15) then set `meta.orientation` to the string `unresolved: x/y markers are an arbitrary in-plane basis; segment azimuth needs the orientation stage (specs/06)`, so no consumer reads `x` as the segment direction. The orientation stage and manual correction replace it with per-side objects (`06` §10.6; §9a of this spec). A PaCER import (§3.4) is taken as it is and gets no note. The roll detector of `20` will replace the orientation estimator; of it, only the lead model (metal parts of the directional leads in the catalogue, `20` §5) is implemented (2026-12-03); writers and notes here are unchanged.
 
 ### 8.10 MATLAB twin (normative 2026-10-22)
 

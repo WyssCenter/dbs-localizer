@@ -10,7 +10,7 @@ import typing
 from pathlib import Path
 from typing import Any, Final
 
-from dbsloc.electrodes.spec import ElectrodeSpec
+from dbsloc.electrodes.spec import ElectrodeSpec, MetalPart, MetalSource
 
 ELDIST_OVERRIDE: Final[dict[str, float]] = {
     "boston_vercise_directed": 2.0,
@@ -172,6 +172,42 @@ def segment_arc_deg(matfname: str, isdirected: bool) -> float | None:
     return SEGMENT_ARC_DEG.get(matfname, DEFAULT_SEGMENT_ARC_DEG)
 
 
+def _metal_part(p: dict[str, Any]) -> MetalPart:
+    a0, a1 = p["arc0_deg"], p["arc1_deg"]
+    return MetalPart(
+        kind=str(p["kind"]),
+        z0_mm=float(p["z0_mm"]),
+        z1_mm=float(p["z1_mm"]),
+        r_in_mm=float(p["r_in_mm"]),
+        r_out_mm=float(p["r_out_mm"]),
+        arc0_deg=(float(a0[0]), float(a0[1])),
+        arc1_deg=(float(a1[0]), float(a1[1])),
+        material=str(p["material"]),
+        source=str(p["source"]),
+        knots=tuple(
+            (float(k[0]), float(k[1]), float(k[2])) for k in p.get("knots") or ()
+        ),
+    )
+
+
+def metal_source(m: dict[str, Any] | None) -> MetalSource | None:
+    """The ``metal`` field of a catalogue row (``specs/20`` §5), or None."""
+    if m is None:
+        return None
+    od, tip = m.get("outer_diameter_mm"), m.get("tip_r_in_mm")
+    return MetalSource(
+        outer_diameter_mm=None if od is None else float(od),
+        outer_diameter_source=str(m["outer_diameter_source"]),
+        contact_r_in_mm=float(m["contact_r_in_mm"]),
+        contact_r_in_source=str(m["contact_r_in_source"]),
+        tip_r_in_mm=None if tip is None else float(tip),
+        tip_r_in_source=(
+            None if m.get("tip_r_in_source") is None else str(m["tip_r_in_source"])
+        ),
+        markers=tuple(_metal_part(p) for p in m.get("markers", [])),
+    )
+
+
 def row_to_spec(d: dict[str, Any]) -> ElectrodeSpec:
     arch = str(d["archetype"])
     n = int(d["numContacts"])
@@ -193,6 +229,9 @@ def row_to_spec(d: dict[str, Any]) -> ElectrodeSpec:
         raise ValueError(f"directed model missing markerpos: {mfn!r}")
     if directed and mlen is None and mfn not in MARKERLEN_UNDEFINED:
         raise ValueError(f"directed model missing markerlen: {mfn!r}")
+    metal = metal_source(d.get("metal"))
+    if directed and metal is None:
+        raise ValueError(f"directed model missing metal parts: {mfn!r}")
     return ElectrodeSpec(
         elmodel=str(d["elmodel"]),
         matfname=mfn,
@@ -216,6 +255,7 @@ def row_to_spec(d: dict[str, Any]) -> ElectrodeSpec:
         markerlen=mlen,
         tail_level=tail_level(mfn, n_lev),
         segment_arc_deg=segment_arc_deg(mfn, directed),
+        metal=metal,
     )
 
 
@@ -237,6 +277,7 @@ __all__ = [
     "_span",
     "build_etage",
     "load_catalogue",
+    "metal_source",
     "row_to_spec",
     "segment_arc_deg",
     "tail_level",

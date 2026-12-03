@@ -12,7 +12,8 @@
 //! `dbsloc.electrodes.layout` on the Python side. Porting it here would create two copies to
 //! keep in step, so `scripts/emit_electrode_geometry.py` runs it once and the result is
 //! embedded as data; `tests/test_electrode_geometry_export.py` fails if the checked-in file
-//! and the live derivation disagree.
+//! and the live derivation disagree. The metal parts of the directional leads (`specs/20` §5)
+//! come the same way.
 
 use std::sync::OnceLock;
 
@@ -57,6 +58,155 @@ pub struct ElectrodeGeometry {
     contact_display_names: SideNames,
     #[serde(rename = "level_names")]
     level_display_names: SideNames,
+    #[serde(default, rename = "metal_parts")]
+    metal: Vec<MetalPart>,
+}
+
+/// Kind of a metal part (`specs/20` §5).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MetalPartKind {
+    Tip,
+    Ring,
+    Segment,
+    Marker,
+    MarkerPiece,
+    Shaft,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MetalMaterial {
+    /// Platinum–iridium contacts and markers.
+    Ptir,
+    /// Inner wires, weak.
+    Conductor,
+}
+
+/// One metal part of a directional lead (`specs/20` §5).
+///
+/// Axial range in distance from the tip apex, radial range from the lead axis, and the
+/// angular interval `[start, end]` in model azimuth (`specs/09` §10.2, counter-clockwise from
+/// start to end) at `z0_mm` and at `z1_mm`; each end varies linearly in z between them, or
+/// between the `knots` when the part has any (a curved edge, `specs/20` §5).
+#[derive(Clone, Debug, Deserialize)]
+pub struct MetalPart {
+    pub kind: MetalPartKind,
+    pub z0_mm: f64,
+    pub z1_mm: f64,
+    pub r_in_mm: f64,
+    pub r_out_mm: f64,
+    pub arc0_deg: [f64; 2],
+    pub arc1_deg: [f64; 2],
+    pub material: MetalMaterial,
+    /// Provenance: catalogue rule, mesh file and its SHA-256, or manufacturer document.
+    pub source: String,
+    /// `[z_mm, start_deg, end_deg]` knots of a piecewise-linear interval, first at `z0_mm`
+    /// with `arc0_deg`, last at `z1_mm` with `arc1_deg`; empty when the interval is linear
+    /// between `arc0_deg` and `arc1_deg`.
+    #[serde(default)]
+    pub knots: Vec<[f64; 3]>,
+}
+
+impl MetalPart {
+    /// A full circle at every z: roll-invariant (`specs/20` §3).
+    pub fn is_full_circle(&self) -> bool {
+        self.arc0_deg[1] - self.arc0_deg[0] >= 360.0 && self.arc1_deg[1] - self.arc1_deg[0] >= 360.0
+    }
+
+    /// Angular interval at `z_mm` (distance from the apex), clamped to the part's axial range;
+    /// linear between the knots, or between `arc0_deg` and `arc1_deg` without knots.
+    pub fn arc_at(&self, z_mm: f64) -> [f64; 2] {
+        let lerp = |za: f64, a: [f64; 2], zb: f64, b: [f64; 2]| {
+            let t = ((z_mm - za) / (zb - za)).clamp(0.0, 1.0);
+            [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
+        };
+        if self.knots.len() < 2 {
+            return lerp(self.z0_mm, self.arc0_deg, self.z1_mm, self.arc1_deg);
+        }
+        let i = self
+            .knots
+            .windows(2)
+            .position(|w| z_mm <= w[1][0])
+            .unwrap_or(self.knots.len() - 2);
+        let (a, b) = (self.knots[i], self.knots[i + 1]);
+        lerp(a[0], [a[1], a[2]], b[0], [b[1], b[2]])
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let nums = [
+            self.z0_mm,
+            self.z1_mm,
+            self.r_in_mm,
+            self.r_out_mm,
+            self.arc0_deg[0],
+            self.arc0_deg[1],
+            self.arc1_deg[0],
+            self.arc1_deg[1],
+        ];
+        if nums.iter().any(|v| !v.is_finite()) {
+            return Err("non-finite value".into());
+        }
+        if !(0.0 <= self.z0_mm && self.z0_mm < self.z1_mm) {
+            return Err(format!("axial range {} .. {}", self.z0_mm, self.z1_mm));
+        }
+        if !(0.0 <= self.r_in_mm && self.r_in_mm < self.r_out_mm) {
+            return Err(format!(
+                "radial range {} .. {}",
+                self.r_in_mm, self.r_out_mm
+            ));
+        }
+        for arc in [self.arc0_deg, self.arc1_deg] {
+            let w = arc[1] - arc[0];
+            if !(0.0..=360.0).contains(&w) {
+                return Err(format!("arc width {w}"));
+            }
+        }
+        if !(0.0..360.0).contains(&self.arc0_deg[0])
+            || (self.arc1_deg[0] - self.arc0_deg[0]).abs() > 180.0
+        {
+            return Err(format!(
+                "arc starts {} / {}",
+                self.arc0_deg[0], self.arc1_deg[0]
+            ));
+        }
+        if !self.knots.is_empty() {
+            let (first, last) = (self.knots[0], self.knots[self.knots.len() - 1]);
+            if self.knots.len() < 3
+                || first != [self.z0_mm, self.arc0_deg[0], self.arc0_deg[1]]
+                || last != [self.z1_mm, self.arc1_deg[0], self.arc1_deg[1]]
+            {
+                return Err("knots must run from (z0, arc0) to (z1, arc1) with 3 or more".into());
+            }
+            for w in self.knots.windows(2) {
+                if w[0][0].partial_cmp(&w[1][0]) != Some(std::cmp::Ordering::Less) {
+                    return Err(format!(
+                        "knot depths {} / {} not increasing",
+                        w[0][0], w[1][0]
+                    ));
+                }
+                if (w[1][1] - w[0][1]).abs() >= 180.0 {
+                    return Err(format!(
+                        "knot starts {} / {} step 180 degrees or more",
+                        w[0][1], w[1][1]
+                    ));
+                }
+            }
+            for k in &self.knots {
+                let w = k[2] - k[1];
+                if !k.iter().all(|v| v.is_finite())
+                    || !(0.0..=360.0).contains(&w)
+                    || (k[1] - self.arc0_deg[0]).abs() > 180.0
+                {
+                    return Err(format!("knot {k:?}"));
+                }
+            }
+        }
+        if (self.kind == MetalPartKind::Shaft) != (self.material == MetalMaterial::Conductor) {
+            return Err(format!("{:?} of material {:?}", self.kind, self.material));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -120,6 +270,12 @@ impl ElectrodeGeometry {
 
     pub fn level_names(&self, side: &str) -> Vec<String> {
         self.level_display_names.side(side).to_vec()
+    }
+
+    /// Metal parts (`specs/20` §5): the contacts in contact order, then the orientation-marker
+    /// parts distal to proximal, then the shaft. Empty for non-directional models.
+    pub fn metal_parts(&self) -> &[MetalPart] {
+        &self.metal
     }
 
     pub fn trajectory_extension_factor(&self) -> f64 {
@@ -239,6 +395,16 @@ fn parse_catalog(json: &str) -> Result<Vec<ElectrodeGeometry>, String> {
             .is_some_and(|a| !(a.is_finite() && a > 0.0 && a < 120.0))
         {
             return Err(format!("{}: segment arc out of range", e.elmodel));
+        }
+        if e.is_directed && e.metal.is_empty() {
+            return Err(format!(
+                "{}: directional model without metal parts",
+                e.elmodel
+            ));
+        }
+        for (i, p) in e.metal.iter().enumerate() {
+            p.check()
+                .map_err(|why| format!("{}: metal part {i}: {why}", e.elmodel))?;
         }
         for (what, names, want) in [
             ("contact", &e.contact_display_names, e.n_contacts),
@@ -517,6 +683,135 @@ mod tests {
         }
         let aleva = by_name("aleva_directstim_directed").expect("catalogued");
         assert_eq!(aleva.marker_len_mm, None);
+    }
+
+    #[test]
+    fn directional_models_carry_metal_parts_and_others_none() {
+        let mut n_directed = 0;
+        for e in catalog() {
+            if !e.is_directed {
+                assert!(e.metal_parts().is_empty(), "{}", e.elmodel);
+                continue;
+            }
+            n_directed += 1;
+            let parts = e.metal_parts();
+            assert!(parts.len() > e.n_contacts, "{}", e.elmodel);
+            assert_eq!(
+                parts.last().map(|p| p.kind),
+                Some(MetalPartKind::Shaft),
+                "{}",
+                e.elmodel
+            );
+            let z1 = e.apex_to_first_level_mm();
+            for (i, p) in parts[..e.n_contacts].iter().enumerate() {
+                let lv = e.contact_level[i];
+                let centre = 0.5 * (p.z0_mm + p.z1_mm);
+                assert!(
+                    close(centre, z1 + e.level_z_mm[lv]),
+                    "{} contact {i}",
+                    e.elmodel
+                );
+                if p.kind == MetalPartKind::Segment {
+                    let [x, y, _] = e.contact_xyz_mm[i];
+                    let mid = (0.5 * (p.arc0_deg[0] + p.arc0_deg[1])).to_radians();
+                    let d = (y.atan2(x) - mid.sin().atan2(mid.cos())).abs();
+                    assert!(d < 1e-5, "{} contact {i}", e.elmodel);
+                    assert!(close(
+                        p.arc0_deg[1] - p.arc0_deg[0],
+                        e.segment_arc_deg().unwrap_or(f64::NAN)
+                    ));
+                } else {
+                    assert!(p.is_full_circle(), "{} contact {i}", e.elmodel);
+                }
+            }
+        }
+        assert_eq!(n_directed, 8);
+    }
+
+    #[test]
+    fn sensight_marker_pieces_face_segments_b_and_a() {
+        for (name, shift) in [("medtronic_b33005", 0.0), ("medtronic_b33015", 3.0)] {
+            let e = by_name(name).expect("catalogued");
+            let pieces: Vec<&MetalPart> = e
+                .metal_parts()
+                .iter()
+                .filter(|p| p.kind == MetalPartKind::MarkerPiece)
+                .collect();
+            assert_eq!(pieces.len(), 2, "{name}");
+            let (distal, proximal) = (pieces[0], pieces[1]);
+            assert!(close(distal.z0_mm, 12.0 + shift) && close(distal.z1_mm, 14.3 + shift));
+            assert!(close(proximal.z0_mm, 14.5 + shift) && close(proximal.z1_mm, 16.8 + shift));
+            let wide_distal = distal.arc_at(distal.z0_mm);
+            let wide_proximal = proximal.arc_at(proximal.z1_mm);
+            assert!((0.5 * (wide_distal[0] + wide_distal[1]) - 210.0).abs() < 1.0);
+            assert!((0.5 * (wide_proximal[0] + wide_proximal[1]) - 90.0).abs() < 1.0);
+            for piece in [distal, proximal] {
+                assert!(piece.knots.len() >= 3, "{name}");
+                for k in &piece.knots {
+                    let at = piece.arc_at(k[0]);
+                    assert!(close(at[0], k[1]) && close(at[1], k[2]), "{name}");
+                }
+                let (a, b) = (piece.knots[0], piece.knots[1]);
+                let mid = piece.arc_at(0.5 * (a[0] + b[0]));
+                assert!(close(mid[0], 0.5 * (a[1] + b[1])), "{name}");
+            }
+            assert!(close(distal.arc_at(-1.0)[0], distal.arc0_deg[0]));
+            assert!(!distal.is_full_circle());
+            assert!(close(distal.r_out_mm, 0.68) && close(proximal.r_out_mm, 0.68));
+            let contact = &e.metal_parts()[1];
+            assert!(close(contact.r_out_mm, 0.68), "{name}");
+        }
+    }
+
+    #[test]
+    fn bad_metal_parts_are_an_error() {
+        let row = |parts: &str, directed: bool| {
+            format!(
+                r#"{{"models": [{{"elmodel": "Bad", "matfname": "bad", "lead_diameter_mm": 1.3,
+                "n_contacts": 1, "contact_length_mm": 1.5, "tip_length_mm": 1.5,
+                "tip_is_contact": false, "eldist_mm": 0.0, "level_z_mm": [0.0],
+                "contact_level": [0], "contact_xyz_mm": [[0,0,0]], "is_directed": {directed},
+                "marker_pos_mm": null, "marker_len_mm": null, "array_span_mm": 1.5,
+                "tail_level": 0, "segment_arc_deg": null,
+                "contact_names": {{"1": ["K0"], "2": ["K8"]}},
+                "level_names": {{"1": ["K0"], "2": ["K8"]}}, "metal_parts": [{parts}]}}]}}"#
+            )
+        };
+        let part = |z0: f64, kind: &str, material: &str| {
+            format!(
+                r#"{{"kind": "{kind}", "z0_mm": {z0}, "z1_mm": 2.0, "r_in_mm": 0.4,
+                "r_out_mm": 0.65, "arc0_deg": [0, 360], "arc1_deg": [0, 360],
+                "material": "{material}", "source": "test"}}"#
+            )
+        };
+        assert!(parse_catalog(&row(&part(1.0, "ring", "ptir"), true)).is_ok());
+        assert!(parse_catalog(&row("", false)).is_ok());
+        assert!(parse_catalog(&row("", true)).is_err_and(|e| e.contains("without metal")));
+        assert!(parse_catalog(&row(&part(2.0, "ring", "ptir"), true)).is_err());
+        assert!(parse_catalog(&row(&part(1.0, "shaft", "ptir"), true)).is_err());
+        assert!(parse_catalog(&row(&part(1.0, "wire", "ptir"), true)).is_err());
+        let knotted = |knots: &str| {
+            format!(
+                r#"{{"kind": "marker_piece", "z0_mm": 1.0, "z1_mm": 2.0, "r_in_mm": 0.4,
+                "r_out_mm": 0.65, "arc0_deg": [10, 100], "arc1_deg": [80, 100],
+                "knots": {knots}, "material": "ptir", "source": "test"}}"#
+            )
+        };
+        let good = parse_catalog(&row(&knotted("[[1,10,100],[1.5,60,100],[2,80,100]]"), true));
+        let p = &good.as_ref().expect("valid knots")[0].metal_parts()[0];
+        assert!(close(p.arc_at(1.25)[0], 35.0) && close(p.arc_at(1.75)[0], 70.0));
+        assert!(close(p.arc_at(5.0)[0], 80.0) && close(p.arc_at(0.0)[0], 10.0));
+        assert!(
+            parse_catalog(&row(&knotted("[[1,10,100],[1.5,60,100],[2,70,100]]"), true)).is_err()
+        );
+        assert!(
+            parse_catalog(&row(&knotted("[[1,10,100],[2.5,60,100],[2,80,100]]"), true)).is_err()
+        );
+        let step = parse_catalog(&row(
+            &knotted("[[1,10,100],[1.5,-165,-100],[2,80,100]]"),
+            true,
+        ));
+        assert!(step.is_err_and(|e| e.contains("step")));
     }
 
     #[test]

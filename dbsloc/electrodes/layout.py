@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Wyss Center for Bio and Neuroengineering
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""Model-frame contact layout for any catalogue row (``specs/09`` §2.2, §3.1–§3.2)."""
+"""Model-frame contact layout for any catalogue row (``specs/09`` §2.2, §3.1–§3.2, ``specs/20`` §5)."""
 
 from __future__ import annotations
 
@@ -9,10 +9,14 @@ import math
 from dataclasses import dataclass
 from typing import Final
 
-from dbsloc.electrodes.spec import ElectrodeSpec
+from dbsloc.electrodes.spec import ElectrodeSpec, MetalPart
 
 __all__ = (
+    "SHAFT_END_FROM_APEX_MM",
+    "SHAFT_R_IN_MM",
+    "SHAFT_R_OUT_MM",
     "ElectrodeLayout",
+    "MetalPart",
     "UnsupportedElectrodeLayout",
     "layout_from_spec",
 )
@@ -22,6 +26,15 @@ _CLOCKWISE_SEGMENTS: Final[frozenset[str]] = frozenset(
 )
 
 _FIRST_SEGMENT_DEG: Final[float] = 90.0
+
+SHAFT_R_IN_MM: Final[float] = 0.20
+SHAFT_R_OUT_MM: Final[float] = 0.40
+SHAFT_END_FROM_APEX_MM: Final[float] = 25.0
+_SHAFT_SOURCE: Final[str] = (
+    "specs/20 §5 (provisional): inner conductors, full circle, r 0.20-0.40 mm, from the "
+    "proximal edge of the most proximal level to 25 mm from the apex"
+)
+_FULL_CIRCLE: Final[tuple[float, float]] = (0.0, 360.0)
 
 
 class UnsupportedElectrodeLayout(ValueError):
@@ -55,6 +68,7 @@ class ElectrodeLayout:
     array_span_mm: float
     tail_level: int
     segment_arc_deg: float | None
+    metal_parts: tuple[MetalPart, ...] = ()
 
     @property
     def n_levels(self) -> int:
@@ -123,6 +137,97 @@ def _level_offsets(
     )
 
 
+def _segment_arc(centre_deg: float, width_deg: float) -> tuple[float, float]:
+    start = (centre_deg - 0.5 * width_deg) % 360.0
+    return (start, start + width_deg)
+
+
+def _metal_parts(
+    spec: ElectrodeSpec,
+    eix: tuple[tuple[int, ...], ...],
+    level_z: list[float],
+    clockwise: bool,
+) -> tuple[MetalPart, ...]:
+    """
+    Metal parts in apex distances (``specs/20`` §5): contacts in contact order, then the
+    measured marker parts distal to proximal, then the shaft.
+    """
+    metal = spec.metal
+    if metal is None:
+        return ()
+    tl = float(spec.tip_length)
+    cl = float(spec.contact_length)
+    z1 = 0.5 * tl if spec.tipiscontact else tl + 0.5 * cl
+    r_out = 0.5 * (
+        float(spec.lead_diameter)
+        if metal.outer_diameter_mm is None
+        else metal.outer_diameter_mm
+    )
+    contact_src = (
+        f"catalogue rule specs/09 §10.1-§10.2; r_out: {metal.outer_diameter_source}; "
+        f"r_in: {metal.contact_r_in_source}"
+    )
+    by_contact: dict[int, MetalPart] = {}
+    step = -120.0 if clockwise else 120.0
+    arc = spec.segment_arc_deg
+    for k, lv in enumerate(eix):
+        centre = z1 + level_z[k]
+        tip = k == 0 and spec.tipiscontact
+        half = 0.5 * (tl if tip else cl)
+        for j, contact_1based in enumerate(lv):
+            if len(lv) == 1:
+                kind, a = ("tip" if tip else "ring"), _FULL_CIRCLE
+            else:
+                if arc is None:
+                    raise UnsupportedElectrodeLayout(
+                        f"{spec.elmodel!r}: segmented level without a segment arc"
+                    )
+                kind, a = "segment", _segment_arc(_FIRST_SEGMENT_DEG + step * j, arc)
+            if tip:
+                if metal.tip_r_in_mm is None or metal.tip_r_in_source is None:
+                    raise UnsupportedElectrodeLayout(
+                        f"{spec.elmodel!r}: tip contact without a measured inner radius"
+                    )
+                r_in = metal.tip_r_in_mm
+                src = (
+                    f"catalogue rule specs/09 §10.1; r_out: {metal.outer_diameter_source}; "
+                    f"r_in: {metal.tip_r_in_source}"
+                )
+            else:
+                r_in, src = metal.contact_r_in_mm, contact_src
+            by_contact[contact_1based] = MetalPart(
+                kind=kind,
+                z0_mm=centre - half,
+                z1_mm=centre + half,
+                r_in_mm=r_in,
+                r_out_mm=r_out,
+                arc0_deg=a,
+                arc1_deg=a,
+                material="ptir",
+                source=src,
+            )
+    parts = [by_contact[i] for i in sorted(by_contact)]
+    parts += sorted(metal.markers, key=lambda p: p.z0_mm)
+    proximal = (
+        z1 + level_z[-1] + 0.5 * (tl if len(eix) == 1 and spec.tipiscontact else cl)
+    )
+    if proximal < SHAFT_END_FROM_APEX_MM:
+        parts.append(
+            MetalPart(
+                kind="shaft",
+                z0_mm=proximal,
+                z1_mm=SHAFT_END_FROM_APEX_MM,
+                r_in_mm=SHAFT_R_IN_MM,
+                r_out_mm=SHAFT_R_OUT_MM,
+                arc0_deg=_FULL_CIRCLE,
+                arc1_deg=_FULL_CIRCLE,
+                material="conductor",
+                source=_SHAFT_SOURCE,
+            )
+        )
+    return tuple(parts)
+
+
 def layout_from_spec(spec: ElectrodeSpec) -> ElectrodeLayout:
     """Resolve a catalogue row to per-contact model coordinates and level membership."""
     eix = tuple(tuple(int(i) for i in lv) for lv in spec.etageidx)
@@ -172,4 +277,5 @@ def layout_from_spec(spec: ElectrodeSpec) -> ElectrodeLayout:
         segment_arc_deg=(
             None if spec.segment_arc_deg is None else float(spec.segment_arc_deg)
         ),
+        metal_parts=_metal_parts(spec, eix, z, clockwise),
     )

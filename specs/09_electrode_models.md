@@ -1,6 +1,6 @@
 # Specification 09 — Electrode Models
 
-**Status:** The catalogue of 73 lead models, its geometry rules (§2.2) and contact display names (§2.3) are implemented in Python (`dbsloc/electrodes/`) and embedded in Rust (`crates/dbsloc-reconstruct/src/electrode_catalog.rs`), including the level spacing and tip-contact length after a tip contact (§10.1, §11; Abbott ActiveTip and SmartFlow followed it only from 2026-11-15); display names in 2D slice export file names, reports and trajectory-planning level names are planned.
+**Status:** The catalogue of 73 lead models, its geometry rules (§2.2) and contact display names (§2.3) are implemented in Python (`dbsloc/electrodes/`) and embedded in Rust (`crates/dbsloc-reconstruct/src/electrode_catalog.rs`), including the level spacing and tip-contact length after a tip contact (§10.1, §11; Abbott ActiveTip and SmartFlow followed it only from 2026-11-15) and the metal parts of the directional models (`20` §5, 2026-12-03); display names in 2D slice export file names, reports and trajectory-planning level names are planned.
 **Depends on:** none. Used by `05` (reconstruction), `06` (orientation), `07` (VTA), `08` (viewer), `10` (PaCER), `12` (`.mat` export), `14` (Lead Group) and `16` (session reports).
 
 ---
@@ -27,10 +27,10 @@ The catalogue has one hand-edited source and two generated files. The derivation
 
 | Step | File | Produced by | Drift guard |
 | ---- | ---- | ----------- | ----------- |
-| Source data | §6.1 of this file; marker values (`MARKERS`), level archetypes (`ARCH`) and the SmartFlow diameters (`build_rows`) in `scripts/emit_electrode_catalogue.py` | hand-edited | — |
+| Source data | §6.1 of this file; marker values (`MARKERS`), level archetypes (`ARCH`) and the SmartFlow diameters (`build_rows`) in `scripts/emit_electrode_catalogue.py`; metal-part measurements of the directional models in `scripts/data/electrode_metal_parts.json` (`20` §5) | hand-edited; the metal-part file by `scripts/measure_marker_geometry.py --leaddbs <dir>` (development tool, needs a Lead-DBS installation) | — |
 | Catalogue | `dbsloc/electrodes/data/catalogue.json` (73 rows) | `scripts/emit_electrode_catalogue.py` | `tests/test_electrode_catalogue_export.py`, `--check` |
 | Python model | `ElectrodeSpec`, `ElectrodeLayout`, display names (§5, §2.3) | `dbsloc/electrodes/archetypes.py` `row_to_spec`, `registry.py`, `layout.py` `layout_from_spec`, `names.py` | `tests/test_electrodes_registry.py`, `tests/test_electrode_names.py` |
-| Embedded geometry | `crates/dbsloc-reconstruct/data/electrode_geometry.json` (schema 3, §2.4) | `scripts/emit_electrode_geometry.py` | `tests/test_electrode_geometry_export.py`, `--check` |
+| Embedded geometry | `crates/dbsloc-reconstruct/data/electrode_geometry.json` (schema 4, §2.4) | `scripts/emit_electrode_geometry.py` | `tests/test_electrode_geometry_export.py`, `--check` |
 | Rust model | `ElectrodeGeometry`, embedded with `include_str!` | `crates/dbsloc-reconstruct/src/electrode_catalog.rs` | unit tests in that file |
 
 Rules:
@@ -58,6 +58,7 @@ Rules:
 | `markerpos` | float or null | Tip apex to orientation-marker centre (§2.2); required for directional models |
 | `markerlen` | float or null | Axial length of the orientation marker; required for directional models except Aleva directSTIM (§2.2) |
 | `archetype` | string | Level structure (table below) |
+| `metal` | object or null | Directional models only: the measured inputs of the metal parts (`20` §5): `outer_diameter_mm` (null = `lead_diameter`) with `outer_diameter_source`, `contact_r_in_mm` / `contact_r_in_source`, `tip_r_in_mm` / `tip_r_in_source` (tip-contact models) and `markers` (marker parts in the fields of `20` §5). Copied from `scripts/data/electrode_metal_parts.json`; the emitter fails unless exactly the directional models have an entry, and `row_to_spec` raises `directed model missing metal parts: '<matfname>'` |
 
 The archetype fixes the level index list `etageidx`: one tuple of 1-based contact indices per level, distal level first. Contacts are numbered consecutively level by level from the distal end and, within a directional level, in segment order A, B, C (§2.2). The archetype sets no length directly, but it fixes the level count `L`, which enters `contact_span`, `tail_level` (§2.1) and the trajectory factor (§2.2).
 
@@ -134,9 +135,9 @@ Implementation:
 - The 3D viewer labels contacts `<name> (R)` / `<name> (L)` and numbers them by position (`R1…`, `L1…`) when the model is not catalogued (`crates/dbsloc-viz/src/scene3d_gpu.rs` `contact_labels`).
 - **Planned:** names in 2D slice export file names (compact form `K0R`), reports and trajectory-planning level names.
 
-### 2.4 Embedded geometry (`electrode_geometry.json`, schema 3)
+### 2.4 Embedded geometry (`electrode_geometry.json`, schema 4)
 
-Top-level keys: `schema` (3), `generator`, `source`, `unsupported` (models `layout_from_spec` rejected, each with a reason; must be empty) and `models`, one record per model sorted by display name. Numbers are rounded to 6 decimals.
+Top-level keys: `schema` (4; schema 4 of 2026-12-03 added `metal_parts`), `generator`, `source`, `unsupported` (models `layout_from_spec` rejected, each with a reason; must be empty) and `models`, one record per model sorted by display name. Numbers are rounded to 6 decimals.
 
 | Record field | Meaning |
 | ------------ | ------- |
@@ -147,8 +148,9 @@ Top-level keys: `schema` (3), `generator`, `source`, `unsupported` (models `layo
 | `contact_xyz_mm` | Reference point of each contact in the model frame (§3.2, §10) |
 | `name_style`, `name_start` | `numeric` or `level_letter`; start number per side (§2.3) |
 | `contact_names`, `level_names` | Display names per side `"1"` / `"2"` (§2.3) |
+| `metal_parts` | Metal parts (`20` §5) built by `layout.py` `ElectrodeLayout.metal_parts`: contacts in contact order, marker parts distal to proximal, shaft; empty for non-directional models. A part with a curved edge (the SenSight marker pieces) carries `knots`, written only when present |
 
-`electrode_catalog.rs` `parse_catalog` validates the file on first use: per model, `contact_level` and `contact_xyz_mm` have `n_contacts` entries, `tail_level` is a valid level, `segment_arc_deg` lies strictly between 0° and 120°, and each side has one name per contact and per level. If any check fails, the catalogue is empty and every lookup fails. Derived accessors of `ElectrodeGeometry`:
+`electrode_catalog.rs` `parse_catalog` validates the file on first use: per model, `contact_level` and `contact_xyz_mm` have `n_contacts` entries, `tail_level` is a valid level, `segment_arc_deg` lies strictly between 0° and 120°, each side has one name per contact and per level, a directional model has metal parts and every metal part follows the rules of `20` §5. If any check fails, the catalogue is empty and every lookup fails. Derived accessors of `ElectrodeGeometry`:
 
 | Accessor | Meaning |
 | -------- | ------- |
@@ -157,6 +159,7 @@ Top-level keys: `schema` (3), `generator`, `source`, `unsupported` (models `layo
 | `model_fiducials` | `head`, `tail`, `x`, `y` in the model frame (§2.2) |
 | `trajectory_extension_factor`, `trajectory_extension_mm`, `trajectory` | Trajectory rule (§2.2) |
 | `contact_names`, `level_names` | §2.3 |
+| `metal_parts` | `20` §5 (`MetalPart`, `MetalPartKind`, `MetalMaterial`; `MetalPart::arc_at`, piecewise linear between `knots`, `is_full_circle`) |
 
 ---
 
@@ -393,7 +396,7 @@ All with an insulating tip.
 
 - Four directional levels (contacts 1–3, 4–6, 7–9, 10–12), no ring; Ø 1.35 mm with a rounded cap (§2.2); insulating 1.1 mm tip; pitch 2.0 mm; array span 7.5 mm.
 - Level centres from the apex: 1.85, 3.85, 5.85, 7.85 mm. Lead-DBS's electrode template puts them 0.03 mm more distal (1.82, 3.82, 5.82, 7.82 mm).
-- Segments clockwise (B at 330°, C at 210°), arc 85°.
+- Segments clockwise (B at 330°, C at 210°), arc 85°. Lead-DBS's segment meshes differ (known, not adopted): vertex centroids 4–5° clockwise of these azimuths and outer arcs 75° wide (measured 2026-12-03, `20` §5).
 - No marker geometry: `markerpos` 13 mm unverified, `markerlen` null; automatic orientation detection unsupported (§8).
 
 ### 7.14 SmartFlow NGS-NC-06
@@ -417,6 +420,8 @@ The orientation stage decides support from the model, not from `isdio_supported`
 | Medtronic B33005, B33015 | `unsupported_model` |
 | Aleva directSTIM Directed | `unsupported_model` |
 | every non-directional model | `not_directed` |
+
+**Metal parts (`20` §5, implemented 2026-12-03).** Every directional model carries its metal parts (contacts, orientation-marker parts measured on the Lead-DBS meshes, shaft) in the catalogue and `ElectrodeGeometry::metal_parts()`, the input of the detector of `20`; the support rule and the statuses above do not change until that detector lands.
 
 The catalogue flag `isdio_supported` records Lead-DBS's support; it is `true` for Medtronic B33005 / B33015, for which Lead-DBS has a Medtronic-specific method that this implementation does not provide (`06` §10.2).
 
@@ -514,7 +519,7 @@ The catalogue uses the Lead-DBS `elspec` field names where the meaning is the sa
 
 ## 13. Acceptance criteria
 
-Tests: `tests/test_electrodes_registry.py`, `tests/test_electrode_catalogue_export.py`, `tests/test_electrode_geometry_export.py`, `tests/test_electrode_names.py`, `tests/test_reconstruction_io_tail.py`, and the Rust unit tests in `electrode_catalog.rs`, `tail_fiducial.rs`, `orientation.rs` (`support_follows_the_family_table`), `trac.rs` (`tip_contact_metal_spans_the_tip_length_around_level_zero`), `electrode_mesh.rs`, `plausibility.rs` and `crates/dbsloc-vat/src/geometry.rs` (`tip_contact_spans_the_tip_length`).
+Tests: `tests/test_electrodes_registry.py`, `tests/test_electrode_catalogue_export.py`, `tests/test_electrode_geometry_export.py`, `tests/test_electrode_metal_parts.py`, `tests/test_electrode_names.py`, `tests/test_reconstruction_io_tail.py`, and the Rust unit tests in `electrode_catalog.rs`, `tail_fiducial.rs`, `orientation.rs` (`support_follows_the_family_table`), `trac.rs` (`tip_contact_metal_spans_the_tip_length_around_level_zero`), `electrode_mesh.rs`, `plausibility.rs` and `crates/dbsloc-vat/src/geometry.rs` (`tip_contact_spans_the_tip_length`).
 
 1. **Catalogue:** 73 models; each resolves by display name and by `matfname`; `catalogue.json` and `electrode_geometry.json` equal a fresh emitter run; `unsupported` is empty.
 2. **Level structure:** the levels cover contacts 1..N exactly once; every level has 1 or 3 contacts; every `contact_spacing` list has exactly `L − 1` entries; `level_z_mm[0] = 0`; each contact's z equals its level depth; rings lie on the axis and segments at radius `r`.
