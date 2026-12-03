@@ -58,6 +58,29 @@ skull must line up with the MRI. If it does not, reject it and run *Coregister* 
 with the other engine. Otherwise correct the lead in *Refine localization*
 ([Checking and correcting the electrodes](guide/correction.md)).
 
+## Downloads
+
+**Downloads fail behind an institutional proxy ("actively refused", "cannot reach …", certificate
+errors).** Connectome, template, atlas and backdrop downloads (and the Lead-Tutor upload) look for
+a proxy in this order:
+
+1. the environment variables `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`, for example
+   `HTTPS_PROXY=http://proxy.example.org:8080`; hosts listed in `NO_PROXY` (for example
+   `.harvard.edu,figshare.com`) are reached directly;
+2. on Windows, for `https` addresses, the proxy of your user account in *Settings > Network &
+   internet > Proxy*: a manual proxy with its exceptions, a setup script (PAC) or *Automatically
+   detect settings*, the same settings your browser uses. Changes are picked up within 10
+   minutes. If that proxy refuses the connection or asks for a Windows sign-in (NTLM), the
+   download is tried once without it;
+3. otherwise a direct connection.
+
+Server certificates are checked against the certificate store of the operating system, so a proxy
+that inspects encrypted traffic works when your IT department has installed its certificate on
+the computer (on Linux without a system certificate bundle, the built-in list of public
+certificate authorities is used). If downloads still fail, ask your IT department for the proxy address and set
+`HTTPS_PROXY` before starting the application. A long connectome download that is interrupted
+resumes where it stopped, and an expired download link is requested again automatically.
+
 ## The application closed unexpectedly
 
 On the next start it says so and offers *Open log folder*. Please send us the log, after checking

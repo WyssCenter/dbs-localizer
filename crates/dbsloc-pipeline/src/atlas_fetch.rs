@@ -16,6 +16,7 @@ use serde_json::json;
 
 use crate::connectome_fetch::{user_agent, DownloadLock, ErrorCode, INSTALL_RECORD};
 use crate::sha256::{hex, Sha256};
+use crate::system_proxy::call_direct_fallback;
 use crate::template_catalog::user_data_dir;
 use crate::template_fetch::{download_agent_with, is_cancelled, AgentStyle, CHUNK, PROGRESS_STEP};
 use crate::version::utc_now_rfc3339;
@@ -785,7 +786,8 @@ enum ReqErr {
 }
 
 struct Remote<'a> {
-    agent: ureq::Agent,
+    style: AgentStyle,
+    bytes: u64,
     url: String,
     etag: Option<String>,
     validator: Option<String>,
@@ -795,13 +797,18 @@ struct Remote<'a> {
 }
 
 impl Remote<'_> {
+    fn agent(&self) -> ureq::Agent {
+        download_agent_with(&self.url, self.bytes, &self.style)
+    }
+
     fn head(&self) -> Res<Head> {
-        let resp = self
-            .agent
-            .head(&self.url)
-            .header("Accept-Encoding", "identity")
-            .call()
-            .map_err(|e| host_err(format!("cannot reach {}: {e}", host_of(&self.url))))?;
+        let resp = call_direct_fallback(&self.url, |_| {
+            self.agent()
+                .head(&self.url)
+                .header("Accept-Encoding", "identity")
+                .call()
+        })
+        .map_err(|e| host_err(format!("cannot reach {}: {e}", host_of(&self.url))))?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(host_err(format!(
@@ -838,26 +845,27 @@ impl Remote<'_> {
         end: u64,
         conditional: bool,
     ) -> Result<(ureq::BodyReader<'static>, u64), ReqErr> {
-        let mut req = self
-            .agent
-            .get(&self.url)
-            .header("Accept-Encoding", "identity")
-            .header("Range", format!("bytes={start}-{}", end - 1));
         let validator = self.validator.as_deref().filter(|_| conditional);
-        if let Some(v) = validator {
-            req = req.header("If-Range", v);
-        }
-        let resp = req
-            .config()
-            .timeout_recv_body(Some(request_timeout(end - start)))
-            .build()
-            .call()
-            .map_err(|e| match e {
-                ureq::Error::BadUri(_) | ureq::Error::Http(_) => {
-                    ReqErr::Fatal(host_err(format!("bad request URL {}: {e}", self.url)))
-                }
-                e => ReqErr::Retry(e.to_string()),
-            })?;
+        let resp = call_direct_fallback(&self.url, |_| {
+            let mut req = self
+                .agent()
+                .get(&self.url)
+                .header("Accept-Encoding", "identity")
+                .header("Range", format!("bytes={start}-{}", end - 1));
+            if let Some(v) = validator {
+                req = req.header("If-Range", v);
+            }
+            req.config()
+                .timeout_recv_body(Some(request_timeout(end - start)))
+                .build()
+                .call()
+        })
+        .map_err(|e| match e {
+            ureq::Error::BadUri(_) | ureq::Error::Http(_) => {
+                ReqErr::Fatal(host_err(format!("bad request URL {}: {e}", self.url)))
+            }
+            e => ReqErr::Retry(e.to_string()),
+        })?;
         let host = host_of(&self.url);
         match resp.status().as_u16() {
             206 => {}
@@ -1483,7 +1491,8 @@ impl Job<'_> {
             manual_redirects: true,
         };
         let mut remote = Remote {
-            agent: download_agent_with(self.atlas.bytes, &style),
+            style,
+            bytes: self.atlas.bytes,
             url,
             etag: None,
             validator: None,

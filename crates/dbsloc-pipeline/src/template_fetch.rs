@@ -152,8 +152,8 @@ fn body_timeout(pinned_size: u64) -> Duration {
     BODY_TIMEOUT_FLOOR.max(Duration::from_secs(pinned_size / MIN_BODY_BYTES_PER_SEC))
 }
 
-fn download_agent(pinned_size: u64) -> ureq::Agent {
-    download_agent_with(pinned_size, &AgentStyle::default())
+fn download_agent(url: &str, pinned_size: u64) -> ureq::Agent {
+    download_agent_with(url, pinned_size, &AgentStyle::default())
 }
 
 /// Agent settings beyond the shared timeouts: the connectome downloader (`specs/15` §4.4) sets a
@@ -164,8 +164,21 @@ pub(crate) struct AgentStyle {
     pub manual_redirects: bool,
 }
 
-pub(crate) fn download_agent_with(pinned_size: u64, style: &AgentStyle) -> ureq::Agent {
-    let mut b = ureq::Agent::config_builder()
+pub(crate) fn network_config(
+    builder: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
+    url: &str,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    builder
+        .proxy(crate::system_proxy::proxy_for(url))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(crate::system_proxy::root_certs())
+                .build(),
+        )
+}
+
+pub(crate) fn download_agent_with(url: &str, pinned_size: u64, style: &AgentStyle) -> ureq::Agent {
+    let mut b = network_config(ureq::Agent::config_builder(), url)
         .timeout_resolve(Some(CONNECT_TIMEOUT))
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_send_request(Some(CONNECT_TIMEOUT))
@@ -193,10 +206,10 @@ pub(crate) fn stream_download(
     cancel: &AtomicBool,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<String, String> {
-    let response = download_agent(pinned_size)
-        .get(url)
-        .call()
-        .map_err(|x| io_err(&format!("download of {url} failed"), x))?;
+    let response = crate::system_proxy::call_direct_fallback(url, |_| {
+        download_agent(url, pinned_size).get(url).call()
+    })
+    .map_err(|x| io_err(&format!("download of {url} failed"), x))?;
     let total = response.body().content_length().unwrap_or(pinned_size);
     on_event(StreamEvent::Started(total));
     let mut reader = response

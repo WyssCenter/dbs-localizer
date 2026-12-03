@@ -43,9 +43,15 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 pyo3 = { version = "0.30", optional = true, features = ["extension-module", "abi3-py312"] }
-ureq = "3"
+ureq = { version = "3", features = ["platform-verifier"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }
+
+[target.'cfg(not(any(windows, target_vendor = "apple")))'.dependencies]
+rustls-native-certs = "0.8"
 
 [dev-dependencies]
 tempfile = "3"

@@ -721,7 +721,7 @@ pub fn truncate_chars(s: &str, n: usize) -> String {
 }
 
 pub fn post_payload(url: &str, user_id: &str, body: &[u8]) -> Result<StatusAndText, String> {
-    let config = ureq::Agent::config_builder()
+    let config = crate::template_fetch::network_config(ureq::Agent::config_builder(), url)
         .http_status_as_error(false)
         .timeout_connect(Some(REQUEST_TIMEOUT))
         .timeout_send_request(Some(REQUEST_TIMEOUT))

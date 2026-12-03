@@ -68,6 +68,7 @@ pub mod space_bridge;
 pub mod stage_impl;
 pub mod stages;
 pub mod subject_summary;
+mod system_proxy;
 pub mod template_catalog;
 pub mod template_contacts;
 pub mod template_fetch;
