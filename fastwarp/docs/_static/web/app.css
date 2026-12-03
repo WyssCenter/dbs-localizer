@@ -1,0 +1,702 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wyss Center for Bio and Neuroengineering
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+.fw-subtitle {
+  font-size: 1.25rem;
+  color: var(--pst-color-text-muted);
+  margin: -0.5rem 0 1.5rem;
+}
+
+.fw-demo [hidden] {
+  display: none !important;
+}
+
+.fw-demo {
+  border: 1px solid var(--pst-color-border);
+  border-radius: 12px;
+  padding: 1.5rem 1.5rem 1rem;
+  margin: 1.5rem 0 2.5rem;
+  max-width: 44rem;
+}
+
+.fw-demo fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: 1.25rem;
+}
+
+.fw-demo .fw-pick {
+  display: grid;
+  gap: 0.25rem;
+  font-weight: 600;
+  border: 1px dashed var(--pst-color-border);
+  border-radius: 6px;
+  padding: 0.75rem;
+}
+
+.fw-demo .fw-pick.fw-drag {
+  border-color: var(--pst-color-primary);
+  box-shadow: 0 0 0 2px var(--pst-color-primary);
+  background: var(--pst-color-surface);
+}
+
+.fw-demo .fw-drop {
+  font-weight: normal;
+  font-size: 0.85em;
+  color: var(--pst-color-text-muted);
+}
+
+.fw-demo .fw-hint {
+  font-weight: normal;
+  font-size: 0.85em;
+  color: var(--pst-color-text-muted);
+}
+
+.fw-demo .fw-pick-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.25rem;
+}
+
+.fw-demo .fw-pick {
+  position: relative;
+}
+
+.fw-demo .fw-file-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.fw-demo .fw-choose {
+  flex: none;
+  border: 1px solid var(--pst-color-primary);
+  border-radius: 6px;
+  color: var(--pst-color-primary);
+  padding: 0.35rem 1rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.fw-demo .fw-pick:hover .fw-choose {
+  background: color-mix(in srgb, var(--pst-color-primary) 8%, transparent);
+}
+
+.fw-demo .fw-file-input:focus-visible + .fw-choose {
+  outline: 2px solid var(--pst-color-primary);
+  outline-offset: 2px;
+}
+
+.fw-demo .fw-file-input:disabled + .fw-choose {
+  border-color: var(--pst-color-border);
+  color: var(--pst-color-text-muted);
+  background: transparent;
+  cursor: not-allowed;
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .fw-demo .fw-drop {
+    display: none;
+  }
+}
+
+.fw-demo .fw-name {
+  display: block;
+  font-weight: normal;
+  font-size: 0.9em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.fw-demo .fw-sample-line {
+  margin: 1rem 0 0;
+  color: var(--pst-color-text-muted);
+}
+
+.fw-demo .fw-sample-line button {
+  margin-left: 0.5rem;
+}
+
+.fw-demo #fw-sample-state {
+  margin-left: 0.5rem;
+}
+
+.fw-demo .fw-run-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  justify-content: space-between;
+  gap: 1rem 1.5rem;
+  margin-top: 1.5rem;
+}
+
+.fw-demo .fw-grid-label {
+  display: grid;
+  gap: 0.25rem;
+  font-weight: 600;
+}
+
+.fw-demo select {
+  border-radius: 6px;
+  font-weight: normal;
+  width: 15rem;
+  max-width: 100%;
+}
+
+.fw-demo .fw-actions {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 0.75rem;
+  align-items: center;
+}
+
+.fw-demo .fw-run-hint {
+  font-size: 0.85em;
+  color: var(--pst-color-text-muted);
+}
+
+.fw-demo .fw-run-hint:empty {
+  display: none;
+}
+
+.fw-demo button,
+.fw-demo .fw-button {
+  display: inline-block;
+  border: 1px solid var(--pst-color-primary);
+  border-radius: 6px;
+  background: var(--pst-color-primary);
+  color: var(--pst-color-primary-text, #fff);
+  padding: 0.4rem 1.25rem;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.fw-demo .fw-secondary {
+  background: transparent;
+  color: var(--pst-color-primary);
+}
+
+.fw-demo button[disabled] {
+  background: var(--pst-color-surface);
+  border-color: var(--pst-color-border);
+  color: var(--pst-color-text-muted);
+  cursor: not-allowed;
+}
+
+.fw-demo #fw-run {
+  min-width: 6rem;
+  font-weight: 600;
+}
+
+.fw-demo #fw-download {
+  order: -1;
+  font-weight: 600;
+}
+
+.fw-demo button:focus-visible,
+.fw-demo .fw-button:focus-visible,
+.fw-demo summary:focus-visible,
+.fw-demo input:focus-visible,
+.fw-demo select:focus-visible {
+  outline: 2px solid var(--pst-color-primary);
+  outline-offset: 2px;
+}
+
+.fw-demo .fw-small {
+  font-size: 0.85em;
+  color: var(--pst-color-text-muted);
+  margin: 0.75rem 0 0;
+}
+
+.fw-demo .fw-small:empty {
+  display: none;
+}
+
+.fw-demo .fw-message {
+  border-left: 4px solid var(--pst-color-info);
+  padding: 0.5rem 0.75rem;
+  margin: 0 0 1rem;
+  background: var(--pst-color-surface);
+}
+
+.fw-demo .fw-message[data-kind="error"] {
+  border-left-color: var(--pst-color-danger);
+}
+
+.fw-demo .fw-message[data-kind="warning"] {
+  border-left-color: var(--pst-color-warning);
+}
+
+.fw-demo .fw-message:has(+ .fw-report:not([hidden])) {
+  margin-bottom: 0;
+}
+
+.fw-demo .fw-report {
+  border-left: 4px solid var(--pst-color-danger);
+  padding: 0.25rem 0.75rem 0.75rem;
+  margin: 0 0 1rem;
+  background: var(--pst-color-surface);
+  font-size: 0.9em;
+}
+
+.fw-demo .fw-report[data-kind="warning"] {
+  border-left-color: var(--pst-color-warning);
+}
+
+.fw-demo .fw-report-lead {
+  margin: 0 0 0.6rem;
+  color: var(--pst-color-text-muted);
+}
+
+.fw-demo .fw-report-actions,
+.fw-demo .fw-device-report {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.fw-demo .fw-device-report {
+  margin: 0.75rem 0 0.25rem;
+}
+
+.fw-demo .fw-report-actions button,
+.fw-demo .fw-report-actions .fw-button,
+.fw-demo .fw-device-report button,
+.fw-demo .fw-device-report .fw-button {
+  padding: 0.3rem 0.85rem;
+  font-size: 0.95em;
+}
+
+.fw-demo .fw-report .fw-small {
+  margin-top: 0.5rem;
+}
+
+.fw-demo .fw-report .fw-log {
+  max-height: 18rem;
+}
+
+.fw-demo .fw-status {
+  margin: 1.25rem 0 0;
+}
+
+.fw-demo .fw-status:has(#fw-stage:empty) {
+  display: none;
+}
+
+.fw-demo progress {
+  display: block;
+  width: 100%;
+  height: 6px;
+  border: 0;
+  border-radius: 6px;
+  appearance: none;
+  accent-color: var(--pst-color-primary);
+  background: var(--pst-color-border);
+  overflow: hidden;
+}
+
+.fw-demo progress::-webkit-progress-bar {
+  background: var(--pst-color-border);
+  border-radius: 6px;
+}
+
+.fw-demo progress::-webkit-progress-value {
+  background: var(--pst-color-primary);
+  border-radius: 6px;
+}
+
+.fw-demo progress::-moz-progress-bar {
+  background: var(--pst-color-primary);
+  border-radius: 6px;
+}
+
+.fw-demo .fw-statusline {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 0.4rem;
+  font-size: 0.85em;
+  color: var(--pst-color-text-muted);
+}
+
+.fw-demo .fw-more {
+  margin-top: 0.75rem;
+  font-size: 0.85em;
+  color: var(--pst-color-text-muted);
+}
+
+.fw-demo .fw-more summary {
+  cursor: pointer;
+}
+
+.fw-demo .fw-more summary code {
+  font-size: 1em;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+}
+
+.fw-demo .fw-logbox:has(#fw-log:empty) {
+  display: none;
+}
+
+.fw-demo .fw-log {
+  max-height: 14rem;
+  overflow: auto;
+  font-size: 0.9em;
+  margin: 0.5rem 0 0;
+  white-space: pre-wrap;
+}
+
+.fw-demo .fw-meta {
+  margin-top: 1.25rem;
+  font-size: 0.85em;
+  color: var(--pst-color-text-muted);
+}
+
+.fw-demo .fw-meta p {
+  margin: 0;
+}
+
+.fw-demo .fw-meta p:empty {
+  display: none;
+}
+
+.fw-demo .fw-meta .fw-more {
+  margin-top: 0;
+}
+
+.fw-demo dl.fw-adapter {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.15rem 1rem;
+  margin: 0.5rem 0 0;
+}
+
+.fw-demo dl.fw-adapter dt {
+  font-weight: 600;
+}
+
+.fw-demo dl.fw-adapter dd {
+  font-family: var(--pst-font-family-monospace);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.fw-demo button,
+.fw-demo .fw-button {
+  font-weight: 600;
+  transition: transform 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+
+.fw-demo button:not(.fw-secondary):not([disabled]),
+.fw-demo .fw-button:not(.fw-secondary) {
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08), 0 3px 10px color-mix(in srgb, var(--pst-color-primary) 25%, transparent);
+}
+
+.fw-demo button:not(.fw-secondary):not([disabled]):hover,
+.fw-demo .fw-button:not(.fw-secondary):hover {
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgb(0 0 0 / 0.1), 0 6px 16px color-mix(in srgb, var(--pst-color-primary) 32%, transparent);
+}
+
+.fw-demo .fw-secondary:not([disabled]):hover {
+  background: color-mix(in srgb, var(--pst-color-primary) 8%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fw-demo button,
+  .fw-demo .fw-button {
+    transition: none;
+  }
+}
+
+.fw-demo select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 0.45rem 2.25rem 0.45rem 0.75rem;
+  border: 1px solid var(--pst-color-border);
+  border-radius: 6px;
+  background-color: var(--pst-color-background);
+  color: var(--pst-color-text-base);
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--pst-color-text-muted) 50%),
+    linear-gradient(135deg, var(--pst-color-text-muted) 50%, transparent 50%);
+  background-position: calc(100% - 1.1rem) 52%, calc(100% - 0.8rem) 52%;
+  background-size: 0.3rem 0.3rem;
+  background-repeat: no-repeat;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.fw-demo select:hover:not(:disabled) {
+  border-color: var(--pst-color-primary);
+}
+
+.fw-demo select:focus-visible {
+  outline: none;
+  border-color: var(--pst-color-primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--pst-color-primary) 25%, transparent);
+}
+
+.fw-demo select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fw-demo select {
+    transition: none;
+  }
+}
+
+.fw-demo .fw-viewer {
+  margin-top: 1.75rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--pst-color-border);
+}
+
+.fw-demo .fw-viewer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin: 0 0 0.75rem;
+}
+
+.fw-demo .fw-viewer-title {
+  font-weight: 600;
+  margin: 0;
+}
+
+.fw-demo .fw-viewer-head button {
+  padding: 0.3rem 0.85rem;
+  font-size: 0.9em;
+}
+
+.fw-demo .fw-note {
+  margin: 0.75rem 0 0;
+  font-size: 0.85em;
+  color: var(--pst-color-text-muted);
+}
+
+.fw-demo .fw-break {
+  display: none;
+}
+
+.fw-demo .fw-viewer.fw-full {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 1rem;
+  overflow: auto;
+  background: var(--pst-color-background);
+  color: var(--pst-color-text-base);
+}
+
+.fw-demo .fw-viewer.fw-full.fw-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  height: 100dvh;
+}
+
+.fw-demo .fw-viewer.fw-full .fw-views {
+  flex: none;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  justify-content: center;
+}
+
+.fw-demo .fw-viewer.fw-full .fw-view {
+  flex: none;
+}
+
+.fw-demo .fw-viewer.fw-full .fw-views[data-layout="grid"] .fw-break {
+  display: block;
+  flex-basis: 100%;
+  height: 0;
+}
+
+.fw-demo .fw-viewer.fw-full .fw-views[data-layout="grid"] .fw-view[data-axis="2"] {
+  flex: none;
+}
+
+html.fw-noscroll {
+  overflow: hidden;
+}
+
+.fw-demo .fw-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1.5rem;
+}
+
+.fw-demo .fw-seg {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.fw-demo .fw-seg button,
+.fw-demo .fw-control button {
+  padding: 0.3rem 0.85rem;
+  font-size: 0.9em;
+}
+
+.fw-demo .fw-controls {
+  margin: 0.9rem 0 1rem;
+  min-height: 2.1rem;
+  display: flex;
+  align-items: center;
+}
+
+.fw-demo .fw-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  width: 100%;
+  margin: 0;
+  font-size: 0.9em;
+}
+
+.fw-demo label.fw-control {
+  flex-wrap: nowrap;
+}
+
+.fw-demo .fw-control input[type="range"] {
+  flex: 1 1 8rem;
+  min-width: 0;
+}
+
+.fw-demo .fw-small-inline {
+  color: var(--pst-color-text-muted);
+}
+
+.fw-demo .fw-views {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+.fw-demo .fw-view {
+  flex: var(--fw-grow, 1) 1 0;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.fw-demo .fw-view canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #000;
+  border-radius: 6px;
+  cursor: crosshair;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.fw-demo .fw-view figcaption {
+  margin: 0.35rem 0 0;
+  padding: 0;
+  text-align: left;
+  font-size: 0.85em;
+  color: var(--pst-color-text-muted);
+}
+
+.fw-demo .fw-view input[type="range"] {
+  display: block;
+  width: 100%;
+  margin: 0.15rem 0 0;
+}
+
+.fw-demo input[type="range"] {
+  accent-color: var(--pst-color-primary);
+}
+
+@media (max-width: 600px) {
+  .fw-demo .fw-seg {
+    gap: 0.3rem;
+  }
+
+  .fw-demo .fw-seg button {
+    padding: 0.3rem 0.55rem;
+    font-size: 0.85em;
+  }
+
+  .fw-demo .fw-views {
+    flex-wrap: wrap;
+  }
+
+  .fw-demo .fw-view[data-axis="2"] {
+    flex: 1 1 100%;
+  }
+
+  .fw-demo .fw-view[data-axis="1"],
+  .fw-demo .fw-view[data-axis="0"] {
+    flex: 1 1 calc(50% - 0.375rem);
+  }
+}
+
+@media (max-width: 600px) {
+  .fw-demo {
+    padding: 1.25rem 1rem 0.75rem;
+  }
+
+  .fw-demo .fw-run-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .fw-demo select {
+    width: 100%;
+  }
+
+  .fw-demo .fw-actions {
+    flex-wrap: wrap;
+  }
+
+  .fw-demo .fw-actions > button,
+  .fw-demo .fw-actions > .fw-button {
+    flex: 1 1 100%;
+    text-align: center;
+  }
+
+  .fw-demo .fw-run-hint {
+    flex: 1 1 100%;
+    order: -2;
+  }
+
+  .fw-demo .fw-report-actions > button,
+  .fw-demo .fw-report-actions > .fw-button {
+    flex: 1 1 100%;
+    text-align: center;
+  }
+}

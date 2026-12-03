@@ -3,12 +3,13 @@
 
 """ANTsPy-compatible registration and resampling: a drop-in subset of ``ants``.
 
-:func:`registration` and :func:`apply_transforms` take the arguments of ANTsPy's
-``ants.registration`` and ``ants.apply_transforms`` (ANTsPy 0.6.3) and return what they return.
-Each call builds the ``antsRegistration`` or ``antsApplyTransforms`` argument list ANTsPy would
-build and runs it with the ANTs compatibility mode of the ``fastwarp`` command line
-(``fastwarp ants-registration``, ``fastwarp ants-apply-transforms``), with the images held in
-memory. The registration runs on the GPU; resampling runs on the CPU.
+:func:`registration`, :func:`apply_transforms` and :func:`joint_label_fusion` take the arguments
+of ANTsPy's ``ants.registration``, ``ants.apply_transforms`` and ``ants.joint_label_fusion``
+(ANTsPy 0.6.3) and return what they return. Each call builds the ``antsRegistration``,
+``antsApplyTransforms`` or ``antsJointFusion`` argument list ANTsPy would build and runs it with
+the ANTs compatibility mode of the ``fastwarp`` command line (``fastwarp ants-registration``,
+``fastwarp ants-apply-transforms``, ``fastwarp ants-joint-fusion``), with the images held in
+memory. The registration runs on the GPU; resampling and label fusion run on the CPU.
 
 Anything that would change the result and that FastWarp does not support raises
 :class:`UnsupportedArgument` before any work. Arguments that ANTsPy itself ignores for the chosen
@@ -25,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import math
 import os
+import re
 import sys
 import tempfile
 import warnings
@@ -36,11 +38,18 @@ import numpy as np
 
 from . import _core
 from ._api import _grid_args, _image_args, _prepared_prefix
-from ._core import CancelToken, GpuCapacityError, GpuUnavailableError, UnsupportedArgument
+from ._core import (
+    AdapterNotFoundError,
+    CancelToken,
+    GpuCapacityError,
+    GpuUnavailableError,
+    HostMemoryError,
+    UnsupportedArgument,
+)
 
 UnsupportedArgument.__module__ = "fastwarp.ants"
 
-__all__ = ["UnsupportedArgument", "apply_transforms", "registration"]
+__all__ = ["UnsupportedArgument", "apply_transforms", "joint_label_fusion", "registration"]
 
 _REG = "registration"
 _APPLY = "apply_transforms"
@@ -162,8 +171,8 @@ _MOVING = "<moving>.nii"
 _WARPED_MOVING = "<warpedmovout>.nii"
 _WARPED_FIXED = "<warpedfixout>.nii"
 _MASK = "<mask>.nii"
-_EXTRA_FIXED = "<extra_fixed_0>.nii"
-_EXTRA_MOVING = "<extra_moving_0>.nii"
+_MOVING_MASK = "<moving_mask>.nii"
+_EXTRA_NAME = re.compile(r"<extra_(fixed|moving)_(\d+)>\.nii")
 
 _LABELS = {
     _FIXED: "fixed",
@@ -171,13 +180,16 @@ _LABELS = {
     _WARPED_MOVING: "warpedmovout",
     _WARPED_FIXED: "warpedfixout",
     _MASK: "mask",
-    _EXTRA_FIXED: "multivariate_extras[0][1]",
-    _EXTRA_MOVING: "multivariate_extras[0][2]",
+    _MOVING_MASK: "moving_mask",
     "--initial-moving-transform": "initial_transform",
 }
 
 
-def _registration_names() -> dict[str, str]:
+def _extra_name(kind: str, i: int) -> str:
+    return f"<extra_{kind}_{i}>.nii"
+
+
+def _registration_names(extras: int) -> dict[str, str]:
     """The names the argument list of :func:`registration` gives the images it holds in memory:
     no brackets or commas, which the argument syntax of ANTs reserves."""
     return {
@@ -186,16 +198,29 @@ def _registration_names() -> dict[str, str]:
         "warpedmovout": _WARPED_MOVING,
         "warpedfixout": _WARPED_FIXED,
         "mask": _MASK,
-        "extra_fixed": _EXTRA_FIXED,
-        "extra_moving": _EXTRA_MOVING,
+        "moving_mask": _MOVING_MASK,
+        **{
+            f"extra_{kind}{f'_{i}' if i else ''}": _extra_name(kind, i)
+            for i in range(extras)
+            for kind in ("fixed", "moving")
+        },
     }
+
+
+def _extra_metric(names: dict[str, str], i: int, name: Any, weight: Any, radius: Any) -> str:
+    suffix = f"_{i}" if i else ""
+    fixed = names["extra_fixed" + suffix]
+    moving = names["extra_moving" + suffix]
+    return f"{name}[{fixed},{moving},{weight},{radius}]"
 
 
 def _readable(text: str) -> str:
     """``text`` with the in-memory image names replaced by the names of the arguments."""
     for name, label in _LABELS.items():
         text = text.replace(name, label)
-    return text
+    return _EXTRA_NAME.sub(
+        lambda m: f"multivariate_extras[{m[2]}][{1 if m[1] == 'fixed' else 2}]", text
+    )
 
 
 def _ants() -> Any:
@@ -238,7 +263,7 @@ def _ignored(function: str, argument: str, value: Any, why: str, stacklevel: int
 def _check_image(img: Any, what: str, function: str = _REG) -> None:
     if img.dimension != 3:
         raise _unsupported(
-            function, f"{what}.dimension", img.dimension, "FastWarp handles 3-D images only"
+            function, f"{what}.dimension", img.dimension, "FastWarp handles 3D images only"
         )
     if img.components != 1:
         raise _unsupported(
@@ -301,50 +326,45 @@ def _check_type(t: str) -> dict[str, Any] | None:
         raise _unsupported(_REG, "type_of_transform", t, "FastWarp has no Translation transform")
     if sub in ("b", "br", "bo"):
         raise _unsupported(_REG, "type_of_transform", t, "FastWarp has no BSplineSyN transform")
-    if script["quick"] and sub in ("s", "sr", "so"):
-        raise _unsupported(
-            _REG,
-            "type_of_transform",
-            t,
-            "its SyN stage uses Mattes mutual information, which FastWarp's SyN stage does not "
-            "have (it uses CC); use 'antsRegistrationSyN[" + sub + "]' or 'SyNCC'",
-        )
     return script
+
+
+_SYN_PARAM = {
+    "cc": (
+        1,
+        8,
+        "with syn_metric='CC' it is the CC radius, and the GPU CC kernels support radius 1 to 8",
+    ),
+    "mi": (
+        5,
+        32,
+        "with syn_metric='mattes' it is the number of histogram bins, and the GPU "
+        "Mattes kernels support 5 to 32 bins",
+    ),
+}
+
+
+def _syn_kind(name: Any) -> str | None:
+    """``"cc"`` or ``"mi"`` for an ANTs SyN metric name FastWarp runs, else ``None``."""
+    low = str(name).lower()
+    return "mi" if low in ("mattes", "mi") else "cc" if low == "cc" else None
 
 
 def _syn_metric_check(a: dict[str, Any]) -> None:
     metric = a["syn_metric"]
     name = str(metric).lower()
-    if name in ("mattes", "mi"):
-        raise _unsupported(
-            _REG,
-            "syn_metric",
-            metric,
-            "FastWarp's SyN stage has no Mattes mutual information metric (type_of_transform="
-            f"{a['type_of_transform']!r} uses syn_metric for its SyN stage); use "
-            "type_of_transform='SyNCC', or syn_metric='CC' with syn_sampling (the CC radius) "
-            "from 1 to 8",
-        )
     if name in ("meansquares", "demons", "gc"):
-        raise _unsupported(_REG, "syn_metric", metric, "FastWarp's SyN stage uses CC only")
-    if name != "cc":
+        raise _unsupported(_REG, "syn_metric", metric, "FastWarp's SyN stage uses CC or mattes")
+    kind = _syn_kind(metric)
+    if kind is None:
         raise ValueError(
             f"fastwarp.ants.registration: syn_metric={metric!r} is not an ANTs metric (CC, "
             "mattes, meansquares, demons)"
         )
-    radius = a["syn_sampling"]
-    if (
-        isinstance(radius, bool)
-        or not isinstance(radius, (int, np.integer))
-        or not 1 <= radius <= 8
-    ):
-        raise _unsupported(
-            _REG,
-            "syn_sampling",
-            radius,
-            "with syn_metric='CC' it is the CC radius, and the GPU CC kernels support radius 1 "
-            "to 8",
-        )
+    lo, hi, why = _SYN_PARAM[kind]
+    value = a["syn_sampling"]
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or not lo <= value <= hi:
+        raise _unsupported(_REG, "syn_sampling", value, why)
 
 
 def _aff_metric_check(a: dict[str, Any], t: str) -> None:
@@ -376,34 +396,44 @@ def _aff_metric_check(a: dict[str, Any], t: str) -> None:
             )
 
 
-def _extras_check(a: dict[str, Any], ants: Any, radius: int) -> None:
+def _extras_check(a: dict[str, Any], ants: Any, main: tuple[str, int]) -> None:
     extras = a["multivariate_extras"]
-    if not isinstance(extras, (list, tuple)) or len(extras) != 1:
+    if not isinstance(extras, (list, tuple)) or not extras:
         raise _unsupported(
             _REG,
             "multivariate_extras",
             extras,
-            "FastWarp's SyN stage takes one extra CC metric at most (two channels)",
+            "FastWarp's SyN stage takes one or more extra CC or mattes metrics",
         )
-    extra = extras[0]
+    params = {main[0]: main[1]}
+    for i, extra in enumerate(extras):
+        _extra_check(a, ants, params, i, extra)
+
+
+def _extra_check(a: dict[str, Any], ants: Any, params: dict[str, int], i: int, extra: Any) -> None:
     if not isinstance(extra, (list, tuple)) or len(extra) != 5:
         raise ValueError(
             "fastwarp.ants.registration: multivariate_extras holds (metric, fixed, moving, "
             "weight, radius) tuples"
         )
     name, f2, m2, weight, r = extra
-    if str(name).lower() != "cc":
-        raise _unsupported(
-            _REG, "multivariate_extras[0][0]", name, "FastWarp's SyN stage uses CC only"
-        )
-    if isinstance(r, bool) or not isinstance(r, (int, np.integer)) or r != radius:
+    where = f"multivariate_extras[{i}]"
+    kind = _syn_kind(name)
+    if kind is None:
+        raise _unsupported(_REG, f"{where}[0]", name, "FastWarp's SyN stage uses CC or mattes only")
+    lo, hi, _ = _SYN_PARAM[kind]
+    if isinstance(r, bool) or not isinstance(r, (int, np.integer)) or not lo <= r <= hi:
+        what = "the CC radius, 1 to 8" if kind == "cc" else "the number of mattes bins, 5 to 32"
+        raise _unsupported(_REG, f"{where}[4]", r, f"it is {what} on the GPU")
+    if params.setdefault(kind, int(r)) != r:
+        what = "one CC radius" if kind == "cc" else "one number of mattes bins"
         raise _unsupported(
             _REG,
-            "multivariate_extras[0][4]",
+            f"{where}[4]",
             r,
-            f"FastWarp's SyN stage uses one CC radius for both channels ({radius} here)",
+            f"FastWarp's SyN stage uses {what} for all channels ({params[kind]} here)",
         )
-    for img, what in ((f2, "multivariate_extras[0][1]"), (m2, "multivariate_extras[0][2]")):
+    for img, what in ((f2, f"{where}[1]"), (m2, f"{where}[2]")):
         if not ants.is_image(img):
             raise ValueError(f"fastwarp.ants.registration: {what} must be an ANTsImage")
         _check_image(img, what)
@@ -419,7 +449,7 @@ def _extras_check(a: dict[str, Any], ants: Any, radius: int) -> None:
     if not same_grid:
         raise _unsupported(
             _REG,
-            "multivariate_extras[0][1]",
+            f"{where}[1]",
             f2,
             "it is not on fixed's grid, and FastWarp's SyN channels share one fixed grid; "
             "resample it onto that grid first",
@@ -430,8 +460,7 @@ def _extras_check(a: dict[str, Any], ants: Any, radius: int) -> None:
         ok = False
     if not ok:
         raise ValueError(
-            f"fastwarp.ants.registration: multivariate_extras[0][3]={weight!r} must be a "
-            "non-negative weight"
+            f"fastwarp.ants.registration: {where}[3]={weight!r} must be a non-negative weight"
         )
 
 
@@ -469,11 +498,14 @@ def _linear_schedule(a: dict[str, Any]) -> tuple[Any, Any, Any]:
 def _registration_argv(t: str, a: dict[str, Any], names: dict[str, str]) -> list[str]:
     """The ``antsRegistration`` argument list ANTsPy 0.6.3 builds for a type FastWarp runs, with
     ``names`` for its image pointers (``fixed``, ``moving``, ``warpedmovout``,
-    ``warpedfixout``, ``mask``, ``extra_fixed``, ``extra_moving``) and ``a`` the arguments."""
+    ``warpedfixout``, ``mask``, ``moving_mask``, ``extra_fixed``, ``extra_moving``, and
+    ``extra_fixed_1``, ``extra_moving_1`` and so on for further extras) and ``a`` the
+    arguments."""
     f = names["fixed"]
     m = names["moving"]
     fmask = names["mask"] if a["mask"] is not None else "NA"
-    maskopt = f"[{fmask},NA]"
+    mmask = names["moving_mask"] if a["moving_mask"] is not None else "NA"
+    maskopt = f"[{fmask},{mmask}]"
     earlymaskopt = maskopt if a["mask_all_stages"] else "[NA,NA]"
     initial = a["initial_transform"]
     if isinstance(initial, str):
@@ -568,11 +600,8 @@ def _registration_argv(t: str, a: dict[str, Any], names: dict[str, str]) -> list
     elif t == "SyNOnly":
         metrics = ["--metric", syn]
         if a["multivariate_extras"] is not None:
-            for name, _f2, _m2, weight, radius in a["multivariate_extras"]:
-                metrics += [
-                    "--metric",
-                    f"{name}[{names['extra_fixed']},{names['extra_moving']},{weight},{radius}]",
-                ]
+            for i, (name, _f2, _m2, weight, radius) in enumerate(a["multivariate_extras"]):
+                metrics += ["--metric", _extra_metric(names, i, name, weight, radius)]
         args = [
             *head,
             *metrics,
@@ -684,10 +713,14 @@ def _script_argv(
         rigid_conv = affine_conv = "[1000x500x250x0,1e-6,10]"
     else:
         rigid_conv = affine_conv = "[1000x500x250x100,1e-6,10]"
-    syn_conv = "[100x70x50x20,1e-6,10]"
+    if script["quick"]:
+        syn_conv = "[50x0,1e-6,10]" if sub == "sr" else "[100x70x50x0,1e-6,10]"
+        syn_metric = f"MI[{f},{m},1,32]"
+    else:
+        syn_conv = "[50x20,1e-6,10]" if sub == "sr" else "[100x70x50x20,1e-6,10]"
+        syn_metric = f"CC[{f},{m},1,2]"
     syn_shrink, syn_sigmas = "8x4x2x1", "3x2x1x0vox"
     if sub == "sr":
-        syn_conv = "[50x20,1e-6,10]"
         syn_shrink, syn_sigmas = "2x1", "1x0vox"
     rigid = [
         "--transform",
@@ -713,13 +746,10 @@ def _script_argv(
         "--smoothing-sigmas",
         "3x2x1x0vox",
     ]
-    syn = ["--transform", "SyN[0.2,3,0]", "--metric", f"CC[{f},{m},1,2]"]
+    syn = ["--transform", "SyN[0.2,3,0]", "--metric", syn_metric]
     if a["multivariate_extras"] is not None:
-        for name, _f2, _m2, weight, radius in a["multivariate_extras"]:
-            syn += [
-                "--metric",
-                f"{name}[{names['extra_fixed']},{names['extra_moving']},{weight},{radius}]",
-            ]
+        for i, (name, _f2, _m2, weight, radius) in enumerate(a["multivariate_extras"]):
+            syn += ["--metric", _extra_metric(names, i, name, weight, radius)]
     syn += [
         "--convergence",
         syn_conv,
@@ -742,10 +772,13 @@ def _uses_extras(t: str, script: dict[str, Any] | None) -> bool:
     return t == "SyNOnly" or (script is not None and script["subtype"] in ("s", "sr", "so"))
 
 
-def _last_stage_is_syn(t: str, script: dict[str, Any] | None) -> bool:
+def _moving_mask_on_linear_stage(t: str, script: dict[str, Any] | None, a: dict[str, Any]) -> bool:
+    """Whether ANTsPy gives the moving mask to a Rigid or Affine stage: the one ``-x`` of an
+    ``antsRegistrationSyN[...]`` type reaches every stage, the last stage of a linear type is
+    linear, and ``mask_all_stages`` gives the masks to the early linear stages as well."""
     if script is not None:
-        return script["subtype"] in ("s", "sr", "so")
-    return t not in _LINEAR
+        return script["subtype"] != "so"
+    return t in _LINEAR or (bool(a["mask_all_stages"]) and t in _EARLY_MASKS)
 
 
 def _validate(ants: Any, a: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
@@ -819,21 +852,21 @@ def _validate(ants: Any, a: dict[str, Any]) -> tuple[str, dict[str, Any] | None]
                 "a displacement field cannot start the registration; FastWarp starts from one "
                 "affine transform file",
             )
-    if a["mask"] is not None:
-        if not ants.is_image(a["mask"]):
-            raise ValueError("fastwarp.ants.registration: mask must be an ANTsImage")
-        _check_image(a["mask"], "mask")
-        if _last_stage_is_syn(t, script):
-            raise _unsupported(
-                _REG,
-                "mask",
-                a["mask"],
-                f"with type_of_transform={t!r} ANTsPy applies the mask to the SyN stage, and "
-                "FastWarp's SyN stage has no mask",
-            )
-    if a["moving_mask"] is not None:
+    for key in ("mask", "moving_mask"):
+        if a[key] is not None:
+            if not ants.is_image(a[key]):
+                raise ValueError(f"fastwarp.ants.registration: {key} must be an ANTsImage")
+            _check_image(a[key], key)
+    if a["moving_mask"] is not None and _moving_mask_on_linear_stage(t, script, a):
+        when = f"type_of_transform={t!r}"
+        if script is None and t not in _LINEAR:
+            when += " and mask_all_stages=True"
         raise _unsupported(
-            _REG, "moving_mask", a["moving_mask"], "FastWarp has no moving-image mask"
+            _REG,
+            "moving_mask",
+            a["moving_mask"],
+            f"with {when} ANTsPy applies the moving mask to a Rigid or Affine stage, and "
+            "FastWarp applies a moving mask to SyN stages only",
         )
     restrict = a["restrict_transformation"]
     if restrict is not None and not (
@@ -853,8 +886,13 @@ def _validate(ants: Any, a: dict[str, Any]) -> tuple[str, dict[str, Any] | None]
             "FastWarp has no histogram matching",
         )
     if a["multivariate_extras"] is not None and _uses_extras(t, script):
-        radius = a["syn_sampling"] if t == "SyNOnly" else 2
-        _extras_check(a, ants, radius)
+        if t == "SyNOnly":
+            main = (_syn_kind(a["syn_metric"]) or "cc", int(a["syn_sampling"]))
+        elif script is not None and script["quick"]:
+            main = ("mi", 32)
+        else:
+            main = ("cc", 2)
+        _extras_check(a, ants, main)
     seed = a["random_seed"]
     if seed is not None and not (isinstance(seed, (int, np.integer)) and 0 <= seed < 2**32):
         raise ValueError(
@@ -903,11 +941,12 @@ def _warn_ignored(t: str, script: dict[str, Any] | None, a: dict[str, Any]) -> N
     for name, default in _DEFAULTS.items():
         if name not in used and not _same(a[name], default):
             _ignored(_REG, name, a[name], why)
-    if script is not None and script["radius_given"] is not None and not script["quick"]:
+    if script is not None and script["radius_given"] is not None:
+        used_instead = "MI with 32 bins" if script["quick"] else "radius 2"
         warnings.warn(
-            f"fastwarp.ants.registration: the CC radius {script['radius_given']} in "
-            f"type_of_transform={t!r} has no effect: ANTsPy 0.6.3 uses radius 2 there (ANTsPy "
-            "ignores it too).",
+            f"fastwarp.ants.registration: the metric parameter {script['radius_given']} in "
+            f"type_of_transform={t!r} has no effect: ANTsPy 0.6.3 uses {used_instead} there "
+            "(ANTsPy ignores it too).",
             UserWarning,
             stacklevel=3,
         )
@@ -1008,6 +1047,7 @@ def registration(
     adapter: str | None = None,
     cancel: CancelToken | None = None,
     fallback: str | None = None,
+    engine: str | None = None,
 ) -> dict[str, Any] | int:
     """Register ``moving`` onto ``fixed`` on the GPU, as ``ants.registration`` does.
 
@@ -1020,7 +1060,7 @@ def registration(
     Parameters
     ----------
     fixed : ANTsImage or list of str
-        The image to register onto, 3-D and scalar. A list of ``antsRegistration`` arguments
+        The image to register onto, 3D and scalar. A list of ``antsRegistration`` arguments
         (with ``moving=None``) runs them as ``fastwarp ants-registration`` does and returns 0, as
         ANTsPy does; this form needs no ANTsPy.
     moving : ANTsImage or None
@@ -1028,11 +1068,9 @@ def registration(
     type_of_transform : str, default "SyN"
         The stages, by ANTsPy's name. FastWarp runs ``Rigid``, ``Affine``, ``AffineFast``,
         ``BOLDAffine``, ``QuickRigid``, ``DenseRigid``, ``BOLDRigid``, ``SyNCC``, ``SyNabp``,
-        ``antsRegistrationSyN[r|a|s|sr|so]``, ``antsRegistrationSyNQuick[r|a]``, and ``SyN``,
+        ``antsRegistrationSyN[r|a|s|sr|so]``, ``antsRegistrationSyNQuick[r|a|s|sr|so]``, ``SyN``,
         ``SyNRA``, ``SyNOnly``, ``SyNAggro``, ``SyNLessAggro``, ``ElasticSyN``, ``SyNBold`` and
-        ``SyNBoldAff`` with ``syn_metric="CC"``. The others raise
-        :class:`UnsupportedArgument`. The default ``"SyN"`` uses Mattes mutual information in its
-        SyN stage, which FastWarp does not have: pass ``"SyNCC"``, or ``syn_metric="CC"``.
+        ``SyNBoldAff``. The others raise :class:`UnsupportedArgument`.
     initial_transform : str or list of str, optional
         ``"Identity"``, or one file holding one affine transform (``.mat``, ``.txt``, or an
         ``.h5`` such as the ``Composite.h5`` of a linear run), optionally as ``"[file,1]"`` for
@@ -1043,11 +1081,16 @@ def registration(
         when missing. ``""`` makes a new private temporary folder (``tempfile.mkdtemp``) with
         the prefix ``fw_`` in it, where ANTsPy uses ``tempfile.mktemp``.
     mask : ANTsImage, optional
-        Fixed-image mask (non-zero voxels inside), for types whose last stage is linear.
-    moving_mask : None
-        Not supported.
+        Fixed-image mask (non-zero voxels inside), on any grid. As in ANTsPy it applies to the last
+        stage, and to the earlier stages too with ``mask_all_stages`` (the one mask option of an
+        ``antsRegistrationSyN[...]`` type reaches every stage).
+    moving_mask : ANTsImage, optional
+        Moving-image mask (non-zero voxels inside), on any grid, applied as ``mask`` is. FastWarp
+        applies a moving mask to SyN stages only, so it is refused where ANTsPy would give it to a
+        Rigid or Affine stage: with a linear type, with ``mask_all_stages=True``, and with
+        ``antsRegistrationSyN[...]`` types other than ``[so]``.
     mask_all_stages : bool, default False
-        As in ANTsPy; with a mask only the linear types run, so it changes nothing.
+        As in ANTsPy: apply the masks to every stage, not only to the last one.
     grad_step, flow_sigma, total_sigma : float
         The SyN stage's gradient step, update-field and total-field variance (voxels²), for the
         types that take them.
@@ -1058,9 +1101,11 @@ def registration(
     aff_random_sampling_rate : float, default 0.2
         Fraction of the voxels the linear metric samples, on a regular grid.
     syn_metric : str, default "mattes"
-        ``"CC"`` only (``"mattes"``, the default, is refused).
+        ``"mattes"`` (or ``"MI"``, Mattes mutual information with dense sampling) or ``"CC"``;
+        ``"meansquares"`` and ``"demons"`` are not supported.
     syn_sampling : int, default 32
-        With ``syn_metric="CC"``, the CC radius, 1 to 8.
+        With ``syn_metric="mattes"`` the histogram bins, 5 to 32; with ``syn_metric="CC"`` the
+        CC radius, 1 to 8.
     reg_iterations : sequence of int, default (40, 20, 0)
         SyN iterations per level (1 to 10 levels); the shrink factors and sigmas follow from the
         number of levels as in ANTsPy.
@@ -1072,9 +1117,11 @@ def registration(
     verbose : bool, default False
         Print the ``antsRegistration`` arguments and FastWarp's report of the run.
     multivariate_extras : list of tuple, optional
-        One ``("CC", fixed2, moving2, weight, radius)`` with the main CC radius, a second
-        channel, for ``SyNOnly`` and ``antsRegistrationSyN[s|sr|so]``. ``fixed2`` must be on
-        ``fixed``'s grid.
+        One or more ``("CC", fixed2, moving2, weight, radius)`` or
+        ``("mattes", fixed2, moving2, weight, bins)``, each a further channel, for ``SyNOnly``,
+        ``antsRegistrationSyN[s|sr|so]`` and ``antsRegistrationSyNQuick[s|sr|so]``; all CC
+        channels share one radius and all mattes channels one number of bins. Each ``fixed2``
+        must be on ``fixed``'s grid.
     restrict_transformation : sequence of float, optional
         All ones only (no restriction).
     smoothing_in_mm : bool, default False
@@ -1093,9 +1140,18 @@ def registration(
         Keyword only, FastWarp only. A token that another thread can use to stop the run.
     fallback : {None, "ants"}, optional
         Keyword only, FastWarp only. With ``"ants"``, an argument FastWarp refuses, no usable
-        GPU, or a registration that does not fit the GPU runs ANTsPy's ``ants.registration``
-        with the same arguments instead, with a ``UserWarning``; the result then holds
-        ``"engine"``.
+        GPU, or a registration that does not fit the GPU (or the host memory on the CPU engine)
+        runs ANTsPy's ``ants.registration`` with the same arguments instead, with a
+        ``UserWarning``; the result then holds ``"engine"``. With ``engine="auto"``, no usable
+        GPU falls back to FastWarp's CPU engine first. An ``adapter`` that matches no GPU
+        adapter is an error, not a reason to fall back.
+    engine : {"gpu", "cpu", "auto"}, optional
+        Keyword only, FastWarp only. FastWarp's engine, as for :func:`fastwarp.register_syn`:
+        ``"cpu"`` is much slower than the GPU, and its results agree with the GPU's within
+        tolerance, not bit for bit; ``"auto"`` uses the GPU, or the CPU engine with a
+        ``UserWarning`` when there is no usable GPU. By default the ``FASTWARP_ENGINE``
+        environment variable applies, if set, and otherwise ``"gpu"``. The result's
+        ``"fastwarp_engine"`` key names the engine that ran.
 
     Returns
     -------
@@ -1104,8 +1160,9 @@ def registration(
         ``moving``'s grid), both ``ANTsImage`` of ``fixed``'s pixel type, linear interpolation;
         ``fwdtransforms`` and ``invtransforms``, lists of the transform files in the order
         ``apply_transforms`` takes them, or the composite file names with
-        ``write_composite_transform``. With ``fallback="ants"`` also ``engine``: ``"fastwarp"``
-        or ``"ants"``. An argument list returns 0.
+        ``write_composite_transform``. When FastWarp ran, ``fastwarp_engine``: ``"gpu"`` or
+        ``"cpu"``, the engine that ran. With ``fallback="ants"`` also ``engine``: ``"fastwarp"`` or
+        ``"ants"`` (no ``fastwarp_engine`` when ANTs ran). An argument list returns 0.
 
     Raises
     ------
@@ -1119,8 +1176,13 @@ def registration(
         ANTsPy is not installed.
     GpuUnavailableError
         No usable GPU. Raised before any work.
+    AdapterNotFoundError
+        ``adapter`` matches no GPU adapter, whatever the engine. Raised before any work.
     GpuCapacityError
         The registration does not fit the GPU's memory. Raised before any work.
+    HostMemoryError
+        On the CPU engine, the registration needs more memory than the host has available.
+        Raised before any work.
     RegistrationCancelled
         ``cancel`` was cancelled.
     RegistrationError
@@ -1166,9 +1228,11 @@ def registration(
                 _ignored(_REG, name, given[name], "with an argument list", 3)
         try:
             argv = _raw_argv(fixed)
-            out = _core.ants_registration(argv, iso_mm=iso, adapter=adapter, cancel=cancel)
-        except (UnsupportedArgument, GpuUnavailableError, GpuCapacityError) as e:
-            if fallback != "ants":
+            out = _core.ants_registration(
+                argv, iso_mm=iso, adapter=adapter, cancel=cancel, engine=engine
+            )
+        except (UnsupportedArgument, GpuUnavailableError, GpuCapacityError, HostMemoryError) as e:
+            if fallback != "ants" or isinstance(e, AdapterNotFoundError):
                 raise
             _fall_back(_REG, e)
             return _ants().registration(fixed, None)
@@ -1200,18 +1264,22 @@ def registration(
     else:
         prefix = _prepared_prefix(outprefix)
     a["outprefix"] = prefix
-    names = _registration_names()
+    names = _registration_names(
+        len(multivariate_extras) if isinstance(multivariate_extras, (list, tuple)) else 0
+    )
     argv = _registration_argv(t, a, names)
     images = [(_FIXED, _image_args(fixed)), (_MOVING, _image_args(moving))]
-    if mask is not None:
-        binary = (mask.numpy() != 0).astype(np.float32)
-        images.append((_MASK, _image_args((binary, mask.spacing, mask.origin, mask.direction))))
+    for name, m in ((_MASK, mask), (_MOVING_MASK, moving_mask)):
+        if m is not None:
+            binary = (m.numpy() != 0).astype(np.float32)
+            images.append((name, _image_args((binary, m.spacing, m.origin, m.direction))))
     if multivariate_extras is not None and _uses_extras(t, script):
-        _, f2, m2, _, _ = multivariate_extras[0]
-        images += [
-            (names["extra_fixed"], _image_args(f2)),
-            (names["extra_moving"], _image_args(m2)),
-        ]
+        for i, (_, f2, m2, _, _) in enumerate(multivariate_extras):
+            suffix = f"_{i}" if i else ""
+            images += [
+                (names["extra_fixed" + suffix], _image_args(f2)),
+                (names["extra_moving" + suffix], _image_args(m2)),
+            ]
     if verbose:
         print("antsRegistration " + _readable(" ".join(argv)))
     try:
@@ -1222,12 +1290,14 @@ def registration(
             iso_mm=iso,
             adapter=adapter,
             cancel=cancel,
+            engine=engine,
         )
     except BaseException as e:
         if made is not None:
             _remove_empty(made)
-        refused = (UnsupportedArgument, GpuUnavailableError, GpuCapacityError)
-        if isinstance(e, refused) and fallback == "ants":
+        refused = (UnsupportedArgument, GpuUnavailableError, GpuCapacityError, HostMemoryError)
+        missing = isinstance(e, AdapterNotFoundError)
+        if isinstance(e, refused) and fallback == "ants" and not missing:
             _fall_back(_REG, _relabel(e))
             return {**ants.registration(fixed, moving, **_antspy_args(given)), "engine": "ants"}
         if isinstance(e, (ValueError, RuntimeError)):
@@ -1255,6 +1325,7 @@ def registration(
         inverse = [f for f in files if f.endswith("InverseWarp.nii.gz")]
         result["fwdtransforms"] = warp + affine
         result["invtransforms"] = affine + inverse
+    result["fastwarp_engine"] = out["engine"]
     if fallback == "ants":
         result["engine"] = "fastwarp"
     return result
@@ -1337,9 +1408,9 @@ def apply_transforms(
     Parameters
     ----------
     fixed : ANTsImage
-        The output grid and pixel type, 3-D.
+        The output grid and pixel type, 3D.
     moving : ANTsImage
-        The image to resample, 3-D and scalar.
+        The image to resample, 3D and scalar.
     transformlist : str or list of str
         Transform files (``.mat``, ``.txt``, ``.h5``, ``.nii.gz``); a point of ``fixed`` goes
         through the first file first.
@@ -1418,12 +1489,12 @@ def apply_transforms(
                 raise FileNotFoundError(f"Transform {path} does not exist")
         if fixed.dimension != 3:
             raise _unsupported(
-                _APPLY, "fixed.dimension", fixed.dimension, "FastWarp handles 3-D images only"
+                _APPLY, "fixed.dimension", fixed.dimension, "FastWarp handles 3D images only"
             )
         _check_image(moving, "moving", _APPLY)
         if not _same(imagetype, 0):
             raise _unsupported(
-                _APPLY, "imagetype", imagetype, "FastWarp resamples scalar 3-D images only"
+                _APPLY, "imagetype", imagetype, "FastWarp resamples scalar 3D images only"
             )
         if interpolator not in _SUPPORTED_INTERPOLATORS:
             raise _unsupported(
@@ -1471,3 +1542,207 @@ def apply_transforms(
     if compose is not None:
         return tfn if os.path.exists(tfn) else None
     return _to_image(ants, out["kept"][_WARPED_MOVING], fixed.pixeltype)
+
+
+_JLF = "joint_label_fusion"
+_JLF_TARGET = "<target>.nii"
+_JLF_MASK = "<mask>.nii"
+_JLF_SEGMENTATION = "<segmentation>.nii"
+_JLF_INTENSITY = "<intensity>.nii"
+_JLF_PROBABILITY = "<prob%02d>.nii"
+
+
+def _jlf_argv(
+    rho: Any,
+    beta: Any,
+    nonnegative: bool,
+    radius: str,
+    usecor: bool,
+    r_search: Any,
+    outs: str,
+    verbose: bool,
+    atlases: int,
+    labelled: bool,
+) -> list[str]:
+    """The ``antsJointFusion`` argument list ANTsPy 0.6.3 builds, with in-memory image names."""
+    argv = ["-d", "3", "-t", _JLF_TARGET, "-a", str(rho), "-b", str(beta)]
+    argv += ["-c", str(int(bool(nonnegative))), "-p", radius, "-m", "PC" if usecor else "MSQ"]
+    argv += ["-s", str(r_search), "-x", _JLF_MASK, "-o", outs, "-v", str(int(bool(verbose)))]
+    for k in range(atlases):
+        argv += ["-g", f"<atlas_{k}>.nii"]
+        if labelled:
+            argv += ["-l", f"<labels_{k}>.nii"]
+    return argv
+
+
+def joint_label_fusion(
+    target_image: Any,
+    target_image_mask: Any,
+    atlas_list: list[Any],
+    beta: float = 4,
+    rad: int | list[int] = 2,
+    label_list: list[Any] | None = None,
+    rho: float = 0.01,
+    usecor: bool = False,
+    r_search: int = 3,
+    nonnegative: bool = False,
+    no_zeroes: bool = False,
+    max_lab_plus_one: bool = False,
+    output_prefix: str | None = None,
+    verbose: bool = False,
+    *,
+    fallback: str | None = None,
+) -> Any:
+    """Joint label fusion as ``ants.joint_label_fusion`` runs it.
+
+    Takes the arguments of ANTsPy's ``ants.joint_label_fusion`` (ANTsPy 0.6.3), with its
+    defaults (``beta=4``, ``rho=0.01``, mean squares search unless ``usecor``), builds the
+    ``antsJointFusion`` argument list ANTsPy builds, and runs it on the CPU with
+    ``fastwarp ants-joint-fusion``'s code. The segmentation is the most probable label inside
+    the mask, from the label probability images, as ANTsPy computes it.
+
+    Parameters
+    ----------
+    target_image : ANTsImage
+        The image to segment, 3D.
+    target_image_mask : ANTsImage
+        Where to fuse. Not modified: with ``no_zeroes`` ANTsPy sets it to 0 in place where a label
+        is 0; here a copy is, with the same result.
+    atlas_list : list of ANTsImage
+        The atlas intensity images on the target's grid.
+    beta, rad, rho, usecor, r_search, nonnegative : optional
+        As in ANTsPy: ``-b``, ``-p``, ``-a``, ``-m PC`` (else ``MSQ``), ``-s``, ``-c``.
+    label_list : list of ANTsImage, optional
+        One label image per atlas; without it (or with a ``None`` in it) only intensities are
+        fused and the intensity image is returned.
+    no_zeroes : bool, default False
+        Fuse and segment only where every label image is not 0.
+    max_lab_plus_one : bool, default False
+        Not supported: raises :class:`UnsupportedArgument`.
+    output_prefix : str, optional
+        Also write the probability images to ``output_prefix + "prob%02d.nii.gz"``.
+    verbose : bool, default False
+        Passed as ``-v``.
+    fallback : {None, "ants"}, optional
+        Keyword only, FastWarp only. With ``"ants"``, an argument FastWarp refuses runs
+        ANTsPy's ``ants.joint_label_fusion`` instead, with a ``UserWarning``.
+
+    Returns
+    -------
+    ANTsImage or dict
+        Without labels the fused intensity image; otherwise ``{"segmentation", "intensity",
+        "probabilityimages", "segmentation_numbers"}`` as ANTsPy returns.
+
+    Raises
+    ------
+    UnsupportedArgument
+        An argument FastWarp does not support. Raised before any work.
+    ValueError
+        An invalid argument, with ANTsPy's message where ANTsPy checks it.
+    ImportError
+        ANTsPy is not installed.
+    RegistrationError
+        The fusion failed, or a file cannot be written.
+    """
+    _check_fallback(_JLF, fallback)
+    ants = _ants()
+    given = {
+        "beta": beta,
+        "rad": rad,
+        "label_list": label_list,
+        "rho": rho,
+        "usecor": usecor,
+        "r_search": r_search,
+        "nonnegative": nonnegative,
+        "no_zeroes": no_zeroes,
+        "max_lab_plus_one": max_lab_plus_one,
+        "output_prefix": output_prefix,
+        "verbose": verbose,
+    }
+    labelled = label_list is not None and not any(lab is None for lab in label_list)
+    try:
+        if labelled and len(label_list) != len(atlas_list):
+            raise ValueError("len(label_list) != len(atlas_list)")
+        _check_image(target_image, "target_image", _JLF)
+        if target_image_mask.dimension != 3:
+            raise _unsupported(
+                _JLF,
+                "target_image_mask.dimension",
+                target_image_mask.dimension,
+                "FastWarp handles 3D images only",
+            )
+        for i, img in enumerate(atlas_list):
+            _check_image(img, f"atlas_list[{i}]", _JLF)
+        if max_lab_plus_one:
+            raise _unsupported(
+                _JLF, "max_lab_plus_one", max_lab_plus_one, "FastWarp does not relabel the atlases"
+            )
+        radii = list(rad) if isinstance(rad, (tuple, list)) else [rad]
+        if len(radii) == 1:
+            radii = radii * 3
+        if len(radii) != 3:
+            raise ValueError("path radius dimensionality must equal image dimensionality")
+    except UnsupportedArgument as e:
+        if fallback != "ants":
+            raise
+        _fall_back(_JLF, e)
+        return ants.joint_label_fusion(target_image, target_image_mask, atlas_list, **given)
+    mask = target_image_mask.numpy()
+    region = target_image_mask
+    if labelled and no_zeroes:
+        mask = mask.copy()
+        for lab in label_list:
+            mask[lab.numpy() == 0] = 0
+        region = target_image_mask.new_image_like(mask)
+    geometry = (target_image_mask.spacing, target_image_mask.origin, target_image_mask.direction)
+    images = [
+        (_JLF_TARGET, _image_args(target_image)),
+        (_JLF_MASK, _image_args((mask.astype(np.float64), *geometry))),
+    ]
+    for k, img in enumerate(atlas_list):
+        images.append((f"<atlas_{k}>.nii", _image_args(img)))
+        if labelled:
+            lab = label_list[k]
+            arr = lab.numpy().astype(np.float64)
+            exact = (arr, lab.spacing, lab.origin, lab.direction)
+            images.append((f"<labels_{k}>.nii", _image_args(exact)))
+    probs = _JLF_PROBABILITY
+    keep = [_JLF_SEGMENTATION, _JLF_INTENSITY, _JLF_PROBABILITY]
+    if output_prefix is not None:
+        probs = fspath(output_prefix) + "prob%02d.nii.gz"
+        os.makedirs(os.path.dirname(probs) or ".", exist_ok=True)
+        keep = [_JLF_SEGMENTATION, _JLF_INTENSITY]
+    outs = f"[{_JLF_SEGMENTATION},{_JLF_INTENSITY},{probs}]" if labelled else _JLF_INTENSITY
+    radius = "x".join(str(r) for r in radii)
+    argv = _jlf_argv(
+        rho, beta, nonnegative, radius, usecor, r_search, outs, verbose, len(atlas_list), labelled
+    )
+    try:
+        out = _core.ants_joint_fusion(argv, images=images, keep=keep)
+    except UnsupportedArgument as e:
+        if fallback != "ants":
+            raise
+        _fall_back(_JLF, e)
+        return ants.joint_label_fusion(target_image, target_image_mask, atlas_list, **given)
+    kept = out["kept"]
+    intensity = _to_image(ants, kept[_JLF_INTENSITY], target_image.pixeltype)
+    if not labelled:
+        return intensity
+    names = [n for n in kept if n.startswith("<prob")] if output_prefix is None else out["files"]
+    numbered = {int(re.split("prob", n)[-1].split(".nii")[0].rstrip(">")): n for n in names}
+    numbers = sorted(numbered, key=lambda v: f"prob{v:02d}.nii.gz")
+    if output_prefix is None:
+        probimgs = [_to_image(ants, kept[numbered[v]], "float") for v in numbers]
+    else:
+        probimgs = [ants.image_read(numbered[v]) for v in numbers]
+    segmat = ants.images_to_matrix(probimgs, region)
+    winner = segmat.argmax(axis=0)
+    labels = winner.copy()
+    for i, number in enumerate(numbers):
+        labels[winner == i] = number
+    return {
+        "segmentation": ants.make_image(region, labels),
+        "intensity": intensity,
+        "probabilityimages": probimgs,
+        "segmentation_numbers": numbers,
+    }

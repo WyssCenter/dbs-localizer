@@ -31,8 +31,13 @@ NAMES = {
     "warpedmovout": "WM",
     "warpedfixout": "WF",
     "mask": "MASK",
+    "moving_mask": "MMASK",
     "extra_fixed": "F2",
     "extra_moving": "M2",
+    "extra_fixed_1": "F3",
+    "extra_moving_1": "M3",
+    "extra_fixed_2": "F4",
+    "extra_moving_2": "M4",
 }
 
 
@@ -80,11 +85,12 @@ def test_without_antspy_argument_lists_run_and_images_need_it():
 
 
 def _antspy_argv(monkeypatch, R, fixed, moving, t, kw):
-    labels = iter(["F", "M", "WF", "WM", "MASK"])
+    masks = [label for key, label in (("mask", "MASK"), ("moving_mask", "MMASK")) if kw.get(key)]
+    labels = iter(["F", "M", "WF", "WM", *masks])
     by_id = {}
-    for extra in kw.get("multivariate_extras") or []:
-        by_id[id(extra[1])] = "F2"
-        by_id[id(extra[2])] = "M2"
+    for i, extra in enumerate(kw.get("multivariate_extras") or []):
+        by_id[id(extra[1])] = f"F{i + 2}"
+        by_id[id(extra[2])] = f"M{i + 2}"
     captured = []
 
     def lib(name):
@@ -168,15 +174,49 @@ T1_CASES = [
     ("antsRegistrationSyNQuick[a]", {}),
     ("antsRegistrationSyN[s]", {"multivariate_extras": "EXTRAS"}),
     ("antsRegistrationSyN[a]", {"mask": "MASK"}),
+    ("antsRegistrationSyN[s]", {"mask": "MASK"}),
+    ("antsRegistrationSyN[so]", {"mask": "MASK", "moving_mask": "MMASK"}),
+    ("antsRegistrationSyN[so]", {"moving_mask": "MMASK"}),
+    ("SyNCC", {"mask": "MASK"}),
+    ("SyNCC", {"mask": "MASK", "moving_mask": "MMASK"}),
+    ("SyNCC", {"mask": "MASK", "mask_all_stages": True}),
+    ("SyNRA", {**CC4, "moving_mask": "MMASK"}),
+    ("SyNOnly", {**CC4, "mask": "MASK", "moving_mask": "MMASK", "mask_all_stages": True}),
+    ("antsRegistrationSyN[s]", {"multivariate_extras": "EXTRAS3"}),
+    ("SyNOnly", {"syn_metric": "CC", "syn_sampling": 2, "multivariate_extras": "EXTRAS2"}),
+    *[(t, {}) for t in MYSYN],
+    ("SyN", {"syn_metric": "MI", "syn_sampling": 16}),
+    ("SyNOnly", {"multivariate_extras": "MATTES_EXTRAS"}),
+    ("SyNOnly", {"multivariate_extras": "MIXED_EXTRAS"}),
+    *[(f"antsRegistrationSyNQuick[{s}]", {}) for s in ("s", "sr", "so")],
+    ("antsRegistrationSyNQuick[s,4]", {}),
+    ("antsRegistrationSyNQuick[s]", {"multivariate_extras": "EXTRAS"}),
+    ("antsRegistrationSyNQuick[so]", {"mask": "MASK", "moving_mask": "MMASK"}),
 ]
 
 
-def _resolve(ants, kw, fixed):
+def _resolve(ants, kw, fixed, moving=None):
     out = dict(kw)
     if out.get("mask") == "MASK":
         out["mask"] = fixed
+    if out.get("moving_mask") == "MMASK":
+        out["moving_mask"] = fixed if moving is None else moving
     if out.get("multivariate_extras") == "EXTRAS":
         out["multivariate_extras"] = [("CC", _img(ants, seed=2), _img(ants, seed=3), 0.5, 2)]
+    if out.get("multivariate_extras") == "MATTES_EXTRAS":
+        out["multivariate_extras"] = [("mattes", _img(ants, seed=2), _img(ants, seed=3), 0.5, 32)]
+    if out.get("multivariate_extras") == "MIXED_EXTRAS":
+        out["multivariate_extras"] = [
+            ("CC", _img(ants, seed=2), _img(ants, seed=3), 0.5, 3),
+            ("MI", _img(ants, seed=4), _img(ants, seed=5), 0.5, 32),
+            ("CC", _img(ants, seed=6), _img(ants, seed=7), 0.5, 3),
+        ]
+    for key, n in (("EXTRAS2", 2), ("EXTRAS3", 3)):
+        if out.get("multivariate_extras") == key:
+            out["multivariate_extras"] = [
+                ("CC", _img(ants, seed=2 * i + 2), _img(ants, seed=2 * i + 3), 1.0 / (n + 1), 2)
+                for i in range(n)
+            ]
     return out
 
 
@@ -185,14 +225,27 @@ def _resolve(ants, kw, fixed):
 )
 def test_t1_argument_list_is_antspys(ants, R, pair, monkeypatch, t, kw):
     fixed, moving = pair
-    kw = _resolve(ants, kw, fixed)
+    kw = _resolve(ants, kw, fixed, moving)
     theirs = _antspy_argv(monkeypatch, R, fixed, moving, t, kw)
     mine = _fastwarp_argv(ants, fixed, moving, t, kw, NAMES)
     assert mine == theirs
-    real = _fastwarp_argv(ants, fixed, moving, t, kw, fa._registration_names())
+    real = _fastwarp_argv(ants, fixed, moving, t, kw, fa._registration_names(3))
     parsed = g._core.ants_parse_registration(real)
     assert parsed["kind"] == "run"
-    assert len(parsed["plan"]["recipe"]["stages"]) == real.count("--transform")
+    plan = parsed["plan"]
+    assert len(plan["recipe"]["stages"]) == real.count("--transform")
+    fixed_mask, moving_mask = kw.get("mask") is not None, kw.get("moving_mask") is not None
+    has_syn = any(s["transform"] == "syn" for s in plan["recipe"]["stages"])
+    assert len(plan["syn_masks"]) == int(has_syn)
+    if has_syn:
+        assert (plan["syn_masks"][0]["fixed"] is not None) == fixed_mask
+        assert (plan["syn_masks"][0]["moving"] is not None) == moving_mask
+    every_stage = (
+        bool(kw.get("mask_all_stages")) or t.startswith("antsRegistrationSyN") or not has_syn
+    )
+    assert [m is not None for m in plan["fixed_masks"]] == [fixed_mask and every_stage] * len(
+        plan["fixed_masks"]
+    )
 
 
 def test_t1_random_seed_follows_ants_config(ants, R, pair, monkeypatch):
@@ -213,16 +266,6 @@ def _no_engine(monkeypatch):
 
 
 PREFIX = "fastwarp.ants.registration: "
-SYN_MATTES = (
-    PREFIX + "syn_metric='mattes' is not supported: FastWarp's SyN stage has no Mattes mutual "
-    "information metric (type_of_transform='{t}' uses syn_metric for its SyN stage); use "
-    "type_of_transform='SyNCC', or syn_metric='CC' with syn_sampling (the CC radius) from 1 to 8."
-)
-QUICK = (
-    PREFIX + "type_of_transform='antsRegistrationSyNQuick[{s}]' is not supported: its SyN stage "
-    "uses Mattes mutual information, which FastWarp's SyN stage does not have (it uses CC); use "
-    "'antsRegistrationSyN[{s}]' or 'SyNCC'."
-)
 TV = "FastWarp has no time-varying velocity field transform."
 
 
@@ -250,12 +293,19 @@ REFUSALS = [
     ({"type_of_transform": "TV[3]"}, _type_refusal("TV[3]", TV)),
     ({"type_of_transform": "TVMSQ"}, _type_refusal("TVMSQ", TV)),
     ({"type_of_transform": "TVMSQC"}, _type_refusal("TVMSQC", TV)),
-    *[({"type_of_transform": t}, SYN_MATTES.format(t=t)) for t in MYSYN],
-    ({}, SYN_MATTES.format(t="SyN")),
     (
         {"type_of_transform": "SyNRA", "syn_metric": "meansquares"},
-        PREFIX + "syn_metric='meansquares' is not supported: FastWarp's SyN stage uses CC only.",
+        PREFIX + "syn_metric='meansquares' is not supported: FastWarp's SyN stage uses CC or "
+        "mattes.",
     ),
+    *[
+        (
+            {"type_of_transform": "SyN", "syn_sampling": bins},
+            PREFIX + f"syn_sampling={bins} is not supported: with syn_metric='mattes' it is the "
+            "number of histogram bins, and the GPU Mattes kernels support 5 to 32 bins.",
+        )
+        for bins in (4, 64)
+    ],
     (
         {"type_of_transform": "SyN", "syn_metric": "CC"},
         PREFIX + "syn_sampling=32 is not supported: with syn_metric='CC' it is the CC radius, and "
@@ -283,10 +333,6 @@ REFUSALS = [
         for s in ("b", "br", "bo")
     ],
     *[
-        ({"type_of_transform": f"antsRegistrationSyNQuick[{s}]"}, QUICK.format(s=s))
-        for s in ("s", "sr", "so")
-    ],
-    *[
         (
             {"type_of_transform": t},
             _type_refusal(t, "FastWarp has no GC (global correlation) metric."),
@@ -308,18 +354,22 @@ REFUSALS = [
         PREFIX + "aff_sampling=64 is not supported: the GPU Mattes kernels use 32 histogram bins.",
     ),
     (
-        {"type_of_transform": "SyNCC", "mask": "MASK"},
-        PREFIX + "mask={mask!r} is not supported: with type_of_transform='SyNCC' ANTsPy applies "
-        "the mask to the SyN stage, and FastWarp's SyN stage has no mask.",
-    ),
-    (
-        {"type_of_transform": "antsRegistrationSyN[s]", "mask": "MASK"},
-        PREFIX + "mask={mask!r} is not supported: with type_of_transform='antsRegistrationSyN[s]' "
-        "ANTsPy applies the mask to the SyN stage, and FastWarp's SyN stage has no mask.",
-    ),
-    (
         {"type_of_transform": "Rigid", "moving_mask": "MASK"},
-        PREFIX + "moving_mask={mask!r} is not supported: FastWarp has no moving-image mask.",
+        PREFIX + "moving_mask={mask!r} is not supported: with type_of_transform='Rigid' ANTsPy "
+        "applies the moving mask to a Rigid or Affine stage, and FastWarp applies a moving mask "
+        "to SyN stages only.",
+    ),
+    (
+        {"type_of_transform": "SyNCC", "moving_mask": "MASK", "mask_all_stages": True},
+        PREFIX + "moving_mask={mask!r} is not supported: with type_of_transform='SyNCC' and "
+        "mask_all_stages=True ANTsPy applies the moving mask to a Rigid or Affine stage, and "
+        "FastWarp applies a moving mask to SyN stages only.",
+    ),
+    (
+        {"type_of_transform": "antsRegistrationSyN[s]", "moving_mask": "MASK"},
+        PREFIX + "moving_mask={mask!r} is not supported: with "
+        "type_of_transform='antsRegistrationSyN[s]' ANTsPy applies the moving mask to a Rigid or "
+        "Affine stage, and FastWarp applies a moving mask to SyN stages only.",
     ),
     (
         {"type_of_transform": "Rigid", "restrict_transformation": (1, 0, 1, 1, 1, 1)},
@@ -354,19 +404,30 @@ REFUSALS = [
         "first.",
     ),
     (
-        {"type_of_transform": "SyNOnly", **CC4, "multivariate_extras": "TWO"},
-        PREFIX + "multivariate_extras={extras!r} is not supported: FastWarp's SyN stage takes one "
-        "extra CC metric at most (two channels).",
+        {"type_of_transform": "SyNOnly", **CC4, "multivariate_extras": "EMPTY"},
+        PREFIX
+        + "multivariate_extras={extras!r} is not supported: FastWarp's SyN stage takes one or "
+        "more extra CC or mattes metrics.",
     ),
     (
-        {"type_of_transform": "antsRegistrationSyN[s]", "multivariate_extras": "MI"},
-        PREFIX + "multivariate_extras[0][0]='MI' is not supported: FastWarp's SyN stage uses CC "
-        "only.",
+        {"type_of_transform": "antsRegistrationSyN[s]", "multivariate_extras": "MSQ"},
+        PREFIX + "multivariate_extras[0][0]='meansquares' is not supported: FastWarp's SyN stage "
+        "uses CC or mattes only.",
+    ),
+    (
+        {"type_of_transform": "antsRegistrationSyNQuick[s]", "multivariate_extras": "MI16"},
+        PREFIX + "multivariate_extras[0][4]=16 is not supported: FastWarp's SyN stage uses one "
+        "number of mattes bins for all channels (32 here).",
+    ),
+    (
+        {"type_of_transform": "antsRegistrationSyNQuick[s]", "multivariate_extras": "MI64"},
+        PREFIX + "multivariate_extras[0][4]=64 is not supported: it is the number of mattes bins, "
+        "5 to 32 on the GPU.",
     ),
     (
         {"type_of_transform": "antsRegistrationSyN[so]", "multivariate_extras": "RADIUS4"},
         PREFIX + "multivariate_extras[0][4]=4 is not supported: FastWarp's SyN stage uses one CC "
-        "radius for both channels (2 here).",
+        "radius for all channels (2 here).",
     ),
 ]
 
@@ -379,8 +440,10 @@ def test_refusals_name_the_argument_before_any_work(ants, pair, monkeypatch, tmp
     f2, m2 = _img(ants, seed=2), _img(ants, seed=3)
     offgrid = ants.from_numpy(f2.numpy(), spacing=(1.5, 1.0, 1.0))
     extras = {
-        "TWO": [("CC", f2, m2, 1, 4), ("CC", f2, m2, 1, 4)],
-        "MI": [("MI", f2, m2, 1, 2)],
+        "EMPTY": [],
+        "MSQ": [("meansquares", f2, m2, 1, 2)],
+        "MI16": [("MI", f2, m2, 1, 16)],
+        "MI64": [("mattes", f2, m2, 1, 64)],
         "RADIUS4": [("CC", f2, m2, 1, 4)],
         "OFFGRID": [("CC", offgrid, m2, 1, 2)],
     }
@@ -403,7 +466,7 @@ def test_two_dimensional_images_are_refused(ants, monkeypatch):
     with pytest.raises(fa.UnsupportedArgument) as e:
         fa.registration(f, f, "Rigid")
     assert str(e.value) == (
-        PREFIX + "fixed.dimension=2 is not supported: FastWarp handles 3-D images only."
+        PREFIX + "fixed.dimension=2 is not supported: FastWarp handles 3D images only."
     )
 
 
@@ -472,6 +535,10 @@ def test_the_ignored_radius_of_antsregistrationsyn_warns(pair, monkeypatch, tmp_
     fixed, moving = pair
     with pytest.warns(UserWarning, match="ANTsPy 0.6.3 uses radius 2"), pytest.raises(_Stop):
         fa.registration(fixed, moving, "antsRegistrationSyN[s,4]", outprefix=str(tmp_path / "o_"))
+    with pytest.warns(UserWarning, match="ANTsPy 0.6.3 uses MI with 32 bins"), pytest.raises(_Stop):
+        fa.registration(
+            fixed, moving, "antsRegistrationSyNQuick[s,4]", outprefix=str(tmp_path / "q_")
+        )
 
 
 def test_fallback_runs_antspy_with_the_same_arguments(ants, pair, monkeypatch):
@@ -490,14 +557,15 @@ def test_fallback_runs_antspy_with_the_same_arguments(ants, pair, monkeypatch):
 
     monkeypatch.setattr(ants, "registration", fake)
     with pytest.warns(UserWarning, match=r"running ANTsPy instead of FastWarp \(fallback='ants'\)"):
-        out = fa.registration(fixed, moving, grad_step=0.3, fallback="ants")
+        out = fa.registration(fixed, moving, grad_step=0.3, syn_metric="demons", fallback="ants")
     assert out["engine"] == "ants"
     ((args, kwargs),) = calls
     assert args[0] is fixed and args[1] is moving
     assert kwargs["type_of_transform"] == "SyN" and kwargs["grad_step"] == 0.3
+    assert kwargs["syn_metric"] == "demons"
     assert set(kwargs) == set(fa._DEFAULTS)
     with pytest.raises(fa.UnsupportedArgument):
-        fa.registration(fixed, moving)
+        fa.registration(fixed, moving, syn_metric="demons")
 
 
 def test_fallback_without_a_gpu(ants, pair, monkeypatch, tmp_path):
@@ -564,9 +632,13 @@ def test_memory_images_reach_the_runner(ants, pair, monkeypatch, tmp_path):
     monkeypatch.setattr(fa._core, "ants_registration", version)
     fixed, moving = pair
     extras = [("CC", _img(ants, seed=2), _img(ants, seed=3), 0.5, 2)]
+    three = [("CC", _img(ants, seed=i), _img(ants, seed=i + 9), 0.25, 2) for i in range(3)]
     for t, kw in (
         ("Rigid", {"mask": fixed}),
         ("antsRegistrationSyN[s]", {"multivariate_extras": extras}),
+        ("antsRegistrationSyN[s]", {"multivariate_extras": three}),
+        ("antsRegistrationSyN[s]", {"multivariate_extras": three + extras}),
+        ("SyNCC", {"mask": fixed, "moving_mask": moving}),
     ):
         with pytest.raises(KeyError):
             fa.registration(fixed, moving, t, outprefix=str(tmp_path / "o_"), **kw)
@@ -578,6 +650,17 @@ def test_memory_images_reach_the_runner(ants, pair, monkeypatch, tmp_path):
             "<fixed>.nii",
             "<moving>.nii",
         ],
+        [
+            *[f"<extra_{k}_{i}>.nii" for k in ("fixed", "moving") for i in range(3)],
+            "<fixed>.nii",
+            "<moving>.nii",
+        ],
+        [
+            *[f"<extra_{k}_{i}>.nii" for k in ("fixed", "moving") for i in range(4)],
+            "<fixed>.nii",
+            "<moving>.nii",
+        ],
+        ["<fixed>.nii", "<mask>.nii", "<moving>.nii", "<moving_mask>.nii"],
     ]
 
 
@@ -587,7 +670,9 @@ def test_fallback_gets_text_paths(ants, pair, monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(ants, "registration", lambda *a, **k: calls.append(k) or {})
     with pytest.warns(UserWarning):
-        fa.registration(fixed, moving, outprefix=tmp_path / "p_", fallback="ants")
+        fa.registration(
+            fixed, moving, outprefix=tmp_path / "p_", syn_metric="demons", fallback="ants"
+        )
     assert calls[0]["outprefix"] == str(tmp_path / "p_")
 
 
@@ -716,7 +801,7 @@ def test_t5_refusals_and_antspy_checks(ants, scene, monkeypatch):
     with pytest.raises(fa.UnsupportedArgument) as e:
         fa.apply_transforms(reference, moving, a, imagetype=3)
     assert str(e.value) == (
-        pre + "imagetype=3 is not supported: FastWarp resamples scalar 3-D images only."
+        pre + "imagetype=3 is not supported: FastWarp resamples scalar 3D images only."
     )
     with pytest.raises(fa.UnsupportedArgument, match="fixed='ref.nii.gz' is not supported"):
         fa.apply_transforms("ref.nii.gz", "mov.nii.gz", a)
@@ -761,10 +846,18 @@ T4_CASES = [
     ("Rigid", {}, "unsigned char"),
     ("Rigid", {"mask": "MASK"}, "float"),
     ("antsRegistrationSyN[a]", {"mask": "MASK"}, "float"),
+    (
+        "SyNOnly",
+        {**CC4, "reg_iterations": (20, 10), "mask": "MASK", "moving_mask": "MMASK"},
+        "float",
+    ),
     ("antsRegistrationSyN[s]", {"multivariate_extras": "EXTRAS"}, "float"),
     ("Rigid", {"write_composite_transform": True}, "float"),
     ("antsRegistrationSyN[s]", {}, "float"),
     ("SyNOnly", {"syn_metric": "CC", "syn_sampling": 2, "reg_iterations": (20, 10)}, "float"),
+    ("SyN", {}, "float"),
+    ("SyNOnly", {"reg_iterations": (20, 10), "mask": "MASK", "moving_mask": "MMASK"}, "float"),
+    ("antsRegistrationSyNQuick[so]", {}, "float"),
 ]
 
 
@@ -785,6 +878,8 @@ def test_t4_return_dict_is_antspys(ants, tmp_path, monkeypatch, t, kw, pixeltype
     masked = kw.get("mask") == "MASK"
     if masked:
         kw = {**kw, "mask": ants.threshold_image(fixed.clone("float"), 0.15, 1e9)}
+    if kw.get("moving_mask") == "MMASK":
+        kw = {**kw, "moving_mask": ants.threshold_image(moving.clone("float"), 0.15, 1e9)}
     if kw.get("multivariate_extras") == "EXTRAS":
         kw = {**kw, "multivariate_extras": [("CC", fixed * 2.0, moving * 2.0, 0.5, 2)]}
     theirs = ants.registration(fixed, moving, t, outprefix=str(tmp_path / "a_"), **kw)
@@ -792,10 +887,11 @@ def test_t4_return_dict_is_antspys(ants, tmp_path, monkeypatch, t, kw, pixeltype
         warnings.simplefilter("always")
         mine = fa.registration(fixed, moving, t, outprefix=str(tmp_path / "f_"), **kw)
     skipped = [str(w.message) for w in caught if "was skipped" in str(w.message)]
-    if masked:
+    if masked and t != "SyNOnly":
         assert skipped, "the coarse masked levels have too few samples and are skipped"
         assert all("level" in w and "candidate points" in w for w in skipped)
-    assert set(mine) == set(theirs)
+    assert set(mine) == set(theirs) | {"fastwarp_engine"}
+    assert mine["fastwarp_engine"] in ("gpu", "cpu")
     assert _suffixes(mine, str(tmp_path / "f_")) == _suffixes(theirs, str(tmp_path / "a_"))
     for key in ("fwdtransforms", "invtransforms"):
         files = mine[key] if isinstance(mine[key], list) else [mine[key]]

@@ -5,12 +5,14 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
 /// GPU image registration (Rigid, Affine, SyN) with ANTs-compatible outputs.
 ///
 /// Exit status: 0 success, 1 registration failed, 2 invalid arguments, 3 file could not be read
-/// or written, 4 no usable GPU, 5 the grid does not fit the GPU, 6 cancelled.
+/// or written, 4 no usable GPU, 5 the grid does not fit the GPU, 6 cancelled, 7 the registration
+/// does not fit the host memory (CPU engine), 8 the --adapter name (or FASTWARP_GPU_ADAPTER)
+/// matches no GPU adapter.
 #[derive(Parser, Debug)]
 #[command(
     name = "fastwarp",
@@ -26,7 +28,7 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Registration of MOVING to FIXED: Rigid, Affine and SyN by default, any start, linear stages
-    /// and optional SyN stage with a stage-list recipe.
+    /// and SyN stages with a stage-list recipe.
     Register(RegisterArgs),
     /// One rigid or affine fit of MOVING to FIXED (Mattes mutual information).
     Linear(LinearArgs),
@@ -39,7 +41,8 @@ pub enum Command {
     Recipe(RecipeArgs),
     /// Describe the GPU FastWarp would use, as JSON.
     GpuInfo(GpuInfoArgs),
-    /// Check whether a registration fits the GPU (exit 0 if it fits, 5 if not).
+    /// Check whether a registration fits the GPU (exit 0 if it fits, 5 if not; 7 with --engine
+    /// cpu, which checks the host memory).
     Fits(FitsArgs),
     /// Time FastWarp registrations on synthetic volumes or on your images.
     Bench(BenchArgs),
@@ -56,6 +59,12 @@ pub enum Command {
     /// refused with exit status 2. `fastwarp ants-apply-transforms --help` lists the subset.
     #[command(name = "ants-apply-transforms", disable_help_flag = true)]
     AntsApplyTransforms(AntsArgs),
+    /// Run antsJointFusion arguments (ANTs 2.6.5): joint label and intensity fusion on the CPU.
+    ///
+    /// Takes the arguments of antsJointFusion and writes what it writes; anything else is refused
+    /// with exit status 2. `fastwarp ants-joint-fusion --help` lists the options.
+    #[command(name = "ants-joint-fusion", disable_help_flag = true)]
+    AntsJointFusion(AntsArgs),
 }
 
 /// The arguments of a compatibility-mode command, passed through unparsed.
@@ -69,6 +78,10 @@ pub struct AntsArgs {
         allow_hyphen_values = true
     )]
     pub args: Vec<String>,
+}
+
+fn channels_parser() -> clap::builder::RangedI64ValueParser<u32> {
+    clap::value_parser!(u32).range(1..)
 }
 
 #[derive(Args, Debug)]
@@ -87,12 +100,11 @@ pub struct RegisterArgs {
     /// after a SyN stage, 1Warp.nii.gz and 1InverseWarp.nii.gz) or both.
     #[arg(long, value_enum, default_value_t = Outputs::Composite)]
     pub outputs: Outputs,
-    /// Second fixed channel (for example a T2w image) for the SyN stage.
-    #[arg(long, value_name = "F2", requires = "moving2")]
-    pub fixed2: Option<PathBuf>,
-    /// Second moving channel, already in the space of MOVING.
-    #[arg(long, value_name = "M2", requires = "fixed2")]
-    pub moving2: Option<PathBuf>,
+    /// A further channel for the SyN stage (for example T2w): its fixed image on the grid of FIXED
+    /// and its moving image already in the space of MOVING. Repeat for more channels; they follow
+    /// the pair of FIXED and MOVING.
+    #[arg(long = "channel", value_names = ["FIXED", "MOVING"], num_args = 2, action = ArgAction::Append)]
+    pub channel: Vec<PathBuf>,
     /// Spacing of the isotropic registration grid in millimetres. Default: the smallest voxel
     /// spacing of FIXED (the Python function register_syn defaults to 1.0 mm instead).
     #[arg(long, value_name = "MM")]
@@ -101,6 +113,16 @@ pub struct RegisterArgs {
     /// {"initial": ..., "stages": [...]}; fields left out keep the default.
     #[arg(long, value_name = "FILE")]
     pub recipe: Option<PathBuf>,
+    /// Fixed-image mask (NIfTI, any grid): the metrics of every stage use only its non-zero
+    /// voxels (for example the brain, without a lesion); a stage-list recipe can switch it off
+    /// per stage ("fixed_mask": false).
+    #[arg(long, value_name = "MASK")]
+    pub mask: Option<PathBuf>,
+    /// Moving-image mask (NIfTI, any grid): the SyN stages use only its non-zero voxels (for
+    /// example everything but a resection cavity); a stage-list recipe can switch it off per SyN
+    /// stage ("moving_mask": false). The linear stages do not use it.
+    #[arg(long, value_name = "MASK")]
+    pub moving_mask: Option<PathBuf>,
     /// Also write <PREFIX>_Warped.nii.gz, MOVING on the registration grid.
     #[arg(long)]
     pub write_warped: bool,
@@ -113,6 +135,29 @@ pub enum Outputs {
     Composite,
     Split,
     Both,
+}
+
+impl RegisterArgs {
+    /// The fixed and moving image of each channel with the names the messages use: the positional
+    /// pair, then each --channel.
+    pub fn channel_pairs(&self) -> Vec<(PathBuf, PathBuf, String, String)> {
+        let mut pairs = vec![(
+            self.fixed.clone(),
+            self.moving.clone(),
+            "fixed image".to_string(),
+            "moving image".to_string(),
+        )];
+        let (chunks, _) = self.channel.as_chunks::<2>();
+        for (i, [f, m]) in chunks.iter().enumerate() {
+            pairs.push((
+                f.clone(),
+                m.clone(),
+                format!("fixed image of --channel {}", i + 1),
+                format!("moving image of --channel {}", i + 1),
+            ));
+        }
+        pairs
+    }
 }
 
 impl Outputs {
@@ -230,9 +275,9 @@ pub struct ComposeArgs {
 
 #[derive(Args, Debug)]
 pub struct RecipeArgs {
-    /// Number of channels (1, or 2 for a multispectral SyN stage).
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
-    pub channels: u8,
+    /// Number of channels (1 or more; more than 1 is a multispectral SyN stage).
+    #[arg(long, default_value_t = 1, value_parser = channels_parser())]
+    pub channels: u32,
 }
 
 #[derive(Args, Debug)]
@@ -256,9 +301,9 @@ pub struct FitsArgs {
     /// spacing of FIXED, as for `fastwarp register` (fastwarp.fits_gpu defaults to 1.0 mm).
     #[arg(long, value_name = "MM")]
     pub iso_mm: Option<f64>,
-    /// Number of channels (1, or 2 for a multispectral SyN stage).
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
-    pub channels: u8,
+    /// Number of channels (1 or more; more than 1 is a multispectral SyN stage).
+    #[arg(long, default_value_t = 1, value_parser = channels_parser())]
+    pub channels: u32,
     /// Recipe as a JSON file, as for `fastwarp register`: the check covers its stages (a chain
     /// without a SyN stage needs far less memory).
     #[arg(long, value_name = "FILE")]
@@ -309,6 +354,11 @@ pub struct BenchArgs {
 /// Options most commands share.
 #[derive(Args, Debug, Default)]
 pub struct Common {
+    /// Engine: gpu, cpu or auto (the GPU, else the CPU with a warning). The CPU engine is much
+    /// slower than the GPU, and its results agree with the GPU's within tolerance, not bit for
+    /// bit. Default: FASTWARP_ENGINE, else gpu.
+    #[arg(long, value_name = "ENGINE", value_parser = ["gpu", "cpu", "auto"])]
+    pub engine: Option<String>,
     /// Pick the GPU whose name contains this text (overrides FASTWARP_GPU_ADAPTER).
     #[arg(long, value_name = "NAME")]
     pub adapter: Option<String>,

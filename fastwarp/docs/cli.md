@@ -278,7 +278,7 @@ case) only. A file with another extension (`.mha`, `.nrrd`, Analyze `.img`/`.hdr
 with exit status 2; convert it first. A `.nii` file that is not single-file NIfTI-1 (for example
 NIfTI-2) cannot be read and gives exit status 3.
 
-Images must be 3-D. A 4-D file with more than one volume is refused.
+Images must be 3D. A 4D file with more than one volume is refused.
 
 An image is read as ITK reads it, and so as ANTsPy's `ants.image_read` reads it:
 
@@ -301,14 +301,15 @@ it does not exist.
 ### register
 
 ```bash
-fastwarp register FIXED MOVING -o PREFIX [--fixed2 F2 --moving2 M2] [--iso-mm MM]
-                  [--recipe FILE] [--outputs composite|split|both] [--write-warped]
+fastwarp register FIXED MOVING -o PREFIX [--channel FIXED MOVING]... [--iso-mm MM]
+                  [--recipe FILE] [--mask MASK] [--moving-mask MASK]
+                  [--outputs composite|split|both] [--write-warped] [--engine ENGINE]
                   [--adapter NAME] [--json]
 ```
 
 Registers MOVING to FIXED: {term}`centre of mass`, Rigid and Affine
 ({term}`Mattes mutual information`, first channel), then {term}`SyN` ({term}`cross-correlation`,
-every channel), or the start and stages a [stage-list recipe](guide/recipes.md#stage-lists)
+every channel, or the metrics of the recipe's `channel_metrics`), or the start and stages a [stage-list recipe](guide/recipes.md#stage-lists)
 names. This is {func}`fastwarp.register_syn`; see [Normalization](guide/normalization.md) and
 [Output files](guide/outputs.md).
 
@@ -320,8 +321,11 @@ names. This is {func}`fastwarp.register_syn`; see [Normalization](guide/normaliz
   `<PREFIX>1Warp.nii.gz` and `<PREFIX>1InverseWarp.nii.gz`, written as `float32` where ANTs
   writes `float64`) or `both`. Without a SyN stage the
   composites hold only the affine.
-- `--fixed2 F2 --moving2 M2`: a second channel (for example T2w) for the SyN stage. The second
-  moving image must already be in the space of MOVING. Give both or neither.
+- `--channel FIXED MOVING`: a further channel (for example T2w or FGATIR) for the SyN stage: its
+  fixed image on the grid of FIXED, its moving image already in the space of MOVING. Repeat it
+  for more channels, as many as the GPU memory allows. The channels are in this order: FIXED and
+  MOVING, then each `--channel`. Each channel weighs `1 / channels` unless the recipe says
+  otherwise.
 - `--iso-mm MM`: spacing of the isotropic grid the registration runs on, in millimetres. The
   default is the smallest voxel spacing of FIXED, so that the registration keeps the detail of
   the fixed image: a 1 mm template registers at 1 mm, a 0.5 mm template at 0.5 mm.
@@ -340,27 +344,46 @@ names. This is {func}`fastwarp.register_syn`; see [Normalization](guide/normaliz
   the identity instead), `"identity"`, `{"path": "start.mat", "invert": false}` (a relative path
   is read from the folder of the recipe file) or `{"parameters": [...], "center": [...]}`;
   `stages` lists
-  `rigid` / `affine` stages and at most one `syn` stage, last; `winsorize` is `[lower, upper]`
-  or `null` (ANTs' plain rescale to [0, 1]). A stage or field left out keeps the default value.
+  `rigid` / `affine` stages, then any number of `syn` stages (see
+  [Several SyN stages](guide/recipes.md#several-syn-stages)), each stage with the mask switches
+  `"fixed_mask"` and, on `syn` stages, `"moving_mask"` (`true` by default, `false` keeps that
+  mask out of the stage; see [Mask switches](guide/recipes.md#mask-switches)); `winsorize` is
+  `[lower, upper]` or `null` (ANTs' plain rescale to [0, 1]). A stage or field left out keeps the default value.
   An unknown key, a wrong type, an unsupported stage order or a value the GPU kernels do not
   support is refused with exit status 2 before any work.
+- `--mask MASK`: a fixed-image mask (NIfTI, any grid), as `fastwarp linear --mask`: every stage
+  uses only its non-zero voxels, except the stages of a stage-list recipe that switch it off.
+  This is `register_syn(fixed_mask=...)`; see [Masks](guide/normalization.md#masks).
+- `--moving-mask MASK`: a moving-image mask (NIfTI, any grid): the SyN stages use only its
+  non-zero voxels (except those that switch it off), for example everything but a resection
+  cavity. The linear stages do not use it, and a recipe without a SyN stage, or one that switches
+  it off in every SyN stage, refuses it (exit status 2). This is
+  `register_syn(moving_mask=...)`.
 - `--write-warped`: also writes `<PREFIX>_Warped.nii.gz`, MOVING on the registration grid.
-- `--adapter NAME`: use the GPU whose name contains NAME.
+- `--engine ENGINE`: `gpu`, `cpu` or `auto`; the default is `FASTWARP_ENGINE`, else `gpu`.
+  `cpu` runs the [CPU engine](guide/cpu.md): much slower than the GPU, with results that agree
+  with the GPU's within tolerance, not bit for bit. `auto` uses the GPU, or the CPU engine with
+  a warning on standard error when there is no usable GPU.
+- `--adapter NAME`: use the GPU whose name contains NAME, ignoring case (refused with
+  `--engine cpu`). A NAME that matches no adapter stops with exit status 8, also with
+  `--engine auto`.
 - `--json`: print the timings and diagnostics as JSON: the keys of the dictionary
-  `register_syn` returns (`files` among them), with `levels` as a list of objects, and
-  `outputs`, the files written (the same list as `files`).
+  `register_syn` returns (`files` among them), with `levels` as a list of objects (each with
+  `stage`, the index of its SyN stage from 0, as well), `syn_stages` as one such list per SyN
+  stage, and `outputs`, the files written (the same list as `files`).
 
 The capacity check runs before the registration: a grid that does not fit the GPU stops with
-exit status 5, and no transform files are written (the output folder may already have been
-created). It checks the linear stages and the SyN stage each on its own and requires the larger
-of the two to fit.
+exit status 5 (on the CPU engine, a registration that does not fit the available memory stops
+with exit status 7), and no transform files are written (the output folder may already have been
+created). It checks the linear stages and each SyN stage on its own and requires the largest to
+fit.
 
 ### linear
 
 ```bash
 fastwarp linear FIXED MOVING [-o PREFIX] [--transform rigid|affine] [--mask MASK]
                 [--winsorize LOWER,UPPER] [--initial FILE] [--stage FILE]
-                [--adapter NAME] [--json]
+                [--engine ENGINE] [--adapter NAME] [--json]
 ```
 
 One rigid or affine fit of MOVING to FIXED (Mattes mutual information, regular sampling). This
@@ -378,8 +401,9 @@ is {func}`fastwarp.linear_session` with one {meth}`~fastwarp.LinearSession.regis
   from the centres of intensity mass, like `--initial-moving-transform [fixed,moving,1]`.
 - `--stage FILE`: the schedule as a JSON file with the fields of the `rigid` entry of
   `fastwarp recipe`. Fields left out keep the default.
+- `--engine ENGINE`: as for `register`.
 - `--json`: print the result as JSON: the keys `LinearSession.register` returns
-  (`parameters`, `center`, `metric`, `iterations`, ...) and `outputs`.
+  (`parameters`, `center`, `metric`, `iterations`, ...), `engine`, `adapter` and `outputs`.
 
 ### apply
 
@@ -422,11 +446,11 @@ without compressing it, which suits displacement fields.
 ### recipe
 
 ```bash
-fastwarp recipe [--channels 1|2]
+fastwarp recipe [--channels N]
 ```
 
-Prints the default [recipe](guide/recipes.md) as JSON, the same dictionary as
-{func}`fastwarp.cohort_recipe`. Edit a copy and pass it with `--recipe`.
+Prints the default [recipe](guide/recipes.md) for N channels (default 1) as JSON, the same
+dictionary as {func}`fastwarp.cohort_recipe`. Edit a copy and pass it with `--recipe`.
 
 ### gpu-info
 
@@ -441,23 +465,27 @@ found.
 ### fits
 
 ```bash
-fastwarp fits FIXED [MOVING] [--iso-mm MM] [--channels 1|2] [--recipe FILE] [--adapter NAME]
-              [--json]
+fastwarp fits FIXED [MOVING] [--iso-mm MM] [--channels N] [--recipe FILE] [--engine ENGINE]
+              [--adapter NAME] [--json]
 ```
 
 Checks whether a registration of FIXED (and MOVING) at `--iso-mm` fits the GPU, with the check
 `register` runs first. `--iso-mm` defaults to the smallest voxel spacing of FIXED, as for
 `register` (the Python function `fits_gpu` defaults to 1.0 mm). Only the image headers are
-read. Exit status 0 when it fits, 5 when it does not, 4 when there is no usable GPU. Without
+read. Exit status 0 when it fits, 5 when it does not, 4 when there is no usable GPU. With
+`--engine cpu` it checks the computer's available memory instead (exit status 7 when the
+registration does not fit). Without
 MOVING, the moving grid is taken to be the fixed grid. `--recipe` checks the stages of that
 recipe (default: the default recipe); a chain without a SyN stage needs far less GPU memory. This
-is {func}`fastwarp.fits_gpu`; see [GPU and memory](guide/gpu.md#what-fits).
+is {func}`fastwarp.fits_gpu`; see [GPU and memory](guide/gpu.md#what-fits). It does not count
+masks: `fits_gpu(fixed_mask=..., moving_mask=...)` does, and `register` checks its masks before it
+runs.
 
 ### bench
 
 ```bash
 fastwarp bench [--size NAME ...] [--repeat N] [--warmup N] [--threads N]
-               [--recipe FILE] [--adapter NAME] [--json]
+               [--recipe FILE] [--engine ENGINE] [--adapter NAME] [--json]
 fastwarp bench FIXED MOVING [--iso-mm MM] [--repeat N] ...
 ```
 
@@ -492,18 +520,21 @@ spacing of FIXED, as for `register`).
   anything in the process has started the thread pool, so with `python -m fastwarp` use it in a
   fresh process.
 - `--recipe FILE`: a recipe as for `register` (default: the default recipe).
+- `--engine ENGINE`: as for `register`. With `cpu`, a size that does not fit the available
+  memory is skipped, and the exit status is 7 when every size was skipped.
 - `--json`: print the report as JSON.
 
 Each run reports four times in seconds:
 
 - `linear_s`: the centre of mass, Rigid and Affine stages;
-- `syn_s`: the SyN stage;
+- `syn_s`: the SyN stages;
 - `total_s`: all phases of the registration: resampling to the isotropic grid, intensity
   preprocessing, linear, SyN and the final warp;
 - `wall_s`: the whole call, including opening the GPU and the capacity check.
 
 With more than one run, a `med` line gives the median of each column. The machine block lists
-the GPU name, driver, backend, device type and memory budget, the CPU model, logical cores and
+the engine (`gpu` or `cpu`), the GPU name, driver, backend, device type and memory budget
+(`none` and empty on the CPU engine), the CPU model, logical cores and
 threads used, the operating system and the FastWarp version.
 
 ### ants-registration
@@ -513,7 +544,9 @@ fastwarp ants-registration [antsRegistration arguments]
 ```
 
 Takes the arguments of `antsRegistration` (ANTs 2.6.5), runs the subset FastWarp supports on
-the GPU and writes the files `antsRegistration` writes, under the same names. Only this explicit
+the GPU (on the [CPU engine](guide/cpu.md) with `FASTWARP_ENGINE=cpu` or `auto`; it takes no
+`--engine` option, since its options are those of `antsRegistration`) and writes the files
+`antsRegistration` writes, under the same names. Only this explicit
 subcommand runs it: the program never behaves as `antsRegistration` because of the name it is
 called by, so a copy of FastWarp cannot take the place of ANTs on PATH by accident. Every option
 that would change the result and is not supported is refused with exit status 2 and a message
@@ -556,10 +589,10 @@ Supported:
 | `-d` | `3` (may be left out) |
 | `-o` | `PREFIX` or `[PREFIX,warped,inverseWarped]`; the prefix is text, as in ANTs |
 | `-r` | `[fixed,moving,1]` (centres of intensity mass, on the images of the first metric), `Identity`, one affine file (`.mat`, `.txt`) or `[file,1]` for its inverse |
-| `-t` | `Rigid[step]` and `Affine[step]` stages, any number, then at most one `SyN[step,<3>,<0>]` stage; `SyN` alone is allowed |
-| `-m` | Rigid and Affine stages: one `MI[fixed,moving,weight,32,Regular,percentage]` (or `Mattes[...]`); SyN stage: one or two `CC[fixed,moving,weight,radius]` with the same radius, 1 to 8 (two metrics are two channels) |
+| `-t` | `Rigid[step]` and `Affine[step]` stages, any number, then any number of `SyN[step,<3>,<0>]` stages ending with the same shrink factor; `SyN` alone is allowed |
+| `-m` | Rigid and Affine stages: one `MI[fixed,moving,weight,32,Regular,percentage]` (or `Mattes[...]`); SyN stages: one or more `CC[fixed,moving,weight,radius]` (radius 1 to 8) or `MI[fixed,moving,weight,bins]` (or `Mattes[...]`, 5 to 32 bins, dense: no sampling strategy or `None`), in any mix, all CC metrics with one radius and all MI metrics with one number of bins (each metric is a channel); every SyN stage has the same images in the same order |
 | `-c`, `-f`, `-s` | `MxN` or `[MxN,threshold,window]` (window at least 2), shrink factors, sigmas in `vox` (default) or `mm`; one value per level |
-| `-x` | `[fixedMask,NULL]` (`NA`, `NONE` also mean no mask), once for all stages or once per stage; Rigid and Affine stages only |
+| `-x` | `[fixedMask,movingMask]` or `fixedMask` (`NULL`, `NA`, `NONE` mean no mask), once for all stages or once per stage; a moving mask on SyN stages only; across the SyN stages, one fixed and one moving mask file (each SyN stage takes that file or `NULL`) |
 | `-w` | `[lower,upper]`; without it the images are rescaled to [0, 1] as ANTs does |
 | `-a` | `0` or `1` (`Composite.h5` and `InverseComposite.h5` only) |
 | `-z`, `-i`, `-u`, `-p`, `--write-interval-volumes`, `--minc` | `1`, `0`, `0`, `0`, `0`, `0` (the defaults) |
@@ -576,13 +609,16 @@ Refused, with the reason in the message: `-d 2` and `-d 4`; `--save-state`, `--r
 mass of other images than the first metric's; the transforms `Translation`, `Similarity`,
 `CompositeAffine`, `BSpline`, `BSplineSyN`, `GaussianDisplacementField`,
 `BSplineDisplacementField`, `TimeVaryingVelocityField`, `TimeVaryingBSplineVelocityField`,
-`Exponential`, `BSplineExponential`; a linear stage after the SyN stage or two SyN stages; MI in
-the SyN stage (the default of ANTsPy's `SyN`, `SyNRA`, `SyNOnly`: use `CC`), CC in a Rigid or
+`Exponential`, `BSplineExponential`; a linear stage after a SyN stage; SyN stages with
+other metric images than the first SyN stage's or that end with different shrink factors; two
+different fixed-mask files or two different moving-mask files across the SyN stages; CC in a Rigid or
 Affine stage, `MeanSquares`, `Demons`, `GC` and the point-set metrics; MI with bins other than
-32, with dense sampling (no strategy or `None`, as in `MI[f,m,1,32]`) or `Random` sampling; CC
-with a sampling strategy, a radius above 8, two radii, or more than two CC metrics;
+32, with dense sampling (no strategy or `None`, as in `MI[f,m,1,32]`) or `Random` sampling in a
+linear stage; in a SyN stage, a metric with `Regular` or `Random` sampling, CC with a radius above
+8 or different radii, MI with fewer than 5 or more than 32 bins or different numbers of bins;
 `useGradientFilter` 1; two metrics in a linear stage; linear stages on other images than the
-first SyN metric's; a fixed mask on the SyN stage and any moving mask; `-g` with a restriction;
+first SyN metric's; a moving mask on a Rigid or Affine stage (`-x [fixed,moving]` given once
+reaches every stage, so with linear stages give `-x` once per stage); `-g` with a restriction;
 `-p` and `--write-interval-volumes` above 0; `--minc 1`; the interpolators `MultiLabel`,
 `Gaussian`, `BSpline`, `CosineWindowedSinc`, `WelchWindowedSinc`, `HammingWindowedSinc`,
 `GenericLabel`; images other than NIfTI; an unknown option.
@@ -615,7 +651,30 @@ of the field of view and the forward map inside the object. With an isotropic fi
 affines agree to 0.06 to 0.5 mm at the corners (a run that does nothing: 5.6 to 7.5 mm) and the
 forward maps to an RMS of 0.03 to 0.06 mm (ANTs' affine without its warp: 0.9 mm); the warped
 images have a correlation of 1.000 with ANTs' (unregistered: 0.83). With a fixed image of 2 x 2 x
-3 mm voxels the corners differ by 1.1 mm and the forward map by 0.36 mm RMS (N1).
+3 mm voxels the corners differ by 1.1 mm and the forward map by 0.36 mm RMS (N1). A SyN stage
+with `-x [fixedMask,movingMask]` from the centres of mass, on a pair with a cavity in the moving
+image, agrees with ANTs to an RMS of 1e-4 mm, and the masks move both programs' maps by the same
+2.04 mm next to the cavity. Two SyN stages (the second with `-c [15,1e-6,10] -f 1 -s 0vox`) agree
+with ANTs to an RMS of 5e-6 mm without masks, the second stage moving both maps by the same
+0.226 mm. With masks the agreement is that of a masked single stage, which is looser when a mask
+edge is curved (a ball): a fixed mask on the second stage only (`-x [NULL,NULL] -x
+[refineMask,NULL]`) gives 0.026 mm RMS, and moves FastWarp's map by 0.32 mm and ANTs' by
+0.35 mm inside the mask; with a lesion mask on both stages as well, 0.058 mm RMS, and 0.21 mm
+against 0.26 mm inside the refine mask. Far from the refine mask the second stage moves either
+map by less than 0.006 mm.
+
+- Masks: FastWarp counts every non-zero mask voxel as inside. ANTs reads a mask file as
+  `unsigned char`, so a mask stored as floating point with values between 0 and 1 is empty in
+  ANTs (and 1.5 counts as 1). Store masks as 0 and 1, as ANTsPy does (`mask != 0`).
+- Masks during a run: FastWarp resamples the original masks in every iteration, as ITK's SyN
+  intends, and with one mask counts every voxel of the other side as inside. `antsRegistration`
+  2.6.5 keeps the masks in its metric, which changes two cases. With one mask (`-x
+  [fixedMask,NULL]` or `-x [NULL,movingMask]`), that mask, warped in the update before, also
+  masks the other side. With two or more levels, every level from the second on resamples the
+  masks as warped at the end of the level before, in place of the originals (two masks come back
+  swapped, one mask on both sides). FastWarp does not copy this. In a one-off measurement on a
+  small test pair over two levels, the maps differed from ANTs' by an RMS of 0.01 mm with a fixed
+  mask only, 0.002 mm with a moving mask only and 0.003 mm without masks.
 
 - N1, registration grid: FastWarp registers on an isotropic grid at the fixed image's smallest
   voxel spacing. For an isotropic fixed image this is the fixed grid itself, as in ANTs. For an
@@ -662,7 +721,7 @@ output (ANTs ignores it there too; the type follows `--float`).
 | Option | Supported values |
 | --- | --- |
 | `-d`, `-e` | `3`, `0` or `scalar` (may be left out) |
-| `-i`, `-r` | 3-D NIfTI images |
+| `-i`, `-r` | 3D NIfTI images |
 | `-o` | `warped.nii.gz`; `DisplacementField[field.nii.gz]` or `[field.nii.gz,1]` (the transforms as one field on the reference grid); `[field.h5,1]` (that field as an HDF5 transform); `CompositeTransform[composite.h5]` (the transforms, not collapsed); `Linear[affine.mat,<invert>]` (linear transforms collapsed into one affine, inverted with 1) |
 | `-t` | `file` or `[file,1]`, repeated; the order is that of ANTs (see [apply](#apply)); no `-t` is the identity |
 | `-n` | `Linear`, `NearestNeighbor`, `LanczosWindowedSinc` |
@@ -680,6 +739,68 @@ inside a composite transform, where ANTs writes the field transform alone; both 
 The inversion of a `.nii` / `.nii.gz` transform is refused when the arguments are parsed; whether
 an `.h5` or `.mat` file holds a field shows only when it is read.
 
+### ants-joint-fusion
+
+```bash
+fastwarp ants-joint-fusion [antsJointFusion arguments]
+```
+
+Takes the arguments of `antsJointFusion` (ANTs 2.6.5) and writes what it writes: joint label
+and intensity fusion of registered atlases onto a target, on the CPU and in parallel, with the
+code of {func}`~fastwarp.joint_label_fusion` (see [Label fusion](guide/label-fusion.md)). The
+results are those of `antsJointFusion` on one thread, voxel for voxel, except where search
+scores tie (below). Refusals work as for `ants-registration`. The GPU modes are available
+from Python only (`mode="hybrid"` or `"gpu"`, see
+[Label fusion](guide/label-fusion.md#running-on-the-gpu)), as this command takes the
+`antsJointFusion` arguments only.
+
+```bash
+fastwarp ants-joint-fusion -d 3 -t sub.nii.gz \
+  -g atlas1.nii.gz -l atlas1_labels.nii.gz -g atlas2.nii.gz -l atlas2_labels.nii.gz \
+  -x mask.nii.gz -o [labels.nii.gz,intensity%d.nii.gz,posterior%04d.nii.gz]
+```
+
+| Option | Supported values |
+| --- | --- |
+| `-d` | `3` (may be left out) |
+| `-t` | the target, or `[modality1,modality2,...]` |
+| `-g` | an atlas, or `[modality1,...]` with as many modalities as the target (or more with one target image: then only the first guides the weights), repeated; at least two |
+| `-l` | one label image per `-g`, in the same order; none for intensity fusion only (a different count also means intensity fusion only, with a warning, as in ANTs) |
+| `-a`, `-b` | alpha (default 0.1) and beta (default 2.0), read as `float` |
+| `-c` | `0` or `1`: non-negative weights |
+| `-p`, `-s` | patch and search radius, `2` or `2x2x2` (defaults 2 and 3); `-s` also takes an image of radii per voxel (a value that is not a radius is read as that image) |
+| `-m` | `PC` (Pearson correlation, the default) or `MSQ` (mean squares) |
+| `-e` | `label[exclusion.nii.gz]`, repeated: the label cannot win where the image is not 0 |
+| `-x` | mask: fuse only where it is not 0 |
+| `-o` | `labels.nii.gz` (the intensity image when there are no `-l`), or `[labels,intensity,posterior,weights]` with the last ones optional |
+| `-v`, `--version`, `-h` | verbose, version, help |
+
+As in ANTs, the atlases are numbered from the **last** `-g` given (`antsJointFusion` stores
+repeated options in reverse order): the voting weight file `1` belongs to the last atlas on the
+line. The intensity, posterior and weight names are `printf` formats with one integer
+(`%d`, `%03d`, ...): the modality and the atlas number from 1, and the label for the
+posteriors. Label 0 has no posterior file. The label image is `unsigned int`, the others
+`float`. Atlas labels must be whole numbers from 0 to 4294967295 and stay exact; masks and
+exclusion images are read as `unsigned int` (values truncated, as in ANTs).
+
+Differences from `antsJointFusion`: voxels outside the mask are 0 in the label image (ANTs leaves
+them uninitialised); a missing `-o` is refused (ANTs runs and writes nothing); an option given
+twice is refused, except `-g`, `-l` and `-e`; a 4D target is refused like `-d 4`; label images
+and masks keep their integer values exactly; the Cholesky solve is taken when the exact
+reciprocal condition number exceeds `sqrt(eps)` (ANTs uses LINPACK's estimate), which matters
+only for nearly singular systems. Refused: `-d 2`, `-d 4`, a patch radius above 5 or a search radius above 10 voxels (larger
+windows would need gigabytes and hours; ANTs users take 1 to 4), atlas labels that are not whole
+numbers from 0 to 4294967295 (ANTs would wrap them into other labels), negative or larger mask
+and exclusion values, and a name format other than one integer conversion.
+
+Where the results can differ from ANTs: when two search positions at the same distance score
+exactly the same, FastWarp takes the one first in neighbourhood order. ANTs takes the first in the
+order its `std::sort` (not stable) leaves equal distances in, which depends on the C++ library,
+so `antsJointFusion` itself can differ between Linux, macOS and Windows builds. Exact ties are
+rare on textured images but common under `PC` where the atlas patches are flat (for example a
+zero background): every flat patch scores 0. Near such regions the chosen positions, and so the
+votes and labels, can differ from those of a particular ANTs build.
+
 ## Exit status
 
 | Status | Meaning |
@@ -691,9 +812,11 @@ an `.h5` or `.mat` file holds a field shows only when it is read.
 | 4 | No usable GPU (`GpuUnavailableError` in Python). |
 | 5 | The grid does not fit the GPU (`GpuCapacityError` in Python); for `bench`, every size. |
 | 6 | The run was cancelled (`RegistrationCancelled` in Python). |
+| 7 | On the CPU engine, the registration does not fit the available memory (`HostMemoryError` in Python); for `bench`, every size. |
+| 8 | `--adapter` or `FASTWARP_GPU_ADAPTER` names no GPU adapter, whatever the engine; the message lists the adapters found and suggests a close match (`AdapterNotFoundError` in Python). |
 
-Status 4 and 5 mean that the GPU cannot run this registration, so a script can run ANTs instead
-([Fall back to ANTs](guide/gpu.md#fall-back-to-ants)). Errors are printed as one line on
+Status 4 and 5 mean that the GPU cannot run this registration, and 7 that the CPU engine cannot,
+so a script can run ANTs instead ([Fall back to ANTs](guide/gpu.md#fall-back-to-ants)). Errors are printed as one line on
 standard error, starting with `fastwarp: error:`. Results go to standard output.
 
 Ctrl-C stops the program at once, as for any other program; files that were being written may be
@@ -707,6 +830,7 @@ at the moment the GPU is opened:
 
 | Variable | Effect |
 | --- | --- |
+| `FASTWARP_ENGINE` | `gpu` (default), `cpu` or `auto`; `--engine` wins. The only way to choose the engine of `ants-registration` |
 | `FASTWARP_GPU_BACKEND` | `vulkan`, `metal`, `dx12` or `auto` (default) |
 | `FASTWARP_GPU_ADAPTER` | pick the adapter whose name contains this text (`--adapter` wins) |
 | `FASTWARP_GPU_ALLOW_SOFTWARE=1` | accept a software adapter (lavapipe, WARP); slow, for tests |

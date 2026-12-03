@@ -4,28 +4,28 @@
  */
 
 html[data-theme="light"] {
-  --pst-color-primary: #1f5f99;
-  --pst-color-primary-bg: #e3edf7;
-  --pst-color-secondary: #1d6b54;
-  --pst-color-secondary-bg: #e2f2ec;
-  --pst-color-link: #1f5f99;
-  --pst-color-link-hover: #1d6b54;
+  --pst-color-primary: #000084;
+  --pst-color-primary-bg: #e6e6f3;
+  --pst-color-secondary: #067c56;
+  --pst-color-secondary-bg: #dff3ea;
+  --pst-color-link: #000084;
+  --pst-color-link-hover: #067c56;
   --pst-color-inline-code: #2f4a63;
-  --pst-color-inline-code-links: #1f5f99;
+  --pst-color-inline-code-links: #000084;
   --fw-output-bg: #f3f5f8;
   --fw-output-border: #c9d1db;
   --fw-diagram-box: #eef3f9;
 }
 
 html[data-theme="dark"] {
-  --pst-color-primary: #79b4e8;
-  --pst-color-primary-bg: #1b2d40;
-  --pst-color-secondary: #5cc9a7;
-  --pst-color-secondary-bg: #17302a;
-  --pst-color-link: #79b4e8;
-  --pst-color-link-hover: #5cc9a7;
+  --pst-color-primary: #77b3f8;
+  --pst-color-primary-bg: #1b2d42;
+  --pst-color-secondary: #4df5bd;
+  --pst-color-secondary-bg: #13302a;
+  --pst-color-link: #77b3f8;
+  --pst-color-link-hover: #4df5bd;
   --pst-color-inline-code: #d4dde6;
-  --pst-color-inline-code-links: #79b4e8;
+  --pst-color-inline-code-links: #77b3f8;
   --fw-output-bg: #1a1f26;
   --fw-output-border: #3a4350;
   --fw-diagram-box: #1d2735;
@@ -33,6 +33,31 @@ html[data-theme="dark"] {
 
 .bd-article h1 {
   font-weight: 700;
+}
+
+.bd-article section.fw-wordmark > h1 {
+  height: 3.4rem;
+  overflow: hidden;
+  text-indent: 100%;
+  white-space: nowrap;
+  background: url("fastwarp-wordmark-light.svg") no-repeat left center / contain;
+}
+
+html[data-theme="dark"] .bd-article section.fw-wordmark > h1 {
+  background-image: url("fastwarp-wordmark-dark.svg");
+}
+
+.bd-article section.fw-wordmark > h1 .headerlink {
+  display: none;
+}
+
+@media (forced-colors: active), print {
+  .bd-article section.fw-wordmark > h1,
+  html[data-theme="dark"] .bd-article section.fw-wordmark > h1 {
+    height: auto;
+    text-indent: 0;
+    background: none;
+  }
 }
 
 .navbar-brand img {
@@ -215,4 +240,53 @@ svg.fw-diagram .fw-head-images {
 
 .fw-file-cards .sd-card-title code {
   font-size: 0.95em;
+}
+
+.sd-btn {
+  border-radius: 6px;
+}
+
+.fw-caption {
+  font-size: 0.85rem;
+  color: var(--pst-color-text-muted);
+  text-align: center;
+  margin-top: -0.25rem;
+}
+
+.sd-btn.fw-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.7rem 1.4rem;
+  border-radius: 999px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08), 0 4px 14px color-mix(in srgb, var(--pst-color-primary) 30%, transparent);
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.sd-btn.fw-cta::after {
+  content: "\2192";
+  transition: transform 0.15s ease;
+}
+
+.sd-btn.fw-cta:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgb(0 0 0 / 0.1), 0 8px 22px color-mix(in srgb, var(--pst-color-primary) 38%, transparent);
+}
+
+.sd-btn.fw-cta:hover::after {
+  transform: translateX(3px);
+}
+
+.sd-btn.fw-cta:focus-visible {
+  outline: 2px solid var(--pst-color-primary);
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sd-btn.fw-cta,
+  .sd-btn.fw-cta::after {
+    transition: none;
+  }
 }

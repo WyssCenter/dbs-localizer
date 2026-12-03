@@ -23,43 +23,54 @@
 // `itkImageRegistrationMethodv4.hxx`, `InitializeCenterOfLinearOutputTransform`, and ANTs
 // `itkantsRegistrationHelper.hxx`, `AddLinearTransformToCompositeTransform` /
 // `CollapseLinearTransforms`) from a fixed Rigid-then-Affine pair to any list of linear stages
-// after any initial transform. See `docs/THIRD_PARTY_PORTS.md`.
+// after any initial transform, followed by any number of SyN stages chained and collapsed as
+// `itkantsRegistrationHelper.hxx` chains them (`CollapseDisplacementFieldTransforms`). See
+// `docs/THIRD_PARTY_PORTS.md`.
 
 //! Stage-list orchestration: an initial transform, any number of `Rigid` / `Affine` stages in any
-//! order, then at most one SyN stage, as `antsRegistration` runs them with
+//! order, then any number of SyN stages, as `antsRegistration` runs them with
 //! `--collapse-output-transforms 1`, and the ANTs-named outputs of such a run.
 //!
 //! [`register_stages`] with [`StagePlan::cohort`] runs exactly what
 //! [`crate::register::register_full`] runs (bit for bit; a test proves it).
 
+use fastwarp_core::Stopwatch;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+
+use rayon::prelude::*;
 
 use crate::apply::{apply_chain, Interpolation};
 use crate::backend::Backend;
-use crate::error::{invalid, Result};
+use crate::error::{invalid, RegError, Result};
+use crate::exec::block_ready;
 use crate::grid::Grid;
 use crate::init::{initial_transform, InitFeature};
 use crate::linalg::IDENTITY3;
 use crate::linear::{
-    run_linear_stage_cached, with_center, LinearEngine, LinearKind, LinearRecipe,
+    run_linear_stage_cached_async, with_center, LinearEngine, LinearKind, LinearRecipe,
     LinearStageResult, SmoothCache,
 };
 use crate::recipe::SynRecipe;
 use crate::register::{
-    check_winsorize, prepare_channels_with, write_linear_output, LinearPlan, PreparedChannels,
+    check_winsorize, prepare_channels_owned, prepare_channels_with, LinearPlan, PreparedChannels,
     RegisterTimings, WINSORIZE_LOWER, WINSORIZE_UPPER,
 };
-use crate::syn::{run_syn_pair_cached, SynLevelTrace, SynOptions};
+use crate::syn::{
+    run_syn_last_stage_cached_async, run_syn_stage_cached_async, PriorWarp, SynLevelTrace,
+    SynOptions, SynStart,
+};
 use crate::transform::ants_io::{
     with_suffix, AFFINE_SUFFIX, COMPOSITE_SUFFIX, INVERSE_COMPOSITE_SUFFIX, INVERSE_WARP_SUFFIX,
     WARP_SUFFIX,
 };
-use crate::transform::field_nifti::write_field_nifti;
+use crate::transform::field_nifti::write_field_nifti_to;
+use crate::transform::itk_h5::write_h5_to;
+use crate::transform::itk_mat::format_mat;
 use crate::transform::{
-    write_composite_pair, AffineTransform, CompositePair, DisplacementField, ParametricTransform,
-    TransformChain, TransformElem,
+    AffineTransform, CompositePair, DisplacementField, ParametricTransform, TransformChain,
+    TransformElem,
 };
 use crate::volume::Volume;
 
@@ -77,7 +88,7 @@ pub enum InitialTransform {
     Affine(AffineTransform),
 }
 
-/// What runs: the start, the linear stages in order, an optional SyN stage after them, and the
+/// What runs: the start, the linear stages in order, the SyN stages after them, and the
 /// intensity preprocessing of every metric image.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StagePlan {
@@ -85,8 +96,10 @@ pub struct StagePlan {
     pub initial: InitialTransform,
     /// `Rigid` / `Affine` stages, run in this order on the first channel (any number, also none).
     pub linear: Vec<LinearRecipe>,
-    /// The SyN stage on every channel, after the linear stages; `None` for a linear-only run.
-    pub syn: Option<SynRecipe>,
+    /// The SyN stages on every channel, in this order after the linear stages (each starts from
+    /// the collapsed result of everything before it, see [`crate::syn::SynStart`]); empty for a
+    /// linear-only run. They must end with the same shrink factor, so their fields share a grid.
+    pub syn: Vec<SynRecipe>,
     /// `Some((lower, upper))`: `--winsorize-image-intensities [lower,upper]`; `None`: ANTs'
     /// default rescale to `[0, 1]` with the quantile window `(0, 1)`.
     pub winsorize: Option<(f32, f32)>,
@@ -99,21 +112,33 @@ impl StagePlan {
         Self {
             initial: InitialTransform::CentreOfMass,
             linear: vec![plan.rigid.clone(), plan.affine.clone()],
-            syn: Some(syn.clone()),
+            syn: vec![syn.clone()],
             winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
         }
     }
 
     /// Checks every stage and the preprocessing window; a plan needs at least one stage.
     pub fn validate(&self) -> Result<()> {
-        if self.linear.is_empty() && self.syn.is_none() {
+        if self.linear.is_empty() && self.syn.is_empty() {
             return Err(invalid("stage plan", "the plan has no stage"));
         }
         for stage in &self.linear {
             stage.validate()?;
         }
-        if let Some(syn) = &self.syn {
+        for syn in &self.syn {
             syn.validate()?;
+        }
+        let last = |s: &SynRecipe| s.shrink_factors.last().copied();
+        if self
+            .syn
+            .iter()
+            .any(|s| last(s) != self.syn.first().and_then(last))
+        {
+            return Err(invalid(
+                "stage plan",
+                "the SyN stages end with different shrink factors: their fields must share the \
+                 grid of the last level, so give them the same last shrink factor",
+            ));
         }
         if let InitialTransform::Affine(a) = &self.initial {
             let finite = a
@@ -133,9 +158,9 @@ impl StagePlan {
         check_winsorize(self.winsorize)
     }
 
-    /// Whether the plan ends with a SyN stage.
+    /// Whether the plan has a SyN stage.
     pub fn is_deformable(&self) -> bool {
-        self.syn.is_some()
+        !self.syn.is_empty()
     }
 }
 
@@ -155,9 +180,26 @@ pub fn run_linear_stages<E: LinearEngine>(
     cache: &mut SmoothCache,
     cancel: Option<&AtomicBool>,
 ) -> Result<(Vec<LinearStageResult>, AffineTransform)> {
+    block_ready(run_linear_stages_async(
+        engine, initial, stages, fixed, moving, cache, cancel,
+    ))
+}
+
+/// [`run_linear_stages`] as a future, for an engine that waits for its device.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_linear_stages_async<E: LinearEngine>(
+    engine: &E,
+    initial: AffineTransform,
+    stages: &[LinearRecipe],
+    fixed: &Volume<f64>,
+    moving: &Volume<f64>,
+    cache: &mut SmoothCache,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<LinearStageResult>, AffineTransform)> {
     let mut current = initial;
     let mut center = initial.center;
     let mut results = Vec::with_capacity(stages.len());
+    cache.plan_samples(fixed, moving, stages);
     for recipe in stages {
         let start = match recipe.kind {
             LinearKind::Rigid => ParametricTransform::euler3d([0.0; 6], center),
@@ -165,12 +207,22 @@ pub fn run_linear_stages<E: LinearEngine>(
                 ParametricTransform::affine(&AffineTransform::new(IDENTITY3, [0.0; 3], center))
             }
         };
-        let stage =
-            run_linear_stage_cached(engine, recipe, fixed, moving, current, start, cache, cancel)?;
+        let stage = match run_linear_stage_cached_async(
+            engine, recipe, fixed, moving, current, start, cache, cancel,
+        )
+        .await
+        {
+            Ok(stage) => stage,
+            Err(e) => {
+                cache.clear_samples();
+                return Err(e);
+            }
+        };
         current = AffineTransform::compose(&current, &stage.affine);
         center = stage.affine.center;
         results.push(stage);
     }
+    cache.clear_samples();
     let total = if results.is_empty() {
         initial
     } else {
@@ -196,8 +248,8 @@ pub struct StagesOutput {
     pub linear: Vec<LinearStageResult>,
     /// The start and every linear stage collapsed into one affine (`0GenericAffine.mat`).
     pub total: AffineTransform,
-    /// Per-level traces of the SyN stage; empty without one.
-    pub levels: Vec<SynLevelTrace>,
+    /// Per-level traces of each SyN stage, in order; empty without one.
+    pub syn_levels: Vec<Vec<SynLevelTrace>>,
     /// Whether a SyN stage ran (the pair holds displacement fields).
     pub deformable: bool,
     /// Phase timings.
@@ -205,15 +257,18 @@ pub struct StagesOutput {
 }
 
 /// Runs `plan`: resampling to `iso_mm` and preprocessing every channel, the start, the linear
-/// stages on `engine` (first channel), then the SyN stage on `backend` (every channel) from the
-/// collapsed affine. Between the linear stages and the SyN stage the backend frees its idle
-/// buffers ([`Backend::release_idle_buffers`]), so the device peak is that of one of the two
-/// phases. A plan without a SyN stage takes one channel. The GPU capacity of the grid is the
-/// caller's to check.
+/// stages on `engine` (first channel), then the SyN stages on `backend` (every channel), the first
+/// from the collapsed affine, each later one from the affine and the collapsed field of the SyN
+/// stages before it. After each SyN stage its field is collapsed with the earlier ones as
+/// `antsRegistration --collapse-output-transforms 1` does, so the result is one affine and one
+/// field per direction. Before every SyN stage that follows another stage the backend frees its
+/// idle buffers ([`Backend::release_idle_buffers`]), so the device peak is that of one stage
+/// (a later SyN stage also holds the earlier field). A plan without a SyN stage takes one
+/// channel. The GPU capacity of the grid is the caller's to check.
 ///
 /// The linear stages share one cache of smoothed full-resolution images (one pair per distinct
-/// sigma, when the stages keep `cache_smoothed_images`) on the host until the SyN stage has
-/// taken what it reuses; a long stage list with many different sigmas holds that many pairs.
+/// sigma, when the stages keep `cache_smoothed_images`) on the host until the SyN stages have
+/// taken what they reuse; a long stage list with many different sigmas holds that many pairs.
 #[allow(clippy::too_many_arguments)]
 pub fn register_stages<B: Backend, E: LinearEngine>(
     backend: &B,
@@ -224,29 +279,97 @@ pub fn register_stages<B: Backend, E: LinearEngine>(
     iso_mm: Option<f64>,
     options: &SynOptions<'_>,
 ) -> Result<StagesOutput> {
-    plan.validate()?;
-    match &plan.syn {
-        Some(syn) if syn.channel_weights.len() != fixed.len() => {
-            return Err(invalid(
-                "stage plan",
-                "the number of channels differs from the number of channel weights",
-            ));
-        }
-        None if fixed.len() > 1 => {
-            return Err(invalid(
-                "stage plan",
-                "a plan without a SyN stage registers one channel; the linear stages use the first",
-            ));
-        }
-        _ => {}
-    }
+    block_ready(register_stages_async(
+        backend, engine, plan, fixed, moving, iso_mm, options,
+    ))
+}
+
+/// [`register_stages`] as a future, for a backend and an engine that wait for their device.
+#[allow(clippy::too_many_arguments)]
+pub async fn register_stages_async<B: Backend, E: LinearEngine>(
+    backend: &B,
+    engine: &E,
+    plan: &StagePlan,
+    fixed: &[Volume<f64>],
+    moving: &[Volume<f64>],
+    iso_mm: Option<f64>,
+    options: &SynOptions<'_>,
+) -> Result<StagesOutput> {
+    check_stage_channels(plan, fixed.len())?;
     let mut timings = RegisterTimings::default();
+    let prepared = prepare_channels_with(fixed, moving, iso_mm, plan.winsorize, &mut timings)?;
+    run_prepared_stages(backend, engine, plan, prepared, timings, options, true).await
+}
+
+/// [`register_stages_async`] taking the images by value, for a caller with little memory: an
+/// image already on the registration grid is used without a copy, and each input is dropped as
+/// soon as the stages no longer need it. With `warp_moving` false the moving image is not warped
+/// onto the registration grid, so it is dropped after the start transform: `warped` is then a
+/// zero volume of one voxel and `timings.warp_s` is 0. The transforms are the same as those of
+/// [`register_stages_async`].
+#[allow(clippy::too_many_arguments)]
+pub async fn register_stages_owned_async<B: Backend, E: LinearEngine>(
+    backend: &B,
+    engine: &E,
+    plan: &StagePlan,
+    fixed: Vec<Volume<f64>>,
+    moving: Vec<Volume<f64>>,
+    iso_mm: Option<f64>,
+    options: &SynOptions<'_>,
+    warp_moving: bool,
+) -> Result<StagesOutput> {
+    check_stage_channels(plan, fixed.len())?;
+    let mut timings = RegisterTimings::default();
+    let prepared = prepare_channels_owned(fixed, moving, iso_mm, plan.winsorize, &mut timings)?;
+    run_prepared_stages(
+        backend,
+        engine,
+        plan,
+        prepared,
+        timings,
+        options,
+        warp_moving,
+    )
+    .await
+}
+
+fn check_stage_channels(plan: &StagePlan, channels: usize) -> Result<()> {
+    plan.validate()?;
+    if plan
+        .syn
+        .iter()
+        .any(|syn| syn.channel_weights.len() != channels)
+    {
+        return Err(invalid(
+            "stage plan",
+            "the number of channels differs from the number of channel weights",
+        ));
+    }
+    if plan.syn.is_empty() && channels > 1 {
+        return Err(invalid(
+            "stage plan",
+            "a plan without a SyN stage registers one channel; the linear stages use the first",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_prepared_stages<B: Backend, E: LinearEngine>(
+    backend: &B,
+    engine: &E,
+    plan: &StagePlan,
+    prepared: PreparedChannels,
+    mut timings: RegisterTimings,
+    options: &SynOptions<'_>,
+    warp_moving: bool,
+) -> Result<StagesOutput> {
     let PreparedChannels {
         channels,
         fixed_raw,
         moving_raw,
-    } = prepare_channels_with(fixed, moving, iso_mm, plan.winsorize, &mut timings)?;
-    let t = Instant::now();
+    } = prepared;
+    let t = Stopwatch::start();
     let initial = match plan.initial {
         InitialTransform::CentreOfMass => {
             initial_transform(&fixed_raw[0], &moving_raw[0], InitFeature::CentreOfMass)?
@@ -254,8 +377,13 @@ pub fn register_stages<B: Backend, E: LinearEngine>(
         InitialTransform::Identity => AffineTransform::identity(),
         InitialTransform::Affine(a) => a,
     };
+    drop(fixed_raw);
+    let moving_first = match moving_raw.into_iter().next() {
+        Some(m) => warp_moving.then_some(m),
+        None => return Err(invalid("register", "no moving channel")),
+    };
     let mut cache = SmoothCache::default();
-    let (linear, total) = run_linear_stages(
+    let (linear, total) = run_linear_stages_async(
         engine,
         initial,
         &plan.linear,
@@ -263,48 +391,76 @@ pub fn register_stages<B: Backend, E: LinearEngine>(
         &channels[0].moving,
         &mut cache,
         options.cancel,
-    )?;
+    )
+    .await?;
     timings.linear_s = t.elapsed().as_secs_f64();
-    drop(fixed_raw);
-    let moving_first = moving_raw
-        .into_iter()
-        .next()
-        .ok_or_else(|| invalid("register", "no moving channel"))?;
-    let (pair, levels) = match &plan.syn {
-        Some(recipe) => {
-            if !plan.linear.is_empty() {
-                backend.release_idle_buffers();
-            }
-            let t = Instant::now();
-            let syn = run_syn_pair_cached(
+    let t = Stopwatch::start();
+    let mut prior: Option<PriorWarp> = None;
+    let mut fields = None;
+    let mut syn_levels = Vec::with_capacity(plan.syn.len());
+    for (i, recipe) in plan.syn.iter().enumerate() {
+        if i > 0 || !plan.linear.is_empty() {
+            backend.release_idle_buffers();
+        }
+        let start = SynStart {
+            affine: &total,
+            prior: prior.as_ref(),
+        };
+        if i + 1 == plan.syn.len() {
+            let (warp, inverse_warp, levels) = run_syn_last_stage_cached_async(
                 backend,
                 recipe,
                 &channels,
-                &total,
+                start,
                 options,
                 Some(&mut cache),
-            );
-            drop(cache);
-            let out = syn?;
-            timings.syn_s = t.elapsed().as_secs_f64();
-            out
+            )
+            .await?;
+            fields = Some((warp, inverse_warp));
+            syn_levels.push(levels);
+        } else {
+            let out = run_syn_stage_cached_async(
+                backend,
+                recipe,
+                &channels,
+                start,
+                options,
+                Some(&mut cache),
+            )
+            .await?;
+            prior = Some(PriorWarp {
+                warp: out.warp,
+                inverse_warp: out.inverse_warp,
+            });
+            syn_levels.push(out.levels);
         }
-        None => {
-            drop(cache);
-            (CompositePair::linear(&total)?, Vec::new())
-        }
-    };
+    }
+    drop(prior);
+    drop(cache);
     let grid = *channels[0].fixed.grid();
     drop(channels);
-    let t = Instant::now();
-    let warped = apply_chain(
-        &moving_first,
-        &grid,
-        &pair.forward,
-        Interpolation::Linear,
-        0.0,
-    )?;
-    timings.warp_s = t.elapsed().as_secs_f64();
+    let pair = match fields {
+        Some((warp, inverse_warp)) => {
+            timings.syn_s = t.elapsed().as_secs_f64();
+            CompositePair::new(&total, warp, inverse_warp)?
+        }
+        None => CompositePair::linear(&total)?,
+    };
+    let warped = match moving_first {
+        Some(moving_first) => {
+            let t = Stopwatch::start();
+            let warped = apply_chain(
+                &moving_first,
+                &grid,
+                &pair.forward,
+                Interpolation::Linear,
+                0.0,
+            )?;
+            timings.warp_s = t.elapsed().as_secs_f64();
+            warped
+        }
+        None => Volume::zeros(Grid::new([1, 1, 1], [1.0; 3], [0.0; 3], IDENTITY3)?),
+    };
     Ok(StagesOutput {
         pair,
         warped,
@@ -312,8 +468,8 @@ pub fn register_stages<B: Backend, E: LinearEngine>(
         initial,
         linear,
         total,
-        levels,
-        deformable: plan.syn.is_some(),
+        syn_levels,
+        deformable: plan.is_deformable(),
         timings,
     })
 }
@@ -343,36 +499,137 @@ fn field_at(chain: &TransformChain, index: usize) -> Result<&DisplacementField> 
 
 /// Writes the transforms of `out` under `prefix` in `layout` (ANTs naming, the prefix taken as
 /// text) and, with `write_warped`, `<prefix>_Warped.nii.gz`; returns the paths written, in the
-/// order composites, `0GenericAffine.mat`, warp, inverse warp, warped image.
+/// order composites, `0GenericAffine.mat`, warp, inverse warp, warped image. The files are
+/// written in parallel, each to a temporary name in its folder that is renamed when it is
+/// complete, so a failure leaves no truncated file; when one fails the others are still written
+/// and the first error in that order is returned.
 pub fn write_stage_outputs(
     prefix: &Path,
     out: &StagesOutput,
     layout: OutputLayout,
     write_warped: bool,
 ) -> Result<Vec<PathBuf>> {
-    let mut written = Vec::new();
-    if matches!(layout, OutputLayout::Composite | OutputLayout::Both) {
-        write_composite_pair(prefix, &out.pair)?;
-        written.push(with_suffix(prefix, COMPOSITE_SUFFIX));
-        written.push(with_suffix(prefix, INVERSE_COMPOSITE_SUFFIX));
+    let mut files = Vec::new();
+    visit_stage_outputs(prefix, out, layout, write_warped, |path, content| {
+        files.push((path, content));
+        Ok(())
+    })?;
+    let written: Vec<Result<PathBuf>> = files
+        .into_par_iter()
+        .map(|(path, content)| write_complete(&path, content).map(|()| path))
+        .collect();
+    written.into_iter().collect()
+}
+
+/// Writes `content` to a temporary file next to `path` and renames it to `path` when it is
+/// complete; the temporary file is removed when writing fails.
+fn write_complete(path: &Path, content: StageContent<'_>) -> Result<()> {
+    crate::fs_write::write_complete(path, |out| content.write_to(path, out).map(drop))
+}
+
+/// One file of [`write_stage_outputs`], to be serialised into a writer.
+#[derive(Clone, Copy)]
+pub enum StageContent<'a> {
+    /// An ITK HDF5 composite transform.
+    Composite(&'a TransformChain),
+    /// The collapsed affine as an ITK `.mat` file.
+    Affine(&'a AffineTransform),
+    /// A displacement field as a gzip-compressed NIfTI file.
+    Field(&'a DisplacementField),
+    /// The warped image as a gzip-compressed `f32` NIfTI file.
+    Warped(&'a Volume<f64>),
+}
+
+impl StageContent<'_> {
+    /// Serialises the file into `out` and flushes it; `label` is what errors report. Compressed
+    /// NIfTI content streams into `out` without a whole-file copy.
+    pub fn write_to<W: Write>(&self, label: &Path, mut out: W) -> Result<W> {
+        let io = |source| RegError::Io {
+            path: label.to_path_buf(),
+            source,
+        };
+        match *self {
+            StageContent::Composite(chain) => {
+                write_h5_to(chain, label, &mut out)?;
+            }
+            StageContent::Affine(total) => {
+                out.write_all(&format_mat(&[TransformElem::Affine(*total)])?)
+                    .map_err(io)?;
+            }
+            StageContent::Field(field) => {
+                out = write_field_nifti_to(label, field, true, out)?;
+            }
+            StageContent::Warped(warped) => {
+                let f32_data: Vec<f32> = warped.data().iter().map(|v| *v as f32).collect();
+                out =
+                    Volume::from_vec(*warped.grid(), f32_data)?.write_nifti_to(label, out, true)?;
+            }
+        }
+        out.flush().map_err(io)?;
+        Ok(out)
     }
-    write_linear_output(prefix, &out.total)?;
-    written.push(with_suffix(prefix, AFFINE_SUFFIX));
+}
+
+/// Calls `visit` for each file [`write_stage_outputs`] writes, in the same order, with its path
+/// (`prefix` with the ANTs suffix appended) and its content. Nothing is serialised until the
+/// visitor asks, so a visitor that writes and drops each file before the next holds one file
+/// at a time ([`write_stage_outputs`] collects them and writes them in parallel).
+pub fn visit_stage_outputs<'a>(
+    prefix: &Path,
+    out: &'a StagesOutput,
+    layout: OutputLayout,
+    write_warped: bool,
+    mut visit: impl FnMut(PathBuf, StageContent<'a>) -> Result<()>,
+) -> Result<()> {
+    if matches!(layout, OutputLayout::Composite | OutputLayout::Both) {
+        visit(
+            with_suffix(prefix, COMPOSITE_SUFFIX),
+            StageContent::Composite(&out.pair.forward),
+        )?;
+        visit(
+            with_suffix(prefix, INVERSE_COMPOSITE_SUFFIX),
+            StageContent::Composite(&out.pair.inverse),
+        )?;
+    }
+    visit(
+        with_suffix(prefix, AFFINE_SUFFIX),
+        StageContent::Affine(&out.total),
+    )?;
     if out.deformable && matches!(layout, OutputLayout::Split | OutputLayout::Both) {
-        let warp = with_suffix(prefix, WARP_SUFFIX);
-        write_field_nifti(&warp, field_at(&out.pair.forward, 1)?)?;
-        written.push(warp);
-        let inverse = with_suffix(prefix, INVERSE_WARP_SUFFIX);
-        write_field_nifti(&inverse, field_at(&out.pair.inverse, 0)?)?;
-        written.push(inverse);
+        visit(
+            with_suffix(prefix, WARP_SUFFIX),
+            StageContent::Field(field_at(&out.pair.forward, 1)?),
+        )?;
+        visit(
+            with_suffix(prefix, INVERSE_WARP_SUFFIX),
+            StageContent::Field(field_at(&out.pair.inverse, 0)?),
+        )?;
     }
     if write_warped {
-        let path = with_suffix(prefix, "_Warped.nii.gz");
-        let f32_data: Vec<f32> = out.warped.data().iter().map(|v| *v as f32).collect();
-        Volume::from_vec(*out.warped.grid(), f32_data)?.save_nifti(&path)?;
-        written.push(path);
+        visit(
+            with_suffix(prefix, "_Warped.nii.gz"),
+            StageContent::Warped(&out.warped),
+        )?;
     }
-    Ok(written)
+    Ok(())
+}
+
+/// The files [`write_stage_outputs`] writes as `(name, content)` pairs in the same order, the
+/// name being the path as text. Nothing touches the file system.
+pub fn stage_output_files(
+    prefix: &Path,
+    out: &StagesOutput,
+    layout: OutputLayout,
+    write_warped: bool,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut files = Vec::new();
+    visit_stage_outputs(prefix, out, layout, write_warped, |path, content| {
+        let name = path.to_string_lossy().into_owned();
+        let bytes = content.write_to(Path::new(&name), Vec::new())?;
+        files.push((name, bytes));
+        Ok(())
+    })?;
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -477,8 +734,344 @@ mod tests {
         assert_eq!(staged.linear[1].affine, chain.affine.affine);
         assert_eq!(staged.pair, full.pair);
         assert_eq!(staged.warped, full.warped);
-        assert_eq!(staged.levels, full.levels);
+        assert_eq!(staged.syn_levels, vec![full.levels.clone()]);
         assert!(staged.deformable);
+    }
+
+    #[test]
+    fn the_owned_call_gives_the_results_of_the_borrowed_one() {
+        let (fx, mv) = pair();
+        let linear = LinearPlan {
+            rigid: small(LinearRecipe::cohort_rigid()),
+            affine: small(LinearRecipe::cohort_affine()),
+        };
+        let plan = StagePlan::cohort(&linear, &small_syn());
+        let options = SynOptions::default();
+        for mm in [2.0, 3.0] {
+            let borrowed = register_stages(
+                &CpuBackend,
+                &CpuLinearEngine,
+                &plan,
+                &fx,
+                &mv,
+                Some(mm),
+                &options,
+            )
+            .unwrap();
+            let owned = |warp_moving| {
+                block_ready(register_stages_owned_async(
+                    &CpuBackend,
+                    &CpuLinearEngine,
+                    &plan,
+                    fx.clone(),
+                    mv.clone(),
+                    Some(mm),
+                    &options,
+                    warp_moving,
+                ))
+                .unwrap()
+            };
+            let warped = owned(true);
+            assert_eq!(warped.initial, borrowed.initial);
+            assert_eq!(warped.total, borrowed.total);
+            assert_eq!(warped.pair, borrowed.pair);
+            assert_eq!(warped.warped, borrowed.warped);
+            assert_eq!(warped.grid, borrowed.grid);
+            assert_eq!(warped.syn_levels, borrowed.syn_levels);
+            let unwarped = owned(false);
+            assert_eq!(unwarped.pair, borrowed.pair);
+            assert_eq!(unwarped.warped.grid().size(), [1, 1, 1]);
+            assert_eq!(unwarped.timings.warp_s, 0.0);
+        }
+    }
+
+    #[test]
+    fn stage_output_files_and_written_files_equal_the_legacy_writers() {
+        use crate::register::write_linear_output;
+        use crate::transform::field_nifti::write_field_nifti;
+        use crate::transform::write_composite_pair;
+        let out = run_plan(vec![small_syn()]);
+        for (layout, warped) in [
+            (OutputLayout::Composite, false),
+            (OutputLayout::Split, true),
+            (OutputLayout::Both, true),
+        ] {
+            let reference = tmp("reference");
+            let rp = reference.join("sub_");
+            if matches!(layout, OutputLayout::Composite | OutputLayout::Both) {
+                write_composite_pair(&rp, &out.pair).unwrap();
+            }
+            write_linear_output(&rp, &out.total).unwrap();
+            if matches!(layout, OutputLayout::Split | OutputLayout::Both) {
+                write_field_nifti(
+                    &with_suffix(&rp, WARP_SUFFIX),
+                    field_at(&out.pair.forward, 1).unwrap(),
+                )
+                .unwrap();
+                write_field_nifti(
+                    &with_suffix(&rp, INVERSE_WARP_SUFFIX),
+                    field_at(&out.pair.inverse, 0).unwrap(),
+                )
+                .unwrap();
+            }
+            if warped {
+                let data: Vec<f32> = out.warped.data().iter().map(|v| *v as f32).collect();
+                Volume::from_vec(*out.warped.grid(), data)
+                    .unwrap()
+                    .save_nifti(&with_suffix(&rp, "_Warped.nii.gz"))
+                    .unwrap();
+            }
+
+            let dir = tmp("files");
+            let prefix = dir.join("sub_");
+            let files = stage_output_files(&prefix, &out, layout, warped).unwrap();
+            let written = write_stage_outputs(&prefix, &out, layout, warped).unwrap();
+            assert_eq!(files.len(), written.len());
+            let mut count = 0;
+            for entry in std::fs::read_dir(&reference).unwrap() {
+                let entry = entry.unwrap();
+                let expected = std::fs::read(entry.path()).unwrap();
+                let file_name = entry.file_name();
+                let in_files = files
+                    .iter()
+                    .find(|(n, _)| Path::new(n).file_name() == Some(file_name.as_os_str()))
+                    .unwrap();
+                assert_eq!(in_files.1, expected, "{file_name:?}");
+                let on_disk = std::fs::read(dir.join(&file_name)).unwrap();
+                assert_eq!(on_disk, expected, "{file_name:?}");
+                count += 1;
+            }
+            assert_eq!(count, files.len());
+            for ((name, _), path) in files.iter().zip(&written) {
+                assert_eq!(Path::new(name), path.as_path());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&reference);
+        }
+    }
+
+    fn run_plan(syn: Vec<SynRecipe>) -> StagesOutput {
+        let (fx, mv) = pair();
+        let plan = StagePlan {
+            initial: InitialTransform::Identity,
+            linear: Vec::new(),
+            syn,
+            winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
+        };
+        register_stages(
+            &CpuBackend,
+            &CpuLinearEngine,
+            &plan,
+            &fx,
+            &mv,
+            None,
+            &SynOptions::default(),
+        )
+        .unwrap()
+    }
+
+    fn fields(out: &StagesOutput) -> (DisplacementField, DisplacementField) {
+        (
+            field_at(&out.pair.forward, 1).unwrap().clone(),
+            field_at(&out.pair.inverse, 0).unwrap().clone(),
+        )
+    }
+
+    fn max_diff(a: &DisplacementField, b: &DisplacementField) -> f64 {
+        a.data()
+            .iter()
+            .zip(b.data())
+            .fold(0.0f64, |m, (x, y)| m.max(f64::from((x - y).abs())))
+    }
+
+    fn fine_syn(iterations: u32) -> SynRecipe {
+        SynRecipe {
+            iterations: vec![iterations],
+            shrink_factors: vec![1],
+            smoothing_sigmas: vec![0.0],
+            convergence_threshold: -1.0,
+            ..SynRecipe::cohort()
+        }
+    }
+
+    #[test]
+    fn a_second_syn_stage_without_iterations_keeps_the_first_stage_s_fields() {
+        let one = run_plan(vec![small_syn()]);
+        let two = run_plan(vec![small_syn(), fine_syn(0)]);
+        let ((f1, i1), (f2, i2)) = (fields(&one), fields(&two));
+        assert!(max_diff(&f1, &f2) < 1e-6, "{}", max_diff(&f1, &f2));
+        assert_eq!(i1, i2);
+        assert_eq!(two.syn_levels.len(), 2);
+        assert_eq!(two.syn_levels[0], one.syn_levels[0]);
+        assert!(two.syn_levels[1][0].iterations.is_empty());
+        assert_eq!(two.total, one.total);
+        let worst = one
+            .warped
+            .data()
+            .iter()
+            .zip(two.warped.data())
+            .fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+        assert!(worst < 1e-6, "{worst}");
+    }
+
+    #[test]
+    fn a_second_syn_stage_refines_and_a_zero_prior_changes_nothing() {
+        let one = run_plan(vec![small_syn()]);
+        let two = run_plan(vec![small_syn(), fine_syn(6)]);
+        let (fx, _) = pair();
+        let err = |out: &StagesOutput| {
+            fx[0]
+                .data()
+                .iter()
+                .zip(out.warped.data())
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f64>()
+        };
+        assert!(err(&two) < err(&one), "{} {}", err(&two), err(&one));
+        assert_eq!(two.syn_levels[1][0].iterations.len(), 6);
+        let (f1, _) = fields(&one);
+        let (f2, _) = fields(&two);
+        assert!(max_diff(&f1, &f2) > 1e-2);
+
+        let (fx, mv) = pair();
+        let mut t = RegisterTimings::default();
+        let prepared = prepare_channels_with(
+            &fx,
+            &mv,
+            None,
+            Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
+            &mut t,
+        )
+        .unwrap();
+        let identity = AffineTransform::identity();
+        let recipe = fine_syn(4);
+        let alone = crate::syn::run_syn(
+            &CpuBackend,
+            &recipe,
+            &prepared.channels,
+            &identity,
+            &SynOptions::default(),
+        )
+        .unwrap();
+        let grid = *prepared.channels[0].fixed.grid();
+        let zero = PriorWarp {
+            warp: crate::field_ops::VectorField::zeros(grid),
+            inverse_warp: crate::field_ops::VectorField::zeros(grid),
+        };
+        let after_zero = crate::syn::run_syn_from(
+            &CpuBackend,
+            &recipe,
+            &prepared.channels,
+            SynStart {
+                affine: &identity,
+                prior: Some(&zero),
+            },
+            &SynOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(after_zero.warp, alone.warp);
+        assert_eq!(after_zero.levels, alone.levels);
+        assert!(max_diff(&after_zero.inverse_warp, &alone.inverse_warp) < 1e-6);
+    }
+
+    #[test]
+    fn a_fixed_mask_on_the_second_syn_stage_changes_the_field_near_the_mask_only() {
+        let (fx, _) = pair();
+        let g = *fx[0].grid();
+        let centre = [30.0, 20.0, 23.0];
+        let radius = 7.0;
+        let dist = |p: [f64; 3]| {
+            (0..3)
+                .map(|a| (p[a] - centre[a]).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        };
+        let mask = crate::mask::MaskVolume::from_volume(
+            Volume::from_vec(
+                g,
+                (0..g.num_voxels())
+                    .map(|idx| {
+                        let [i, j, k] = g.ijk(idx);
+                        f64::from(u8::from(
+                            dist(g.index_to_point([i as f64, j as f64, k as f64])) < radius,
+                        ))
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let one = run_plan(vec![small_syn()]);
+        let second = SynRecipe {
+            fixed_mask: Some(mask),
+            ..fine_syn(8)
+        };
+        let two = run_plan(vec![small_syn(), second]);
+        let unmasked = run_plan(vec![small_syn(), fine_syn(8)]);
+        let (f1, _) = fields(&one);
+        let (f2, _) = fields(&two);
+        let (fu, _) = fields(&unmasked);
+        let (mut inside, mut far, mut far_unmasked) = (0.0f64, 0.0f64, 0.0f64);
+        for idx in 0..g.num_voxels() {
+            let [i, j, k] = g.ijk(idx);
+            let d = dist(g.index_to_point([i as f64, j as f64, k as f64]));
+            let change = |f: &DisplacementField| {
+                (0..3)
+                    .map(|a| f64::from(f.data()[3 * idx + a] - f1.data()[3 * idx + a]).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+            };
+            if d < radius {
+                inside = inside.max(change(&f2));
+            } else if d > radius + 14.0 {
+                far = far.max(change(&f2));
+                far_unmasked = far_unmasked.max(change(&fu));
+            }
+        }
+        eprintln!("largest change inside the mask {inside:.3e} mm, far from it {far:.3e} mm (unmasked {far_unmasked:.3e} mm)");
+        assert!(inside > 0.05, "{inside}");
+        assert!(far_unmasked > 0.05, "{far_unmasked}");
+        assert!(far < 1e-3 * inside, "{far} {inside}");
+    }
+
+    #[test]
+    fn a_third_syn_stage_collapses_onto_the_first_two() {
+        let two = run_plan(vec![small_syn(), fine_syn(4)]);
+        let three = run_plan(vec![small_syn(), fine_syn(4), fine_syn(0)]);
+        let refined = run_plan(vec![small_syn(), fine_syn(4), fine_syn(3)]);
+        assert_eq!(three.syn_levels.len(), 3);
+        assert_eq!(three.syn_levels[..2], two.syn_levels[..]);
+        let ((f2, i2), (f3, i3)) = (fields(&two), fields(&three));
+        assert!(max_diff(&f2, &f3) < 1e-6, "{}", max_diff(&f2, &f3));
+        assert_eq!(i2, i3);
+        let (fr, _) = fields(&refined);
+        assert!(max_diff(&fr, &f2) > 1e-3);
+        assert_eq!(refined.syn_levels[2][0].iterations.len(), 3);
+    }
+
+    #[test]
+    fn syn_stages_must_end_on_one_grid() {
+        let (fx, mv) = pair();
+        let coarse_end = SynRecipe {
+            shrink_factors: vec![2],
+            ..fine_syn(2)
+        };
+        let plan = StagePlan {
+            initial: InitialTransform::Identity,
+            linear: Vec::new(),
+            syn: vec![small_syn(), coarse_end],
+            winsorize: None,
+        };
+        let err = register_stages(
+            &CpuBackend,
+            &CpuLinearEngine,
+            &plan,
+            &fx,
+            &mv,
+            None,
+            &SynOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("same last shrink factor"), "{err}");
     }
 
     #[test]
@@ -491,7 +1084,7 @@ mod tests {
                 small(LinearRecipe::cohort_affine()),
                 small(LinearRecipe::cohort_rigid()),
             ],
-            syn: None,
+            syn: Vec::new(),
             winsorize: None,
         };
         let out = register_stages(
@@ -504,7 +1097,7 @@ mod tests {
             &SynOptions::default(),
         )
         .unwrap();
-        assert!(!out.deformable && out.levels.is_empty());
+        assert!(!out.deformable && out.syn_levels.is_empty());
         assert_eq!(out.linear.len(), 3);
         assert_eq!(out.total.center, out.linear[2].affine.center);
         let c = 23.0;
@@ -548,7 +1141,7 @@ mod tests {
         let plan = StagePlan {
             initial: InitialTransform::Identity,
             linear: Vec::new(),
-            syn: Some(small_syn()),
+            syn: vec![small_syn()],
             winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
         };
         let out = register_stages(
@@ -563,7 +1156,8 @@ mod tests {
         .unwrap();
         assert!(out.deformable && out.linear.is_empty());
         assert_eq!(out.total, AffineTransform::identity());
-        assert_eq!(out.levels.len(), 2);
+        assert_eq!(out.syn_levels.len(), 1);
+        assert_eq!(out.syn_levels[0].len(), 2);
         let d = tmp("synonly");
         let prefix = d.join("o_");
         let files = write_stage_outputs(&prefix, &out, OutputLayout::Split, false).unwrap();
@@ -610,7 +1204,7 @@ mod tests {
         let plan = StagePlan {
             initial: InitialTransform::Affine(start),
             linear: vec![small(LinearRecipe::cohort_affine())],
-            syn: None,
+            syn: Vec::new(),
             winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
         };
         let out = register_stages(
@@ -674,7 +1268,7 @@ mod tests {
         let plan = StagePlan {
             initial: InitialTransform::Identity,
             linear: Vec::new(),
-            syn: Some(syn),
+            syn: vec![syn],
             winsorize: None,
         };
         let err = register_stages(
@@ -691,7 +1285,7 @@ mod tests {
         let two = StagePlan {
             initial: InitialTransform::Identity,
             linear: vec![small(LinearRecipe::cohort_rigid())],
-            syn: None,
+            syn: Vec::new(),
             winsorize: None,
         };
         let fx2 = vec![fx[0].clone(), fx[0].clone()];
@@ -713,9 +1307,73 @@ mod tests {
                 [0.0; 3],
             )),
             linear: vec![small(LinearRecipe::cohort_rigid())],
-            syn: None,
+            syn: Vec::new(),
             winsorize: None,
         };
         assert!(singular.validate().is_err());
+    }
+
+    #[test]
+    fn register_stages_async_on_a_backend_and_engine_that_wait_equals_register_stages() {
+        use crate::exec::testing::{drive, linear_bits, YieldingCpu, YieldingLinear};
+        let (fx, mv) = pair();
+        let linear = LinearPlan {
+            rigid: small(LinearRecipe::cohort_rigid()),
+            affine: small(LinearRecipe::cohort_affine()),
+        };
+        let plan = StagePlan::cohort(&linear, &small_syn());
+        let options = SynOptions::default();
+        let plain = register_stages(
+            &CpuBackend,
+            &CpuLinearEngine,
+            &plan,
+            &fx,
+            &mv,
+            Some(2.0),
+            &options,
+        )
+        .unwrap();
+        let (waited, pending) = drive(register_stages_async(
+            &YieldingCpu,
+            &YieldingLinear,
+            &plan,
+            &fx,
+            &mv,
+            Some(2.0),
+            &options,
+        ));
+        assert!(pending > 0);
+        let waited = waited.unwrap();
+        let bits = |v: &dyn std::fmt::Debug| format!("{v:?}");
+        assert_eq!(bits(&plain.pair), bits(&waited.pair));
+        assert_eq!(bits(&plain.warped), bits(&waited.warped));
+        assert_eq!(bits(&plain.grid), bits(&waited.grid));
+        assert_eq!(bits(&plain.initial), bits(&waited.initial));
+        assert_eq!(bits(&plain.total), bits(&waited.total));
+        assert_eq!(bits(&plain.syn_levels), bits(&waited.syn_levels));
+        assert_eq!(plain.linear.len(), waited.linear.len());
+        for (a, b) in plain.linear.iter().zip(&waited.linear) {
+            assert_eq!(linear_bits(a), linear_bits(b));
+        }
+        let e = register_stages(
+            &CpuBackend,
+            &YieldingLinear,
+            &plan,
+            &fx,
+            &mv,
+            Some(2.0),
+            &options,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                e,
+                RegError::Invalid {
+                    what: "backend",
+                    ..
+                }
+            ),
+            "{e}"
+        );
     }
 }
