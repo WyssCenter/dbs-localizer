@@ -29,7 +29,7 @@ APACHE_CRATES = frozenset(
         "fastwarp-gpu",
     }
 )
-GPUREG_CRATES = APACHE_CRATES | {"fastwarp-py", "fastwarp-cli"}
+GPUREG_CRATES = APACHE_CRATES | {"fastwarp-py", "fastwarp-cli", "fastwarp-web"}
 AGPL_CRATES = frozenset({"dbsloc-pacer"})
 PACER_FEATURE = "pacer"
 SHIPPED_CRATES = frozenset({"dbsloc-cli", "dbsloc-app"})
@@ -48,7 +48,8 @@ COMMENT_MARKERS = ("//", "#", "@REM", "REM", "::")
 COMMENT = r"(?://|#|@REM|REM|::)"
 COPYRIGHT_RE = re.compile(rf"^{COMMENT}\s*SPDX-FileCopyrightText:\s*(\S.*?)\s*$")
 IDENTIFIER_RE = re.compile(rf"^{COMMENT}\s*SPDX-License-Identifier:\s*(\S.*?)\s*$")
-PORT_ROW_RE = re.compile(r"^\| `(crates/[^`]+)` \|.*$", re.MULTILINE)
+PORT_ROW_RE = re.compile(r"^\| (`crates/[^`]+`(?:, `crates/[^`]+`)*) \|.*$", re.MULTILINE)
+PORT_PATH_RE = re.compile(r"`(crates/[^`]+)`")
 ANTS_UPSTREAM_RE = re.compile(r"ANTs|itkants|antsApplyTransforms")
 
 THIRD_PARTY_ROOTS = ("resources/", "crates/*/assets/")
@@ -239,7 +240,11 @@ def test_ported_files_are_apache_and_credit_itk() -> None:
     table = (ROOT / GPUREG / "docs" / "THIRD_PARTY_PORTS.md").read_text(
         encoding="utf-8"
     )
-    rows = {f"{GPUREG}/{m.group(1)}": m.group(0) for m in PORT_ROW_RE.finditer(table)}
+    rows = {
+        f"{GPUREG}/{path}": m.group(0)
+        for m in PORT_ROW_RE.finditer(table)
+        for path in PORT_PATH_RE.findall(m.group(1))
+    }
     assert rows, "no ported-file rows found in fastwarp/docs/THIRD_PARTY_PORTS.md"
     bad = []
     for name, row in rows.items():
