@@ -72,12 +72,13 @@ const fn dim(value: f64, basis: Basis, cite: &'static Cite, locator: &'static st
 /// Contact wall, marker wall, stylet lumen and conductor coil: not published by any
 /// manufacturer, so the simulator's own choice.
 pub const WALL: Dim = dim(
-    0.25,
+    0.15,
     Basis::Assumed,
     &CTSIM_ASSUMPTION,
-    "radial thickness of contacts and markers (mm); middle of the range 0.15-0.35 swept by the full set",
+    "radial thickness of contacts and markers (mm); calibrated on clinical SenSight CTs (specs/20 §15), 0.25 before version 0.3; the full set sweeps 0.1, 0.25 and 0.35",
 );
-pub const WALL_RANGE_MM: [f64; 2] = [0.15, 0.35];
+pub const WALL_LEVELS_MM: [f64; 3] = [0.1, 0.25, 0.35];
+pub const WALL_0_2_MM: f64 = 0.25;
 pub const LUMEN_RADIUS: Dim = dim(
     0.2,
     Basis::Assumed,
@@ -110,13 +111,27 @@ pub const FILL_COIL_RADIUS: Dim = dim(
     &CTSIM_ASSUMPTION,
     "centre-line radius of the close-wound conductor coil of the conductor-fill sweep (mm)",
 );
-/// Sweep levels of the conductor fill (platinum-iridium cross-section of the conductor bundle
-/// per mm of lead over that of a ring contact), around the body/contact amplitude 0.43 of the
-/// sim-to-real research note of 2026-12-04; pending the owner's sign-off, so sweep levels only.
-pub const CONDUCTOR_FILL_LEVELS: [f64; 3] = [0.2, 0.4, 0.6];
-/// Marker axial offsets of the sweep (mm), from the 0.17-0.41 mm of the same research note
-/// (pending sign-off); the manuals give the marker position only as a figure.
-pub const MARKER_OFFSETS_MM: [f64; 2] = [0.2, 0.4];
+/// Conductor fill: platinum-iridium cross-section of the close-wound conductor coil per mm of
+/// lead over that of a ring contact. Calibrated on the shaft above the marker of clinical
+/// SenSight CTs (specs/20 §15); version 0.2 used the thin 8-filar coil (sweep level
+/// `conductor thin coil`).
+pub const CONDUCTOR_FILL: Dim = dim(
+    0.05,
+    Basis::Assumed,
+    &CTSIM_ASSUMPTION,
+    "conductor cross-section per mm of lead over that of a ring contact; calibrated on clinical SenSight CTs",
+);
+pub const CONDUCTOR_FILL_LEVELS: [f64; 2] = [0.2, 0.4];
+/// Proximal shift of the SenSight marker against the manual's figure (mm), measured on
+/// clinical SenSight CTs (specs/20 §15); other models keep their stated or drawn position.
+pub const SENSIGHT_MARKER_OFFSET: Dim = dim(
+    0.2,
+    Basis::Assumed,
+    &CTSIM_ASSUMPTION,
+    "proximal shift of the SenSight orientation marker against Figure 1 (mm); measured on clinical CTs",
+);
+/// Marker axial offsets of the sweep (mm); 0 is the position of version 0.2.
+pub const MARKER_OFFSETS_MM: [f64; 2] = [0.0, 0.4];
 pub const FILLET: Dim = dim(
     0.05,
     Basis::Assumed,
@@ -435,6 +450,16 @@ impl LeadModel {
         }
     }
 
+    /// Marker shift used when a case does not set one (mm): SenSight only, measured on clinical
+    /// CTs; the other markers keep their stated or drawn position.
+    pub fn default_marker_offset_mm(self) -> f64 {
+        if self.family() == "sensight" {
+            SENSIGHT_MARKER_OFFSET.value
+        } else {
+            0.0
+        }
+    }
+
     pub fn family(self) -> &'static str {
         match self {
             LeadModel::BostonVerciseDirected
@@ -612,10 +637,14 @@ impl LeadModel {
             ("wire_radius_mm", WIRE_RADIUS),
             ("coil_filar_pitch_mm", COIL_FILAR_PITCH),
             ("fill_coil_radius_mm", FILL_COIL_RADIUS),
+            ("conductor_fill", CONDUCTOR_FILL),
             ("conductor_material_pt_ir", self.conductor_material()),
             ("fillet_mm", FILLET),
         ] {
             out.push((name, v));
+        }
+        if self.family() == "sensight" {
+            out.push(("marker_offset_mm", SENSIGHT_MARKER_OFFSET));
         }
         out.into_iter()
             .map(|(name, v)| {
@@ -750,15 +779,36 @@ pub struct GeometryOverrides {
     pub wall_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker_solid_arc_deg: Option<f64>,
-    /// Conductor fill: replaces the default 8-filar coil by a close-wound coil, one filar per
-    /// electrode (`Coil::close_wound`, levels `CONDUCTOR_FILL_LEVELS`).
+    /// Conductor fill of the close-wound coil, one filar per electrode (`Coil::close_wound`;
+    /// default `CONDUCTOR_FILL`, levels `CONDUCTOR_FILL_LEVELS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conductor_fill: Option<f64>,
-    /// Added to the marker's distance from the contact array (mm).
+    /// The thin 8-filar coil of version 0.2 instead of the close-wound coil.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thin_coil: bool,
+    /// Added to the marker's distance from the contact array (mm); default
+    /// `LeadModel::default_marker_offset_mm`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker_offset_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensight_pieces: Option<PieceShape>,
+    /// Version 0.2 values for every unset field: wall `WALL_0_2_MM`, the thin coil, no marker
+    /// offset. A saved case without this field was written before version 0.3 and gets them.
+    #[serde(default = "written_before_0_3")]
+    pub defaults_0_2: bool,
+}
+
+fn written_before_0_3() -> bool {
+    true
+}
+
+impl GeometryOverrides {
+    pub fn version_0_2() -> Self {
+        Self {
+            defaults_0_2: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// Shape of the SenSight marker pieces.
@@ -817,7 +867,11 @@ impl LeadGeometry {
     pub fn build(model: LeadModel, p: &Perturbation, o: &GeometryOverrides) -> Self {
         let d = model.dims();
         let radius = 0.5 * (d.diameter.value + p.diameter_mm);
-        let wall = o.wall_mm.unwrap_or(WALL.value);
+        let wall = o.wall_mm.unwrap_or(if o.defaults_0_2 {
+            WALL_0_2_MM
+        } else {
+            WALL.value
+        });
         let r_in = radius - wall;
         let pitch = d.contact_length.value + d.spacing.value;
         let get = |v: &Vec<f64>, i: usize| v.get(i).copied().unwrap_or(0.0);
@@ -876,25 +930,32 @@ impl LeadGeometry {
         let tail_z = 0.5 * (levels[t].z0 + levels[t].z1);
         let array_top = levels.last().map_or(0.0, |l| l.z1);
         let mut top = array_top;
-        let offset = o.marker_offset_mm.unwrap_or(0.0);
+        let offset = o.marker_offset_mm.unwrap_or_else(|| {
+            if o.defaults_0_2 {
+                0.0
+            } else {
+                model.default_marker_offset_mm()
+            }
+        });
         let filars = d.levels.iter().map(|l| match l {
             LevelKind::Ring => 1,
             LevelKind::Segmented => 3,
         });
         let contact_area = std::f64::consts::PI * (radius * radius - r_in * r_in);
-        let coil = match o.conductor_fill {
-            Some(fill) => Coil::close_wound(
-                filars.sum::<usize>(),
-                FILL_COIL_RADIUS.value,
-                fill,
-                contact_area,
-            ),
-            None => Coil {
+        let coil = if o.thin_coil || (o.defaults_0_2 && o.conductor_fill.is_none()) {
+            Coil {
                 filars: COIL_FILARS,
                 radius: COIL_RADIUS.value,
                 wire_radius: WIRE_RADIUS.value,
                 pitch: COIL_FILAR_PITCH.value,
-            },
+            }
+        } else {
+            Coil::close_wound(
+                filars.sum::<usize>(),
+                FILL_COIL_RADIUS.value,
+                o.conductor_fill.unwrap_or(CONDUCTOR_FILL.value),
+                contact_area,
+            )
         };
         match d.marker {
             MarkerDims::None => {}
@@ -1312,6 +1373,57 @@ mod tests {
         assert!((strip.r_out - strip.r_in - 0.35).abs() < 1e-12);
         assert!(
             matches!(strip.shape, Shape::Sector { width_deg, .. } if (width_deg - 150.0).abs() < 1e-12)
+        );
+    }
+
+    #[test]
+    fn calibrated_defaults_and_their_version_0_2_levels() {
+        let none = Perturbation::default();
+        let s = LeadGeometry::build(
+            LeadModel::MedtronicB33005,
+            &none,
+            &GeometryOverrides::default(),
+        );
+        assert!((s.wall - 0.15).abs() < 1e-12);
+        let contact = std::f64::consts::PI * (s.radius.powi(2) - (s.radius - s.wall).powi(2));
+        assert!((s.coil.area_per_length() / contact - CONDUCTOR_FILL.value).abs() < 1e-9);
+        let old = LeadGeometry::build(
+            LeadModel::MedtronicB33005,
+            &none,
+            &GeometryOverrides {
+                wall_mm: Some(0.25),
+                thin_coil: true,
+                marker_offset_mm: Some(0.0),
+                ..GeometryOverrides::default()
+            },
+        );
+        assert_eq!(old.coil.filars, COIL_FILARS);
+        let first = |g: &LeadGeometry| g.parts[g.parts.len() - 2].z0;
+        let flagged = LeadGeometry::build(
+            LeadModel::MedtronicB33005,
+            &none,
+            &GeometryOverrides::version_0_2(),
+        );
+        assert_eq!(flagged.wall, old.wall);
+        assert_eq!(flagged.coil.filars, old.coil.filars);
+        assert_eq!(first(&flagged), first(&old));
+        let saved: GeometryOverrides = serde_json::from_str("{}").unwrap();
+        assert_eq!(saved, GeometryOverrides::version_0_2());
+        assert!((old.coil.wire_radius - WIRE_RADIUS.value).abs() < 1e-12);
+        assert!(
+            (first(&s) - first(&old) - 0.2).abs() < 1e-12,
+            "SenSight marker 0.2 mm proximal"
+        );
+        let b = |o: &GeometryOverrides| {
+            LeadGeometry::build(LeadModel::BostonCartesiaX, &none, o).top_feature_z
+        };
+        assert_eq!(
+            b(&GeometryOverrides::default()),
+            b(&GeometryOverrides {
+                marker_offset_mm: Some(0.0),
+                ..GeometryOverrides::default()
+            }),
+            "Boston markers keep their drawn position"
         );
     }
 

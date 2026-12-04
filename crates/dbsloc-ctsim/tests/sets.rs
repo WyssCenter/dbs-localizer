@@ -165,14 +165,13 @@ fn full_and_null_sets_sample() {
         full.iter().find(|c| c.polar_deg > 65.0),
         full.iter()
             .find(|c| c.factor == "sensight pieces curved 90" && c.polar_deg >= 50.0),
-        full.iter().find(|c| {
-            c.factor == "conductor fill 0.6" && c.model == LeadModel::BostonVerciseDirected
-        }),
+        full.iter()
+            .find(|c| c.factor == "defaults 0.2" && c.model == LeadModel::MedtronicB33005),
     ];
     let edges: Vec<CaseSpec> = edges.into_iter().map(|c| c.unwrap().clone()).collect();
     for spec in full
         .iter()
-        .step_by(330)
+        .step_by(360)
         .cloned()
         .chain(edges)
         .chain(sets::null().into_iter().step_by(14))

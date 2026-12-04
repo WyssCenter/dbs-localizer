@@ -176,12 +176,18 @@ fn water(p: &Protocol) -> Result<Check> {
 
 /// Radius of the solid platinum rods (specs/20 §15 leaves it open). The band comes mostly from
 /// photon starvation on the rays through both rods and depends steeply on the radius
-/// (default protocol: 0.45 mm −112 HU, 0.5 mm −347 HU, 0.6 mm −1084 HU). Below 0.45 mm the
-/// band turns slightly bright: platinum's K edge at 78.4 keV removes the high energies first,
-/// so the beam behind thin platinum gets softer, and the simulator has no scatter.
+/// (version 0.2 protocol: 0.45 mm −112 HU, 0.5 mm −347 HU, 0.6 mm −1084 HU; version 0.3
+/// default: 0.5 mm −417 HU). Without scatter and below 0.45 mm the band turns slightly bright:
+/// platinum's K edge at 78.4 keV removes the high energies first, so the beam behind thin
+/// platinum gets softer. The check runs without the metal excess cap, which would hide the
+/// starvation it tests.
 pub const ROD_RADIUS_MM: f64 = 0.5;
 
 fn rods(p: &Protocol, radius: f64) -> Result<Check> {
+    let p = &Protocol {
+        metal_excess_cap: 0.0,
+        ..p.clone()
+    };
     let rod = |x: f64| Region {
         body: Body::Cylinder {
             centre: [x, 0.0, 0.0],

@@ -9,6 +9,7 @@ use dbsloc_ctsim::{bench, sets, simulate_case, validate, Protocol};
 const USAGE: &str = "usage:
   dbsloc_ctsim list <quick|full|null>
   dbsloc_ctsim simulate <set> <out-dir> [--case ID] [--limit N] [--stride K]
+  dbsloc_ctsim render <cases.json> <out-dir>
   dbsloc_ctsim validate [--out FILE.json]
   dbsloc_ctsim bench <set> <out-dir> --dbsloc PATH [--limit N] [--stride K]
                      [--invariance N] [--reference BENCH.json]
@@ -84,6 +85,25 @@ fn run() -> Result<(), String> {
                 .step_by(a.stride.max(1))
                 .take(a.limit.unwrap_or(usize::MAX));
             for c in chosen {
+                let t = std::time::Instant::now();
+                let r = simulate_case(&c, &out).map_err(|e| e.to_string())?;
+                println!(
+                    "{}\t{}\t{:.1} s",
+                    c.id,
+                    r.ct.display(),
+                    t.elapsed().as_secs_f64()
+                );
+            }
+            Ok(())
+        }
+        "render" => {
+            let path = PathBuf::from(pos(1)?);
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let cases: Vec<dbsloc_ctsim::CaseSpec> =
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            let out = PathBuf::from(pos(2)?);
+            for c in cases {
                 let t = std::time::Instant::now();
                 let r = simulate_case(&c, &out).map_err(|e| e.to_string())?;
                 println!(
