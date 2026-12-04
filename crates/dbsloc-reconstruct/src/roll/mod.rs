@@ -35,7 +35,7 @@ use slice_model::{
 };
 
 pub const METHOD: &str = "roll_fusion_v1";
-pub const METHOD_VERSION: &str = "roll_fusion_v1.1";
+pub const METHOD_VERSION: &str = "roll_fusion_v1.3";
 pub const P_SAT_MM: f64 = 0.5;
 pub const THETA_GRID_STEP_DEG: f64 = 10.0;
 pub const TEMPERATURE_WINDOW: f64 = 1.0;
@@ -181,6 +181,8 @@ fn slab_distance(z_lo: f64, z_hi: f64, range: (f64, f64)) -> Option<f64> {
 
 struct Environment {
     var: Variances,
+    var_metal: Variances,
+    metal_slices: usize,
     amplitudes: [f64; 2],
     mean_s: f64,
     s_range: (f64, f64),
@@ -230,6 +232,8 @@ fn environment(free: &[FreeSlice], fallback_var: f64) -> Environment {
     if n == 0 {
         return Environment {
             var: [[fallback_var.max(floor); HARMONICS]; 2],
+            var_metal: [[fallback_var.max(floor); HARMONICS]; 2],
+            metal_slices: 0,
             amplitudes: [0.0; 2],
             mean_s: 0.0,
             s_range: (0.0, 0.0),
@@ -319,8 +323,37 @@ fn environment(free: &[FreeSlice], fallback_var: f64) -> Environment {
                 .max(floor);
         }
     }
+    let metal: Vec<&FreeSlice> = free.iter().filter(|f| !f.4).collect();
+    let mut var_metal = var;
+    if !metal.is_empty() {
+        let metal_dof = (2 * metal.len()) as f64;
+        for band in 0..2 {
+            let mut raw_metal = [0.0; HARMONICS];
+            for (h, slot) in raw_metal.iter_mut().enumerate() {
+                let rss: f64 = metal
+                    .iter()
+                    .map(|f| {
+                        (f.1[band][h]
+                            - line_at(f.0, band, h)
+                            - f.2[band][h] * amps[0]
+                            - f.3[band][h] * amps[1])
+                            .norm_sqr()
+                    })
+                    .sum();
+                *slot = rss / metal_dof;
+            }
+            let pooled = raw_metal.iter().sum::<f64>() / HARMONICS as f64;
+            for h in 0..HARMONICS {
+                let shrunk = (metal_dof * raw_metal[h] + NOISE_PRIOR_DOF * pooled)
+                    / (metal_dof + NOISE_PRIOR_DOF);
+                var_metal[band][h] = shrunk.max(var[band][h]);
+            }
+        }
+    }
     Environment {
         var,
+        var_metal,
+        metal_slices: metal.len(),
         amplitudes: [amps[0], amps[1]],
         mean_s,
         s_range: (s_lo, s_hi),
@@ -349,6 +382,14 @@ fn background_variance(ct: &Ct<'_>, frame: &LeadFrame, slices: &[f64]) -> Option
         }
     }
     (count > 0).then(|| total / count as f64)
+}
+
+pub fn conductor_weight_of(axial: &AxialFit) -> f64 {
+    if axial.limited || !axial.c.is_finite() || axial.c <= 0.0 || !axial.d.is_finite() {
+        model::CONDUCTOR_WEIGHT
+    } else {
+        (axial.d / axial.c).clamp(0.0, 1.0)
+    }
 }
 
 pub fn piece_direction_sd_deg(alpha_rad: f64) -> f64 {
@@ -544,6 +585,10 @@ pub fn estimate_roll_fusion(
         Some(sigma_s),
     );
     let mut calibration_limited = blur.limited || axial.limited || blur_at_bound;
+    let lm = LeadModel {
+        conductor_weight: conductor_weight_of(&axial),
+        ..lm
+    };
     let params = ModelParams {
         sigma_xy: blur.sigma_xy_mm,
         sigma_n,
@@ -752,7 +797,15 @@ pub fn estimate_roll_fusion(
         let observed: Vec<Harmonics> = idx.iter().map(|&i| observed_of(i)).collect();
         let templates: Vec<SliceTemplates> = idx.iter().map(|&i| templates_of(i, sh)).collect();
         (
-            cues::profile_cue(&observed, &templates, &env.var),
+            cues::profile_cue(
+                &observed,
+                &templates,
+                if group == segment_group {
+                    &env.var_metal
+                } else {
+                    &env.var
+                },
+            ),
             idx.len(),
         )
     };
@@ -1023,6 +1076,7 @@ pub fn estimate_roll_fusion(
             "disagreement_window_deg": DISAGREEMENT_WINDOW_DEG,
             "piece_tolerance_deg": PIECE_TOLERANCE_DEG,
             "piece_direction_sd_deg": piece_sd,
+            "conductor_weight": lm.conductor_weight,
             "piece_oblique_sd_deg": PIECE_OBLIQUE_SD_DEG,
             "piece_oblique_from_deg": PIECE_OBLIQUE_FROM_DEG,
             "piece_oblique_at_deg": PIECE_OBLIQUE_AT_DEG,
@@ -1054,6 +1108,8 @@ pub fn estimate_roll_fusion(
             "roll_free_amplitudes": env.amplitudes,
             "environment_slices": env.slices,
             "noise_variance": env.var.iter().map(|b| b.to_vec()).collect::<Vec<_>>(),
+            "noise_variance_metal": env.var_metal.iter().map(|b| b.to_vec()).collect::<Vec<_>>(),
+            "metal_slices": env.metal_slices,
             "com_reference_planes": reference.len(),
             "com_sigma_mm": sigma_v,
             "com_thresholds_hu": [settings.tau_lo, settings.tau_hi],
@@ -1205,6 +1261,69 @@ fn block_dependence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metal_slices_set_their_own_noise_and_never_lower_it() {
+        let zero = zero_harmonics();
+        let mut loud = zero_harmonics();
+        loud[0][0] = C64::new(30.0, 0.0);
+        loud[1][3] = C64::new(0.0, 12.0);
+        let quiet: Vec<FreeSlice> = (0..5)
+            .map(|i| (18.0 + i as f64, zero, zero, zero, true))
+            .collect();
+        let plain = environment(&quiet, 25.0);
+        assert_eq!(plain.metal_slices, 0);
+        assert_eq!(plain.var_metal, plain.var);
+        let mut with_metal = quiet.clone();
+        with_metal.push((0.0, loud, zero, zero, false));
+        with_metal.push((6.0, loud, zero, zero, false));
+        let env = environment(&with_metal, 25.0);
+        assert_eq!(env.metal_slices, 2);
+        for band in 0..2 {
+            for h in 0..HARMONICS {
+                assert!(env.var_metal[band][h] >= env.var[band][h]);
+            }
+        }
+        assert!(env.var_metal[0][0] > 1.5 * env.var[0][0]);
+        let raw = 2.0 * 900.0 / 4.0;
+        let expected =
+            (4.0 * raw + NOISE_PRIOR_DOF * raw / HARMONICS as f64) / (4.0 + NOISE_PRIOR_DOF);
+        assert!(
+            (env.var_metal[0][0] - expected).abs() < 1e-6,
+            "{}",
+            env.var_metal[0][0]
+        );
+        assert!(env.var_metal[1][3] > env.var[1][3]);
+    }
+
+    #[test]
+    fn conductor_weight_follows_the_calibrated_ratio_within_its_bounds() {
+        let fit = |c: f64, d: f64, limited: bool| AxialFit {
+            c,
+            d,
+            limited,
+            ..AxialFit::fallback(0.5, 3071.0)
+        };
+        assert!((conductor_weight_of(&fit(40000.0, 18000.0, false)) - 0.45).abs() < 1e-12);
+        assert_eq!(conductor_weight_of(&fit(40000.0, 90000.0, false)), 1.0);
+        assert_eq!(conductor_weight_of(&fit(40000.0, -5.0, false)), 0.0);
+        assert_eq!(
+            conductor_weight_of(&fit(40000.0, 18000.0, true)),
+            model::CONDUCTOR_WEIGHT
+        );
+        assert_eq!(
+            conductor_weight_of(&fit(0.0, 18000.0, false)),
+            model::CONDUCTOR_WEIGHT
+        );
+        assert_eq!(
+            conductor_weight_of(&fit(f64::INFINITY, f64::INFINITY, false)),
+            model::CONDUCTOR_WEIGHT
+        );
+        assert_eq!(
+            conductor_weight_of(&fit(40000.0, f64::NAN, false)),
+            model::CONDUCTOR_WEIGHT
+        );
+    }
 
     #[test]
     fn piece_direction_uncertainty_starts_at_forty_degrees_and_is_capped() {
