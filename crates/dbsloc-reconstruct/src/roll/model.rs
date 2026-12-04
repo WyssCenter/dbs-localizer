@@ -9,6 +9,7 @@ pub struct LeadModel<'a> {
     pub parts: &'a [MetalPart],
     pub z_first: f64,
     pub r_out: f64,
+    pub conductor_weight: f64,
 }
 
 pub fn arc_width(arc: [f64; 2]) -> f64 {
@@ -18,13 +19,6 @@ pub fn arc_width(arc: [f64; 2]) -> f64 {
 pub fn arc_contains(arc: [f64; 2], phi_deg: f64) -> bool {
     let width = arc[1] - arc[0];
     width >= 360.0 || (phi_deg - arc[0]).rem_euclid(360.0) <= width
-}
-
-pub fn part_weight(part: &MetalPart) -> f64 {
-    match part.material {
-        MetalMaterial::Ptir => 1.0,
-        MetalMaterial::Conductor => CONDUCTOR_WEIGHT,
-    }
 }
 
 pub fn is_marker(part: &MetalPart) -> bool {
@@ -46,7 +40,15 @@ impl<'a> LeadModel<'a> {
             parts,
             z_first: model.apex_to_first_level_mm(),
             r_out,
+            conductor_weight: CONDUCTOR_WEIGHT,
         })
+    }
+
+    pub fn part_weight(&self, part: &MetalPart) -> f64 {
+        match part.material {
+            MetalMaterial::Ptir => 1.0,
+            MetalMaterial::Conductor => self.conductor_weight,
+        }
     }
 
     pub fn occupancy(&self, z_mm: f64, r_mm: f64, phi_deg: f64) -> f64 {
@@ -55,7 +57,7 @@ impl<'a> LeadModel<'a> {
             if z_mm < p.z0_mm || z_mm >= p.z1_mm || r_mm < p.r_in_mm || r_mm >= p.r_out_mm {
                 continue;
             }
-            let w = part_weight(p);
+            let w = self.part_weight(p);
             if w > best && (p.is_full_circle() || arc_contains(p.arc_at(z_mm), phi_deg)) {
                 best = w;
             }
@@ -86,7 +88,7 @@ impl<'a> LeadModel<'a> {
                     cover *= edge(a.min(width - a).to_radians() * r_mm);
                 }
             }
-            best = best.max(part_weight(p) * cover);
+            best = best.max(self.part_weight(p) * cover);
         }
         best
     }

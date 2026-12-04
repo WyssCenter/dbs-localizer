@@ -35,7 +35,7 @@ use slice_model::{
 };
 
 pub const METHOD: &str = "roll_fusion_v1";
-pub const METHOD_VERSION: &str = "roll_fusion_v1.1";
+pub const METHOD_VERSION: &str = "roll_fusion_v1.2";
 pub const P_SAT_MM: f64 = 0.5;
 pub const THETA_GRID_STEP_DEG: f64 = 10.0;
 pub const TEMPERATURE_WINDOW: f64 = 1.0;
@@ -351,6 +351,14 @@ fn background_variance(ct: &Ct<'_>, frame: &LeadFrame, slices: &[f64]) -> Option
     (count > 0).then(|| total / count as f64)
 }
 
+pub fn conductor_weight_of(axial: &AxialFit) -> f64 {
+    if axial.limited || !axial.c.is_finite() || axial.c <= 0.0 || !axial.d.is_finite() {
+        model::CONDUCTOR_WEIGHT
+    } else {
+        (axial.d / axial.c).clamp(0.0, 1.0)
+    }
+}
+
 pub fn piece_direction_sd_deg(alpha_rad: f64) -> f64 {
     let from = PIECE_OBLIQUE_FROM_DEG.to_radians().tan();
     let at = PIECE_OBLIQUE_AT_DEG.to_radians().tan();
@@ -544,6 +552,10 @@ pub fn estimate_roll_fusion(
         Some(sigma_s),
     );
     let mut calibration_limited = blur.limited || axial.limited || blur_at_bound;
+    let lm = LeadModel {
+        conductor_weight: conductor_weight_of(&axial),
+        ..lm
+    };
     let params = ModelParams {
         sigma_xy: blur.sigma_xy_mm,
         sigma_n,
@@ -1023,6 +1035,7 @@ pub fn estimate_roll_fusion(
             "disagreement_window_deg": DISAGREEMENT_WINDOW_DEG,
             "piece_tolerance_deg": PIECE_TOLERANCE_DEG,
             "piece_direction_sd_deg": piece_sd,
+            "conductor_weight": lm.conductor_weight,
             "piece_oblique_sd_deg": PIECE_OBLIQUE_SD_DEG,
             "piece_oblique_from_deg": PIECE_OBLIQUE_FROM_DEG,
             "piece_oblique_at_deg": PIECE_OBLIQUE_AT_DEG,
@@ -1205,6 +1218,35 @@ fn block_dependence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conductor_weight_follows_the_calibrated_ratio_within_its_bounds() {
+        let fit = |c: f64, d: f64, limited: bool| AxialFit {
+            c,
+            d,
+            limited,
+            ..AxialFit::fallback(0.5, 3071.0)
+        };
+        assert!((conductor_weight_of(&fit(40000.0, 18000.0, false)) - 0.45).abs() < 1e-12);
+        assert_eq!(conductor_weight_of(&fit(40000.0, 90000.0, false)), 1.0);
+        assert_eq!(conductor_weight_of(&fit(40000.0, -5.0, false)), 0.0);
+        assert_eq!(
+            conductor_weight_of(&fit(40000.0, 18000.0, true)),
+            model::CONDUCTOR_WEIGHT
+        );
+        assert_eq!(
+            conductor_weight_of(&fit(0.0, 18000.0, false)),
+            model::CONDUCTOR_WEIGHT
+        );
+        assert_eq!(
+            conductor_weight_of(&fit(f64::INFINITY, f64::INFINITY, false)),
+            model::CONDUCTOR_WEIGHT
+        );
+        assert_eq!(
+            conductor_weight_of(&fit(40000.0, f64::NAN, false)),
+            model::CONDUCTOR_WEIGHT
+        );
+    }
 
     #[test]
     fn piece_direction_uncertainty_starts_at_forty_degrees_and_is_capped() {
