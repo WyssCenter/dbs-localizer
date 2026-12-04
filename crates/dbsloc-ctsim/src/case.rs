@@ -64,6 +64,10 @@ pub struct CaseSpec {
     /// no real device; noise is not mirrored.
     #[serde(default)]
     pub mirror_pair: bool,
+    /// Tilt azimuth of the right lead in degrees (the left lead takes 180° minus it); `None`
+    /// keeps the default draw of 90° ± 15°.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_azimuth_deg: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,7 +259,12 @@ pub fn simulate_case(spec: &CaseSpec, root: &Path) -> Result<CaseOutput> {
     for (k, side) in ["right", "left"].iter().enumerate() {
         let sign = if k == 0 { 1.0 } else { -1.0 };
         let psi = 90.0 + rng.symmetric(15.0);
-        let mut azimuth = if k == 0 { psi } else { 180.0 - psi };
+        let mut azimuth = match spec.tilt_azimuth_deg {
+            Some(az) if k == 0 => wrap_deg(az),
+            Some(az) => wrap_deg(180.0 - az),
+            None if k == 0 => psi,
+            None => 180.0 - psi,
+        };
         let mut head = [
             sign * 0.5 * spec.inter_lead_mm + rng.symmetric(1.0),
             -12.0 + rng.symmetric(1.0),

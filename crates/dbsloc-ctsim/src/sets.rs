@@ -14,7 +14,7 @@ use crate::scanner::{
     PROFILE_FACTOR_LEVELS, SCATTER_LEVELS, SKIRT_LEVEL,
 };
 
-pub const SETS: [&str; 4] = ["quick", "full", "null", "helical"];
+pub const SETS: [&str; 5] = ["quick", "full", "null", "helical", "azimuth"];
 const BASE_SEED: u64 = 0x2026_1203;
 
 /// Directional models with orientation-marker parts.
@@ -75,6 +75,7 @@ fn base(model: LeadModel, theta: f64, polar: f64, protocol: Protocol) -> CaseSpe
         factor: "grid".into(),
         geometry: GeometryOverrides::default(),
         mirror_pair: false,
+        tilt_azimuth_deg: None,
     }
 }
 
@@ -378,12 +379,53 @@ pub fn helical() -> Vec<CaseSpec> {
     b.cases
 }
 
+/// Models of the `azimuth` set: SenSight, one Boston and one Abbott lead.
+pub const AZIMUTH_MODELS: [LeadModel; 3] = [
+    LeadModel::MedtronicB33005,
+    LeadModel::BostonVerciseDirected,
+    LeadModel::Abbott6172,
+];
+
+/// Tilt azimuths of the `azimuth` set: the full circle in 30° steps.
+pub const AZIMUTHS_DEG: [f64; 12] = [
+    0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0, 210.0, 240.0, 270.0, 300.0, 330.0,
+];
+
+/// Polar angles of the `azimuth` set.
+pub const AZIMUTH_POLARS_DEG: [f64; 3] = [30.0, 45.0, 55.0];
+
+/// The tilt azimuth of the right lead covers the whole circle (the default draw is 90° ± 15°;
+/// the left lead tilts at 180° minus it): `AZIMUTH_MODELS` × `AZIMUTHS_DEG` ×
+/// `AZIMUTH_POLARS_DEG` × 3 rolls.
+pub fn azimuth() -> Vec<CaseSpec> {
+    let mut b = Builder {
+        set: "azimuth",
+        cases: Vec::new(),
+    };
+    let mut rng = ChaCha8::new(BASE_SEED, 10);
+    for model in AZIMUTH_MODELS {
+        for az in AZIMUTHS_DEG {
+            for polar in AZIMUTH_POLARS_DEG {
+                for r in 0..3 {
+                    let theta = crate::vec3::wrap_deg(120.0 * r as f64 + rng.range(0.0, 120.0));
+                    let mut c = base(model, theta, polar, Protocol::default());
+                    c.tilt_azimuth_deg = Some(az);
+                    c.factor = format!("tilt azimuth {az}");
+                    b.push(c);
+                }
+            }
+        }
+    }
+    b.cases
+}
+
 pub fn by_name(name: &str) -> Result<Vec<CaseSpec>> {
     match name {
         "quick" => Ok(quick()),
         "full" => Ok(full()),
         "null" => Ok(null()),
         "helical" => Ok(helical()),
+        "azimuth" => Ok(azimuth()),
         other => Err(SimError::UnknownSet(other.to_owned())),
     }
 }
@@ -443,6 +485,19 @@ mod tests {
         assert!(h
             .iter()
             .all(|c| (c.factor == "axial") == c.protocol.helical.is_none()));
+        let z = azimuth();
+        assert_eq!(z.len(), 3 * 12 * 3 * 3);
+        assert!(z.iter().all(|c| c.tilt_azimuth_deg.is_some()));
+        assert!(f
+            .iter()
+            .chain(q.iter())
+            .chain(n.iter())
+            .chain(h.iter())
+            .all(|c| c.tilt_azimuth_deg.is_none()));
+        let mut zs: Vec<u64> = z.iter().map(|c| c.seed).collect();
+        zs.sort_unstable();
+        zs.dedup();
+        assert_eq!(zs.len(), z.len());
         let core = f.iter().filter(|c| c.envelope() == Envelope::Core).count();
         let outside = f
             .iter()
