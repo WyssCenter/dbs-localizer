@@ -10,11 +10,11 @@ use crate::geometry::{
 use crate::recon::Kernel;
 use crate::rng::ChaCha8;
 use crate::scanner::{
-    Protocol, FOCAL_SPOT_LEVELS_MM, METAL_CAP_LEVELS, PROFILE_FACTOR_LEVELS, SCATTER_LEVELS,
-    SKIRT_LEVEL,
+    Helical, HelicalInterpolation, Protocol, FOCAL_SPOT_LEVELS_MM, METAL_CAP_LEVELS,
+    PROFILE_FACTOR_LEVELS, SCATTER_LEVELS, SKIRT_LEVEL,
 };
 
-pub const SETS: [&str; 3] = ["quick", "full", "null"];
+pub const SETS: [&str; 4] = ["quick", "full", "null", "helical"];
 const BASE_SEED: u64 = 0x2026_1203;
 
 /// Directional models with orientation-marker parts.
@@ -312,11 +312,78 @@ pub fn null() -> Vec<CaseSpec> {
     b.cases
 }
 
+/// Models of the `helical` set: one per family.
+pub const HELICAL_MODELS: [LeadModel; 3] = [
+    LeadModel::BostonVerciseDirected,
+    LeadModel::Abbott6172,
+    LeadModel::MedtronicB33005,
+];
+
+/// Helical protocols of the `helical` set (specs/20 §15 *Helical acquisition*): 16 × 0.75 mm
+/// and 64 × 0.625 mm collimation at pitch 0.5, 1 and 1.5 with 180LI, 360LI at pitch 0.5 and 1,
+/// a cone beam, no z-filter; 1 mm slices, every other value the default.
+pub fn helical_levels() -> Vec<(String, Helical)> {
+    use HelicalInterpolation::{Li180, Li360};
+    let mut out = Vec::new();
+    let mut add =
+        |rows: usize, row: f64, pitch: f64, interp: HelicalInterpolation, cone: bool, zf: bool| {
+            let mut h = Helical::new(rows, row, pitch, interp, 1.0);
+            h.cone = cone;
+            if !zf {
+                h.z_filter_mm = 0.0;
+            }
+            let name = format!(
+                "helical {rows}x{row} p{pitch} {}{}{}",
+                interp.name(),
+                if cone { " cone" } else { "" },
+                if zf { "" } else { " no z-filter" }
+            );
+            out.push((name, h));
+        };
+    for (rows, row) in [(16, 0.75), (64, 0.625)] {
+        for pitch in [0.5, 1.0, 1.5] {
+            add(rows, row, pitch, Li180, false, true);
+        }
+    }
+    add(16, 0.75, 0.5, Li360, false, true);
+    add(16, 0.75, 1.0, Li360, false, true);
+    add(64, 0.625, 1.0, Li180, true, true);
+    add(16, 0.75, 1.0, Li180, false, false);
+    out
+}
+
+/// One helical protocol per level (and the axial default as `axial`) × the models of
+/// `HELICAL_MODELS` × 6 rolls × polar 0°, 30°, 50°.
+pub fn helical() -> Vec<CaseSpec> {
+    let mut b = Builder {
+        set: "helical",
+        cases: Vec::new(),
+    };
+    let mut rng = ChaCha8::new(BASE_SEED, 9);
+    let mut levels: Vec<(String, Option<Helical>)> = vec![("axial".into(), None)];
+    levels.extend(helical_levels().into_iter().map(|(n, h)| (n, Some(h))));
+    for (name, h) in levels {
+        for model in HELICAL_MODELS {
+            for r in 0..6 {
+                for polar in SWEEP_POLARS_DEG {
+                    let theta = crate::vec3::wrap_deg(60.0 * r as f64 + rng.range(0.0, 60.0));
+                    let mut c = base(model, theta, polar, Protocol::default());
+                    c.protocol.helical = h.clone();
+                    c.factor = name.clone();
+                    b.push(c);
+                }
+            }
+        }
+    }
+    b.cases
+}
+
 pub fn by_name(name: &str) -> Result<Vec<CaseSpec>> {
     match name {
         "quick" => Ok(quick()),
         "full" => Ok(full()),
         "null" => Ok(null()),
+        "helical" => Ok(helical()),
         other => Err(SimError::UnknownSet(other.to_owned())),
     }
 }
@@ -365,6 +432,17 @@ mod tests {
         seeds.sort_unstable();
         seeds.dedup();
         assert_eq!(seeds.len(), f.len() + q.len() + n.len());
+        assert!(f
+            .iter()
+            .chain(q.iter())
+            .chain(n.iter())
+            .all(|c| c.protocol.helical.is_none()));
+        let h = helical();
+        assert_eq!(h.len(), (1 + helical_levels().len()) * 3 * 6 * 3);
+        assert!(h.iter().all(|c| c.protocol.validate(&c.id).is_ok()));
+        assert!(h
+            .iter()
+            .all(|c| (c.factor == "axial") == c.protocol.helical.is_none()));
         let core = f.iter().filter(|c| c.envelope() == Envelope::Core).count();
         let outside = f
             .iter()

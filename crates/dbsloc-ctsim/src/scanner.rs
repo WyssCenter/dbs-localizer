@@ -9,7 +9,122 @@ use crate::phantom::Phantom;
 use crate::physics::{Paths, Physics};
 use crate::recon::{FanFilter, Kernel};
 use crate::rng::ChaCha8;
-use crate::vec3::V3;
+use crate::vec3::{unit, V3};
+
+/// z-interpolation of a helical scan to axial slices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub enum HelicalInterpolation {
+    /// Linear interpolation between the nearest direct or complementary rays (180° LI;
+    /// multi-row: 180MLI).
+    #[serde(rename = "180li")]
+    Li180,
+    /// Linear interpolation between the nearest rays of the same view angle (360° LI).
+    #[serde(rename = "360li")]
+    Li360,
+}
+
+impl HelicalInterpolation {
+    pub fn name(self) -> &'static str {
+        match self {
+            HelicalInterpolation::Li180 => "180li",
+            HelicalInterpolation::Li360 => "360li",
+        }
+    }
+}
+
+/// Helical (spiral) acquisition (specs/20 §15 *Helical acquisition*): a multi-row detector, rows
+/// as parallel fan beams (or a cone when `cone`), the table moving `pitch · rows · row_mm` per
+/// rotation, and z-interpolation of the line integrals to axial slices followed by a
+/// rectangular z-filter, then the same fan-beam filtered back projection as the axial mode.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Helical {
+    /// Detector rows.
+    pub rows: usize,
+    /// Collimated width of one row at the isocentre (mm).
+    pub row_mm: f64,
+    /// Table feed per rotation over the total collimation.
+    pub pitch: f64,
+    pub interpolation: HelicalInterpolation,
+    /// Width of the rectangular z-filter applied after the interpolation (mm); 0 = none.
+    pub z_filter_mm: f64,
+    /// Rows diverge from the focal spot (cone beam); otherwise each row is a fan in its own
+    /// plane. The reconstruction ignores the cone angle either way.
+    pub cone: bool,
+    /// Samples across the width of one row (trapezoidal row profile, FWHM = `row_mm`).
+    pub sub_rows: usize,
+}
+
+impl Helical {
+    /// Parallel rows, a z-filter of the slice thickness and 3 samples per row.
+    pub fn new(
+        rows: usize,
+        row_mm: f64,
+        pitch: f64,
+        interpolation: HelicalInterpolation,
+        slice_thickness_mm: f64,
+    ) -> Self {
+        Self {
+            rows,
+            row_mm,
+            pitch,
+            interpolation,
+            z_filter_mm: slice_thickness_mm,
+            cone: false,
+            sub_rows: 3,
+        }
+    }
+
+    pub fn collimation_mm(&self) -> f64 {
+        self.rows as f64 * self.row_mm
+    }
+
+    pub fn feed_mm(&self) -> f64 {
+        self.pitch * self.collimation_mm()
+    }
+
+    /// Centre of row `r` relative to the focal spot's table position (mm, at the isocentre).
+    pub fn offset(&self, r: f64) -> f64 {
+        (r - 0.5 * (self.rows as f64 - 1.0)) * self.row_mm
+    }
+
+    /// Largest z gap between neighbouring measured rays of one view angle (mm), including the
+    /// complementary rays for 180LI at every fan angle up to `fan_half` (radians).
+    pub fn max_gap_mm(&self, fan_half: f64) -> f64 {
+        let feed = self.feed_mm();
+        let base: Vec<f64> = (-4..=4)
+            .flat_map(|m| (0..self.rows).map(move |r| (m, r)))
+            .map(|(m, r)| f64::from(m) * feed + self.offset(r as f64))
+            .collect();
+        let shifts: Vec<Option<f64>> = match self.interpolation {
+            HelicalInterpolation::Li360 => vec![None],
+            HelicalInterpolation::Li180 => (-4..=4)
+                .map(|i| {
+                    let g = fan_half * f64::from(i) / 4.0;
+                    Some(feed * (0.5 + g / std::f64::consts::PI))
+                })
+                .collect(),
+        };
+        shifts
+            .into_iter()
+            .map(|shift| {
+                let mut z = base.clone();
+                if let Some(d) = shift {
+                    z.extend(base.iter().map(|b| b + d));
+                }
+                z.sort_by(f64::total_cmp);
+                z.windows(2)
+                    .filter(|w| w[0] >= -feed && w[0] <= feed)
+                    .map(|w| w[1] - w[0])
+                    .fold(0.0, f64::max)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Band beyond the first and last slice centre whose rows are traced (mm).
+    pub fn band_margin_mm(&self, fan_half: f64) -> f64 {
+        0.5 * self.z_filter_mm.max(0.0) + self.max_gap_mm(fan_half) + 2.0 * self.row_mm
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Protocol {
@@ -90,6 +205,11 @@ pub struct Protocol {
     /// more (`case::border_margin_mm`).
     pub roi_margin_mm: f64,
     pub extended_hu: bool,
+    /// Helical acquisition; `None` = axial (the default). In helical mode the slice profile
+    /// comes from the rows and the z-interpolation, so `profile_fwhm_factor` and `sub_slices`
+    /// are not used, and `I0` is scaled by `row_mm / slice_thickness_mm` per row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helical: Option<Helical>,
 }
 
 fn default_slab_margin() -> f64 {
@@ -122,6 +242,9 @@ pub const POST_CLIP_SIGMA_Z_MM: f64 = 0.3;
 pub const SKIRT_WEIGHT: f64 = 0.0;
 pub const SKIRT_SIGMA_MM: f64 = 0.0;
 pub const SKIRT_LEVEL: (f64, f64) = (0.1, 2.5);
+/// In-plane distance from the isocentre (mm) up to which the lead reach of a cone-beam helical
+/// scan covers the rays' z spread; the leads lie within about 25 mm (`case.rs` targets).
+pub const CONE_REACH_RADIUS_MM: f64 = 100.0;
 /// Upper bound of the cap and of every extra blur width (mm), so a kernel stays small.
 pub const MAX_BLUR_MM: f64 = 10.0;
 
@@ -178,6 +301,7 @@ impl Default for Protocol {
             roi_mm: None,
             roi_margin_mm: 15.0,
             extended_hu: false,
+            helical: None,
         }
     }
 }
@@ -218,26 +342,30 @@ impl Protocol {
 
     /// Sub-slice offsets along the slice normal (mm) and their weights (sum 1).
     pub fn sub_slice_profile(&self) -> Vec<(f64, f64)> {
-        let t = self.profile_fwhm_mm();
-        let a = 0.5 * self.profile_plateau * t;
-        let b = 0.5 * self.profile_base * t;
-        let k = self.sub_slices.max(1);
-        if k == 1 {
-            return vec![(0.0, 1.0)];
-        }
-        let raw: Vec<(f64, f64)> = (0..k)
-            .map(|i| {
-                let d = -b + (i as f64 + 0.5) * 2.0 * b / k as f64;
-                let w = if d.abs() <= a {
-                    1.0
+        trapezoid_profile(
+            self.profile_fwhm_mm(),
+            self.profile_plateau,
+            self.profile_base,
+            self.sub_slices,
+        )
+    }
+
+    /// Extent of the rays beyond the last slice centre that the leads must reach (mm), before
+    /// the safety margin of the caller.
+    pub fn z_reach_mm(&self) -> f64 {
+        match &self.helical {
+            None => 0.5 * self.profile_base * self.slice_thickness_mm,
+            Some(h) => {
+                let fan_half = 0.5 * self.channels as f64 * self.fan_angle_step();
+                let cone = if h.cone {
+                    (0.5 * h.rows as f64 + 1.0) * h.row_mm * CONE_REACH_RADIUS_MM
+                        / self.source_isocentre_mm
                 } else {
-                    ((b - d.abs()) / (b - a)).max(0.0)
+                    0.0
                 };
-                (d, w)
-            })
-            .collect();
-        let s: f64 = raw.iter().map(|r| r.1).sum();
-        raw.into_iter().map(|(d, w)| (d, w / s)).collect()
+                h.band_margin_mm(fan_half) + 0.5 * self.profile_base * h.row_mm + cone
+            }
+        }
     }
 
     pub fn validate(&self, case: &str) -> Result<()> {
@@ -279,8 +407,49 @@ impl Protocol {
         if self.i0.is_some_and(|i| i.is_nan() || i < 1.0) {
             return bad("I0 must be at least 1");
         }
+        if let Some(h) = &self.helical {
+            if self.tilt_deg != 0.0 {
+                return bad("helical acquisition needs a gantry tilt of 0");
+            }
+            if !(1..=320).contains(&h.rows) || !(1..=15).contains(&h.sub_rows) {
+                return bad("helical: 1-320 rows and 1-15 samples per row");
+            }
+            if !(0.1..=5.0).contains(&h.row_mm) || !(0.1..=2.0).contains(&h.pitch) {
+                return bad("helical: row width 0.1-5 mm and pitch 0.1-2");
+            }
+            if !(0.0..=MAX_BLUR_MM).contains(&h.z_filter_mm) {
+                return bad("helical: z-filter width must lie in 0-10 mm");
+            }
+            if h.interpolation == HelicalInterpolation::Li360 && h.pitch > 1.0 {
+                return bad("helical: 360LI needs a pitch of at most 1");
+            }
+        }
         Ok(())
     }
+}
+
+/// Trapezoidal sensitivity profile of FWHM `t` (plateau and base as fractions of it) sampled at
+/// `k` points: offsets and weights (sum 1).
+pub fn trapezoid_profile(t: f64, plateau: f64, base: f64, k: usize) -> Vec<(f64, f64)> {
+    let a = 0.5 * plateau * t;
+    let b = 0.5 * base * t;
+    let k = k.max(1);
+    if k == 1 {
+        return vec![(0.0, 1.0)];
+    }
+    let raw: Vec<(f64, f64)> = (0..k)
+        .map(|i| {
+            let d = -b + (i as f64 + 0.5) * 2.0 * b / k as f64;
+            let w = if d.abs() <= a {
+                1.0
+            } else {
+                ((b - d.abs()) / (b - a)).max(0.0)
+            };
+            (d, w)
+        })
+        .collect();
+    let s: f64 = raw.iter().map(|r| r.1).sum();
+    raw.into_iter().map(|(d, w)| (d, w / s)).collect()
 }
 
 /// Where the slices and the reconstruction grid lie.
@@ -374,128 +543,158 @@ fn blur_psf(row: &mut [f64], p: &Protocol) {
     }
 }
 
-/// Simulates the scan of `phantom` and reconstructs the slab in Hounsfield units.
-pub fn scan(phantom: &Phantom, p: &Protocol, plan: &SlabPlan, seed: u64) -> Result<HuVolume> {
-    let phys = Physics::shared()?;
-    let n_ch = p.channels;
-    let alpha = p.fan_angle_step();
-    let dist = p.source_isocentre_mm;
-    let centre = 0.5 * (n_ch as f64 - 1.0) - p.channel_offset;
-    let gamma = |c: f64| (c - centre) * alpha;
-    let filter = FanFilter::new(n_ch, alpha, p.kernel).ok_or_else(|| SimError::InvalidCase {
-        case: format!("seed {seed}"),
-        why: "filter size".into(),
-    })?;
-    let (e1, e2, nrm) = slice_axes(p.tilt_deg);
-    let profile = p.sub_slice_profile();
-    let a_n = p.aperture_samples.max(1);
-    let views: Vec<(f64, f64)> = (0..p.views)
-        .map(|v| (std::f64::consts::TAU * v as f64 / p.views as f64).sin_cos())
-        .collect();
-    let mut hu = vec![0f32; plan.nx * plan.ny * plan.slices];
-    let detail_margin = 2.0 * p.iso_channel_mm();
-    for j in 0..plan.slices {
-        let oz = plan.z0 + j as f64 * p.table_step_mm();
-        let q: Vec<Vec<f64>> = views
-            .par_iter()
+struct Rig<'a> {
+    phantom: &'a Phantom,
+    phys: &'a Physics,
+    p: &'a Protocol,
+    n_ch: usize,
+    alpha: f64,
+    dist: f64,
+    centre: f64,
+    e1: V3,
+    e2: V3,
+    a_n: usize,
+    detail_margin: f64,
+    need_background: bool,
+}
+
+struct Rays {
+    inten: Vec<f64>,
+    background: Vec<f64>,
+    metal: Vec<bool>,
+}
+
+impl Rays {
+    fn new(n: usize) -> Self {
+        Self {
+            inten: vec![0.0; n],
+            background: vec![0.0; n],
+            metal: vec![false; n],
+        }
+    }
+}
+
+impl Rig<'_> {
+    fn gamma(&self, c: f64) -> f64 {
+        (c - self.centre) * self.alpha
+    }
+
+    fn source(&self, o: V3, sb: f64, cb: f64) -> V3 {
+        let (e1, e2, dist) = (self.e1, self.e2, self.dist);
+        [
+            o[0] + dist * (cb * e1[0] + sb * e2[0]),
+            o[1] + dist * (cb * e1[1] + sb * e2[1]),
+            o[2] + dist * (cb * e1[2] + sb * e2[2]),
+        ]
+    }
+
+    /// Unit directions of the channel centres and of the aperture samples of one view.
+    fn view_dirs(&self, sb: f64, cb: f64) -> (Vec<V3>, Vec<V3>) {
+        let (e1, e2) = (self.e1, self.e2);
+        let dir = |g: f64| {
+            let (sg, cg) = g.sin_cos();
+            let (dc, ds) = (-(cb * cg - sb * sg), -(sb * cg + cb * sg));
+            [
+                dc * e1[0] + ds * e2[0],
+                dc * e1[1] + ds * e2[1],
+                dc * e1[2] + ds * e2[2],
+            ]
+        };
+        let a_n = self.a_n;
+        let centre_dirs: Vec<V3> = (0..self.n_ch).map(|c| dir(self.gamma(c as f64))).collect();
+        let sub_dirs: Vec<V3> = if a_n > 1 {
+            (0..self.n_ch * a_n)
+                .map(|i| {
+                    dir(self.gamma((i / a_n) as f64 + ((i % a_n) as f64 + 0.5) / a_n as f64 - 0.5))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (centre_dirs, sub_dirs)
+    }
+
+    /// Adds the transmitted intensity of every channel from source `src`, weighted by `w`.
+    fn accumulate(&self, src: V3, centre_dirs: &[V3], sub_dirs: &[V3], w: f64, rays: &mut Rays) {
+        let (phantom, phys, a_n) = (self.phantom, self.phys, self.a_n);
+        for (c, ((out, bg), hit)) in rays
+            .inten
+            .iter_mut()
+            .zip(rays.background.iter_mut())
+            .zip(rays.metal.iter_mut())
             .enumerate()
-            .map(|(v, &(sb, cb))| {
-                let dir = |g: f64| {
-                    let (sg, cg) = g.sin_cos();
-                    let (dc, ds) = (-(cb * cg - sb * sg), -(sb * cg + cb * sg));
-                    [
-                        dc * e1[0] + ds * e2[0],
-                        dc * e1[1] + ds * e2[1],
-                        dc * e1[2] + ds * e2[2],
-                    ]
-                };
-                let centre_dirs: Vec<V3> = (0..n_ch).map(|c| dir(gamma(c as f64))).collect();
-                let sub_dirs: Vec<V3> = if a_n > 1 {
-                    (0..n_ch * a_n)
-                        .map(|i| {
-                            dir(gamma(
-                                (i / a_n) as f64 + ((i % a_n) as f64 + 0.5) / a_n as f64 - 0.5,
-                            ))
-                        })
-                        .collect()
+        {
+            let (paths, detailed) = phantom.trace(src, centre_dirs[c], self.detail_margin);
+            *hit |= paths.ptir > 0.0;
+            let t = if a_n > 1 && detailed {
+                sub_dirs[c * a_n..(c + 1) * a_n]
+                    .iter()
+                    .map(|d| {
+                        let sub = phantom.paths(src, *d);
+                        *hit |= sub.ptir > 0.0;
+                        phys.transmission(&sub)
+                    })
+                    .sum::<f64>()
+                    / a_n as f64
+            } else {
+                phys.transmission(&paths)
+            };
+            if self.need_background {
+                *bg += w * if paths.ptir == 0.0 && !(a_n > 1 && detailed) {
+                    t
                 } else {
-                    Vec::new()
+                    phys.transmission(&Paths { ptir: 0.0, ..paths })
                 };
-                let mut inten = vec![0.0; n_ch];
-                let mut background = vec![0.0; n_ch];
-                let mut metal = vec![false; n_ch];
-                let need_background = p.scatter_residual > 0.0 || p.metal_excess_cap > 0.0;
-                for &(off, w) in &profile {
-                    let o = [nrm[0] * off, nrm[1] * off, oz + nrm[2] * off];
-                    let src = [
-                        o[0] + dist * (cb * e1[0] + sb * e2[0]),
-                        o[1] + dist * (cb * e1[1] + sb * e2[1]),
-                        o[2] + dist * (cb * e1[2] + sb * e2[2]),
-                    ];
-                    for (c, ((out, bg), hit)) in inten
-                        .iter_mut()
-                        .zip(background.iter_mut())
-                        .zip(metal.iter_mut())
-                        .enumerate()
-                    {
-                        let (paths, detailed) = phantom.trace(src, centre_dirs[c], detail_margin);
-                        *hit |= paths.ptir > 0.0;
-                        let t = if a_n > 1 && detailed {
-                            sub_dirs[c * a_n..(c + 1) * a_n]
-                                .iter()
-                                .map(|d| {
-                                    let sub = phantom.paths(src, *d);
-                                    *hit |= sub.ptir > 0.0;
-                                    phys.transmission(&sub)
-                                })
-                                .sum::<f64>()
-                                / a_n as f64
-                        } else {
-                            phys.transmission(&paths)
-                        };
-                        if need_background {
-                            *bg += w * if paths.ptir == 0.0 && !(a_n > 1 && detailed) {
-                                t
-                            } else {
-                                phys.transmission(&Paths { ptir: 0.0, ..paths })
-                            };
-                        }
-                        *out += w * t;
+            }
+            *out += w * t;
+        }
+    }
+
+    /// Scatter, Poisson counts, logarithm, water precorrection and metal cap of one projection,
+    /// then the detector blur and the fan-beam weight `D cos γ`.
+    fn lines(&self, rays: &Rays, i0: Option<f64>, rng: &mut ChaCha8) -> Vec<f64> {
+        let (p, phys) = (self.p, self.phys);
+        let mut lines: Vec<f64> = rays
+            .inten
+            .iter()
+            .zip(&rays.background)
+            .zip(&rays.metal)
+            .map(|((&i, &b), &hit)| {
+                let i = (i + p.scatter_residual * b) / (1.0 + p.scatter_residual);
+                let line = match i0 {
+                    Some(i0) => -(rng.poisson(i0 * i).max(p.count_floor) / i0).ln(),
+                    None => -i.max(1e-300).ln(),
+                };
+                let line = phys.water_precorrect(line);
+                let cap = p.metal_excess_cap;
+                if cap > 0.0 && hit {
+                    let base = phys.water_precorrect(-b.max(1e-300).ln());
+                    let excess = line - base;
+                    if excess > 0.0 {
+                        return base + cap * (excess / cap).tanh();
                     }
                 }
-                let mut rng = ChaCha8::new(seed, 1 + (j * p.views + v) as u64);
-                let mut lines: Vec<f64> = inten
-                    .iter()
-                    .zip(&background)
-                    .zip(&metal)
-                    .map(|((&i, &b), &hit)| {
-                        let i = (i + p.scatter_residual * b) / (1.0 + p.scatter_residual);
-                        let line = match p.i0 {
-                            Some(i0) => -(rng.poisson(i0 * i).max(p.count_floor) / i0).ln(),
-                            None => -i.max(1e-300).ln(),
-                        };
-                        let line = phys.water_precorrect(line);
-                        let cap = p.metal_excess_cap;
-                        if cap > 0.0 && hit {
-                            let base = phys.water_precorrect(-b.max(1e-300).ln());
-                            let excess = line - base;
-                            if excess > 0.0 {
-                                return base + cap * (excess / cap).tanh();
-                            }
-                        }
-                        line
-                    })
-                    .collect();
-                blur_psf(&mut lines, p);
-                for (c, l) in lines.iter_mut().enumerate() {
-                    *l *= dist * gamma(c as f64).cos();
-                }
-                filter.apply(&lines)
+                line
             })
             .collect();
+        blur_psf(&mut lines, p);
+        for (c, l) in lines.iter_mut().enumerate() {
+            *l *= self.dist * self.gamma(c as f64).cos();
+        }
+        lines
+    }
+
+    fn backproject(
+        &self,
+        q: &[Vec<f64>],
+        views: &[(f64, f64)],
+        plan: &SlabPlan,
+        slice: &mut [f32],
+    ) {
+        let (p, dist, alpha, centre, n_ch) =
+            (self.p, self.dist, self.alpha, self.centre, self.n_ch);
         let dbeta = std::f64::consts::TAU / p.views as f64;
-        let mu_ref = phys.mu_ref;
-        let slice = &mut hu[j * plan.nx * plan.ny..(j + 1) * plan.nx * plan.ny];
+        let mu_ref = self.phys.mu_ref;
         slice
             .par_chunks_mut(plan.nx)
             .enumerate()
@@ -521,6 +720,40 @@ pub fn scan(phantom: &Phantom, p: &Protocol, plan: &SlabPlan, seed: u64) -> Resu
                 }
             });
     }
+}
+
+/// Simulates the scan of `phantom` and reconstructs the slab in Hounsfield units: axial
+/// (one fan-beam rotation per slice) by default, helical when `Protocol::helical` is set.
+pub fn scan(phantom: &Phantom, p: &Protocol, plan: &SlabPlan, seed: u64) -> Result<HuVolume> {
+    let phys = Physics::shared()?;
+    let n_ch = p.channels;
+    let alpha = p.fan_angle_step();
+    let filter = FanFilter::new(n_ch, alpha, p.kernel).ok_or_else(|| SimError::InvalidCase {
+        case: format!("seed {seed}"),
+        why: "filter size".into(),
+    })?;
+    let (e1, e2, nrm) = slice_axes(p.tilt_deg);
+    let rig = Rig {
+        phantom,
+        phys,
+        p,
+        n_ch,
+        alpha,
+        dist: p.source_isocentre_mm,
+        centre: 0.5 * (n_ch as f64 - 1.0) - p.channel_offset,
+        e1,
+        e2,
+        a_n: p.aperture_samples.max(1),
+        detail_margin: 2.0 * p.iso_channel_mm(),
+        need_background: p.scatter_residual > 0.0 || p.metal_excess_cap > 0.0,
+    };
+    let views: Vec<(f64, f64)> = (0..p.views)
+        .map(|v| (std::f64::consts::TAU * v as f64 / p.views as f64).sin_cos())
+        .collect();
+    let hu = match &p.helical {
+        Some(h) => scan_helical(&rig, h, plan, seed, &filter, &views)?,
+        None => scan_axial(&rig, nrm, plan, seed, &filter, &views),
+    };
     Ok(HuVolume {
         nx: plan.nx,
         ny: plan.ny,
@@ -528,6 +761,373 @@ pub fn scan(phantom: &Phantom, p: &Protocol, plan: &SlabPlan, seed: u64) -> Resu
         hu,
         affine: affine(p, plan),
     })
+}
+
+fn scan_axial(
+    rig: &Rig,
+    nrm: V3,
+    plan: &SlabPlan,
+    seed: u64,
+    filter: &FanFilter,
+    views: &[(f64, f64)],
+) -> Vec<f32> {
+    let p = rig.p;
+    let profile = p.sub_slice_profile();
+    let mut hu = vec![0f32; plan.nx * plan.ny * plan.slices];
+    for j in 0..plan.slices {
+        let oz = plan.z0 + j as f64 * p.table_step_mm();
+        let q: Vec<Vec<f64>> = views
+            .par_iter()
+            .enumerate()
+            .map(|(v, &(sb, cb))| {
+                let (centre_dirs, sub_dirs) = rig.view_dirs(sb, cb);
+                let mut rays = Rays::new(rig.n_ch);
+                for &(off, w) in &profile {
+                    let o = [nrm[0] * off, nrm[1] * off, oz + nrm[2] * off];
+                    rig.accumulate(rig.source(o, sb, cb), &centre_dirs, &sub_dirs, w, &mut rays);
+                }
+                let mut rng = ChaCha8::new(seed, 1 + (j * p.views + v) as u64);
+                filter.apply(&rig.lines(&rays, p.i0, &mut rng))
+            })
+            .collect();
+        let slice = &mut hu[j * plan.nx * plan.ny..(j + 1) * plan.nx * plan.ny];
+        rig.backproject(&q, views, plan, slice);
+    }
+    hu
+}
+
+const HELIX_STREAM: u64 = 1 << 40;
+const HELIX_PHASE_STREAM: u64 = (1 << 40) - 1;
+/// Upper bound on the stored helical projections (bytes).
+pub const MAX_HELIX_BYTES: usize = 3 << 30;
+
+/// The measured helical rows: global view `g` (source angle `2π g / views`, table position
+/// `z_ref + g · feed / views`) holds the rows `lo..hi` whose centres lie in the band of z
+/// the reconstruction needs.
+struct Helix<'a> {
+    h: &'a Helical,
+    n_ch: usize,
+    views: usize,
+    z_ref: f64,
+    dz_view: f64,
+    g_lo: i64,
+    index: Vec<(usize, usize, usize)>,
+    data: Vec<f32>,
+    centre: f64,
+    /// How far beyond the nearest row a bracketing sample may lie (mm).
+    reach: f64,
+    /// Fractional view shift of the complementary ray per channel (180LI).
+    comp_shift: Vec<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    z: f64,
+    g: i64,
+    frac: f64,
+    r: usize,
+    comp: bool,
+}
+
+impl Helix<'_> {
+    fn rows(&self, g: i64) -> Option<(usize, usize, usize)> {
+        let i = g.checked_sub(self.g_lo)?;
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| self.index.get(i).copied())
+    }
+
+    fn row(&self, g: i64, r: usize) -> Option<&[f32]> {
+        let (lo, hi, off) = self.rows(g)?;
+        if r < lo || r >= hi {
+            return None;
+        }
+        let s = (off + r - lo) * self.n_ch;
+        self.data.get(s..s + self.n_ch)
+    }
+
+    /// Rows available at fractional view `g + frac` (both neighbours when `frac > 0`).
+    fn available(&self, g: i64, frac: f64) -> Option<(usize, usize)> {
+        let (lo, hi, _) = self.rows(g)?;
+        if frac > 0.0 {
+            let (lo2, hi2, _) = self.rows(g + 1)?;
+            Some((lo.max(lo2), hi.min(hi2)))
+        } else {
+            Some((lo, hi))
+        }
+    }
+
+    /// Nearest measured samples below and above `t` among the rays at fractional view
+    /// `gf + m · views` (all rotations m).
+    fn bracket(&self, gf: f64, t: f64, comp: bool) -> (Option<Sample>, Option<Sample>) {
+        let h = self.h;
+        let w = h.row_mm;
+        let feed = h.feed_mm();
+        let off0 = h.offset(0.0);
+        let span = h.rows as f64 * w;
+        let base = self.z_ref + gf * self.dz_view;
+        let m_lo = ((t - base - off0 - span - self.reach) / feed).floor() as i64;
+        let m_hi = ((t - base - off0 + self.reach) / feed).ceil() as i64;
+        let (mut below, mut above): (Option<Sample>, Option<Sample>) = (None, None);
+        for m in m_lo..=m_hi {
+            let gm = gf + (m * self.views as i64) as f64;
+            let g = gm.floor();
+            let frac = gm - g;
+            let g = g as i64;
+            let Some((lo, hi)) = self.available(g, frac) else {
+                continue;
+            };
+            if hi <= lo {
+                continue;
+            }
+            let zs = self.z_ref + gm * self.dz_view;
+            let rf = (t - zs - off0) / w;
+            let fl = rf.floor();
+            if fl >= lo as f64 {
+                let r = (fl as usize).min(hi - 1);
+                let z = zs + h.offset(r as f64);
+                if below.is_none_or(|b| z > b.z) {
+                    below = Some(Sample {
+                        z,
+                        g,
+                        frac,
+                        r,
+                        comp,
+                    });
+                }
+            }
+            let ce = rf.ceil();
+            if ce <= (hi - 1) as f64 {
+                let r = (ce.max(lo as f64)) as usize;
+                let z = zs + h.offset(r as f64);
+                if above.is_none_or(|a| z < a.z) {
+                    above = Some(Sample {
+                        z,
+                        g,
+                        frac,
+                        r,
+                        comp,
+                    });
+                }
+            }
+        }
+        (below, above)
+    }
+
+    /// Value of a sample at the (possibly fractional) channel `c`.
+    fn value(&self, s: Sample, c: f64) -> Option<f64> {
+        let at = |g: i64| -> Option<f64> {
+            let row = self.row(g, s.r)?;
+            let c = c.clamp(0.0, (self.n_ch - 1) as f64);
+            let c0 = c.floor() as usize;
+            let fc = c - c0 as f64;
+            let c1 = (c0 + 1).min(self.n_ch - 1);
+            Some((1.0 - fc) * f64::from(row[c0]) + fc * f64::from(row[c1]))
+        };
+        if s.frac > 0.0 {
+            Some((1.0 - s.frac) * at(s.g)? + s.frac * at(s.g + 1)?)
+        } else {
+            at(s.g)
+        }
+    }
+
+    fn mix(&self, b: Option<Sample>, a: Option<Sample>, t: f64) -> Option<[(Sample, f64); 2]> {
+        match (b, a) {
+            (Some(b), Some(a)) => {
+                let lam = if a.z > b.z {
+                    (t - b.z) / (a.z - b.z)
+                } else {
+                    0.0
+                };
+                Some([(b, 1.0 - lam), (a, lam)])
+            }
+            (Some(s), None) | (None, Some(s)) => {
+                ((s.z - t).abs() <= self.reach).then_some([(s, 1.0), (s, 0.0)])
+            }
+            (None, None) => None,
+        }
+    }
+
+    fn closer(x: Option<Sample>, y: Option<Sample>, below: bool) -> Option<Sample> {
+        match (x, y) {
+            (Some(x), Some(y)) => Some(if (x.z > y.z) == below { x } else { y }),
+            (x, None) => x,
+            (None, y) => y,
+        }
+    }
+
+    /// Interpolated projection of view angle `v` at the targets `(z, weight)`.
+    fn projection(&self, v: usize, targets: &[(f64, f64)]) -> Option<Vec<f64>> {
+        let mut row = vec![0.0; self.n_ch];
+        for &(t, wt) in targets {
+            let (db, da) = self.bracket(v as f64, t, false);
+            match self.h.interpolation {
+                HelicalInterpolation::Li360 => {
+                    let pair = self.mix(db, da, t)?;
+                    for (s, lam) in pair {
+                        if lam == 0.0 {
+                            continue;
+                        }
+                        let data = self.row(s.g, s.r)?;
+                        for (out, d) in row.iter_mut().zip(data) {
+                            *out += wt * lam * f64::from(*d);
+                        }
+                    }
+                }
+                HelicalInterpolation::Li180 => {
+                    for (c, out) in row.iter_mut().enumerate() {
+                        let (cb, ca) = self.bracket(v as f64 + self.comp_shift[c], t, true);
+                        let b = Self::closer(db, cb, true);
+                        let a = Self::closer(da, ca, false);
+                        let pair = self.mix(b, a, t)?;
+                        for (s, lam) in pair {
+                            if lam == 0.0 {
+                                continue;
+                            }
+                            let ch = if s.comp {
+                                2.0 * self.centre - c as f64
+                            } else {
+                                c as f64
+                            };
+                            *out += wt * lam * self.value(s, ch)?;
+                        }
+                    }
+                }
+            }
+        }
+        Some(row)
+    }
+}
+
+fn scan_helical(
+    rig: &Rig,
+    h: &Helical,
+    plan: &SlabPlan,
+    seed: u64,
+    filter: &FanFilter,
+    views: &[(f64, f64)],
+) -> Result<Vec<f32>> {
+    let p = rig.p;
+    let (nv, n_ch) = (p.views, rig.n_ch);
+    let feed = h.feed_mm();
+    let dz_view = feed / nv as f64;
+    let fan_half = 0.5 * n_ch as f64 * rig.alpha;
+    let ext = h.band_margin_mm(fan_half);
+    let z_last = plan.z0 + plan.slices.saturating_sub(1) as f64 * p.spacing_mm;
+    let band = (plan.z0 - ext, z_last + ext);
+    let z_ref = plan.z0 + feed * ChaCha8::new(seed, HELIX_PHASE_STREAM).uniform();
+    let (off0, off_last) = (h.offset(0.0), h.offset(h.rows as f64 - 1.0));
+    let g_lo = ((band.0 - off_last - z_ref) / dz_view).floor() as i64;
+    let g_hi = ((band.1 - off0 - z_ref) / dz_view).ceil() as i64;
+    let mut index = Vec::new();
+    let mut total = 0usize;
+    for g in g_lo..=g_hi {
+        let zs = z_ref + g as f64 * dz_view;
+        let lo = ((band.0 - zs - off0) / h.row_mm)
+            .ceil()
+            .clamp(0.0, h.rows as f64) as usize;
+        let hi =
+            (((band.1 - zs - off0) / h.row_mm).floor() + 1.0).clamp(0.0, h.rows as f64) as usize;
+        let hi = hi.max(lo);
+        index.push((lo, hi, total));
+        total += hi - lo;
+    }
+    if total.saturating_mul(n_ch).saturating_mul(4) > MAX_HELIX_BYTES {
+        return Err(SimError::InvalidCase {
+            case: format!("seed {seed}"),
+            why: format!(
+                "helical projections need {total} rows of {n_ch} channels, above the memory limit"
+            ),
+        });
+    }
+    let mut data = vec![0f32; total * n_ch];
+    let mut chunks: Vec<&mut [f32]> = Vec::with_capacity(index.len());
+    let mut rest: &mut [f32] = &mut data;
+    for &(lo, hi, _) in &index {
+        let (a, b) = std::mem::take(&mut rest).split_at_mut((hi - lo) * n_ch);
+        chunks.push(a);
+        rest = b;
+    }
+    let profile = trapezoid_profile(h.row_mm, p.profile_plateau, p.profile_base, h.sub_rows);
+    let i0 = p.i0.map(|i| i * h.row_mm / p.slice_thickness_mm);
+    chunks
+        .into_par_iter()
+        .zip(index.par_iter())
+        .enumerate()
+        .for_each(|(i, (chunk, &(lo, hi, _)))| {
+            let g = g_lo + i as i64;
+            let (sb, cb) = views[g.rem_euclid(nv as i64) as usize];
+            let zs = z_ref + g as f64 * dz_view;
+            let (centre_dirs, sub_dirs) = rig.view_dirs(sb, cb);
+            for r in lo..hi {
+                let mut rays = Rays::new(n_ch);
+                for &(d, w) in &profile {
+                    let off = h.offset(r as f64) + d;
+                    if h.cone {
+                        let slope = off / rig.dist;
+                        let tilt = |v: &V3| unit([v[0], v[1], v[2] + slope]);
+                        let cd: Vec<V3> = centre_dirs.iter().map(tilt).collect();
+                        let sd: Vec<V3> = sub_dirs.iter().map(tilt).collect();
+                        rig.accumulate(rig.source([0.0, 0.0, zs], sb, cb), &cd, &sd, w, &mut rays);
+                    } else {
+                        let src = rig.source([0.0, 0.0, zs + off], sb, cb);
+                        rig.accumulate(src, &centre_dirs, &sub_dirs, w, &mut rays);
+                    }
+                }
+                let stream = HELIX_STREAM + (i * h.rows + r) as u64;
+                let mut rng = ChaCha8::new(seed, stream);
+                let lines = rig.lines(&rays, i0, &mut rng);
+                let s = (r - lo) * n_ch;
+                for (o, l) in chunk[s..s + n_ch].iter_mut().zip(&lines) {
+                    *o = *l as f32;
+                }
+            }
+        });
+    let dbeta = std::f64::consts::TAU / nv as f64;
+    let helix = Helix {
+        h,
+        n_ch,
+        views: nv,
+        z_ref,
+        dz_view,
+        g_lo,
+        index,
+        data,
+        centre: rig.centre,
+        reach: h.max_gap_mm(fan_half) + h.row_mm,
+        comp_shift: (0..n_ch)
+            .map(|c| 0.5 * nv as f64 + 2.0 * rig.gamma(c as f64) / dbeta)
+            .collect(),
+    };
+    let zf = h.z_filter_mm.max(0.0);
+    let n_zf = if zf > 0.0 {
+        ((zf / (0.25 * h.row_mm)).ceil() as usize).max(1)
+    } else {
+        1
+    };
+    let mut hu = vec![0f32; plan.nx * plan.ny * plan.slices];
+    for k in 0..plan.slices {
+        let zk = plan.z0 + k as f64 * p.spacing_mm;
+        let targets: Vec<(f64, f64)> = (0..n_zf)
+            .map(|j| {
+                (
+                    zk - 0.5 * zf + (j as f64 + 0.5) * zf / n_zf as f64,
+                    1.0 / n_zf as f64,
+                )
+            })
+            .collect();
+        let q: Option<Vec<Vec<f64>>> = (0..nv)
+            .into_par_iter()
+            .map(|v| helix.projection(v, &targets).map(|row| filter.apply(&row)))
+            .collect();
+        let q = q.ok_or_else(|| SimError::InvalidCase {
+            case: format!("seed {seed}"),
+            why: format!("helical data do not cover slice {k}"),
+        })?;
+        let slice = &mut hu[k * plan.nx * plan.ny..(k + 1) * plan.nx * plan.ny];
+        rig.backproject(&q, views, plan, slice);
+    }
+    Ok(hu)
 }
 
 /// Top of the stored scale (HU).

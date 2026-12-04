@@ -29,7 +29,7 @@ pub enum SimError {
     InvalidCase { case: String, why: String },
     #[error("unknown lead model \"{0}\"")]
     UnknownModel(String),
-    #[error("unknown set \"{0}\" (quick, full or null)")]
+    #[error("unknown set \"{0}\" (quick, full, null or helical)")]
     UnknownSet(String),
     #[error("detector run for case {case} failed: {why}")]
     Detector { case: String, why: String },

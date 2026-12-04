@@ -22,4 +22,4 @@ pub mod vec3;
 pub use case::{simulate_case, CaseOutput, CaseSpec, Truth};
 pub use error::{Result, SimError};
 pub use geometry::LeadModel;
-pub use scanner::Protocol;
+pub use scanner::{Helical, HelicalInterpolation, Protocol};

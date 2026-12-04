@@ -240,13 +240,16 @@ fn slice_profile(p: &Protocol, thickness: f64) -> Result<Check> {
         }],
         leads: Vec::new(),
     };
-    let q = Protocol {
+    let mut q = Protocol {
         slice_thickness_mm: thickness,
         spacing_mm: thickness,
         pixel_mm: 0.2,
         i0: None,
         ..p.clone()
     };
+    if let Some(h) = q.helical.as_mut() {
+        h.z_filter_mm = thickness;
+    }
     let pl = plan(&q, [0.0, 0.0], [24.0, 12.0]);
     let v = scan(&ph, &q, &pl, 103)?;
     let xs: Vec<f64> = (0..pl.nx)
@@ -267,6 +270,16 @@ fn slice_profile(p: &Protocol, thickness: f64) -> Result<Check> {
             .map(|(_, y)| *y),
     );
     let m = fwhm(&xs, &ys, base) * beta.tan();
+    if q.helical.is_some() {
+        return Ok(check(
+            &format!("slice profile FWHM, tilted plate, {thickness} mm nominal"),
+            m,
+            thickness,
+            "0.9-1.5 × thickness".into(),
+            "mm",
+            Some((0.9 * thickness..=1.5 * thickness).contains(&m)),
+        ));
+    }
     let target = q.profile_fwhm_mm();
     Ok(check(
         &format!("slice profile FWHM, tilted plate, {thickness} mm nominal"),
@@ -450,6 +463,20 @@ pub fn run(p: &Protocol) -> Result<Report> {
         checks.push(bone_edge(p, k)?);
     }
     checks.extend(blooming(p)?);
+    Ok(Report {
+        protocol: p.clone(),
+        checks,
+    })
+}
+
+/// The checks of a helical protocol (specs/20 §15 *Helical acquisition*): water, and the slice
+/// profile with a z-filter of the slice thickness, whose FWHM lies between 0.9 and 1.5 times the
+/// thickness (the rectangle widens the profile of the rows and the interpolation).
+pub fn run_helical(p: &Protocol) -> Result<Report> {
+    let mut checks = vec![water(p)?];
+    for t in [1.0, 2.0] {
+        checks.push(slice_profile(p, t)?);
+    }
     Ok(Report {
         protocol: p.clone(),
         checks,
