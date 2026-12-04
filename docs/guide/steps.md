@@ -65,9 +65,14 @@ overlaps the template, and otherwise stops with `E_SCRF_mask`; `dbsloc run --pla
 or the error. With `DBSLOC_ANTS_SCRF` unset an approved normalization is kept as it is; with `1`
 or `0` it is redone when it was made otherwise, or with another mask.
 
-For testing, the environment variable `DBSLOC_SYN_PRESET=leaddbs` runs the whole-brain SyN stage
+By default the whole-brain SyN stage uses the program's own schedule with the step sizes of
+Lead-DBS's preset (`leaddbs_transform`); on the Lead-Tutor cohort this lowered the mean error from
+1.151 mm to 1.041 mm and adds about 0.4 to 1.2 s per subject on a laptop integrated GPU.
+`DBSLOC_SYN_PRESET=ours` restores the previous step sizes. The template space bridge and the
+registration of the group flip keep the program's own settings. The environment variable
+`DBSLOC_SYN_PRESET=leaddbs` runs the whole-brain SyN stage
 with the settings of Lead-DBS's preset *Effective: Low Variance, Default* (its step sizes and its
-schedule, kept in millimetres) instead of the program's own (`ours`, the default); the similarity
+schedule, kept in millimetres) instead of the program's own (`ours`); the similarity
 measure and the rigid and affine stages stay the program's. As with the refine, an approved
 normalization is redone only when the variable is set and the approved one was made with a different
 preset. `leaddbs_schedule` takes only the schedule (iterations, shrink factors, smoothing) of that

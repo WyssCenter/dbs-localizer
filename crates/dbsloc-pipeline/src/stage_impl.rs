@@ -2678,6 +2678,27 @@ fn syn_preset_approved_match(record: Option<&Value>, opts: &RunOptions) -> Resul
     Ok(())
 }
 
+/// A note for the run log when `syn_preset` is unset, an approved normalization is kept and its
+/// record names another preset than the effective one (a cohort of mixed presets,
+/// `specs/04` §5.2b step 5); `None` when the run asks for a preset or the two agree.
+pub fn approved_syn_preset_note(sub: &Subject, opts: &RunOptions) -> Option<String> {
+    if opts.syn_preset.is_some() {
+        return None;
+    }
+    let record = read_norm_channels(sub)?;
+    let had = record
+        .get("syn_preset")
+        .and_then(Value::as_str)
+        .unwrap_or(crate::options::SynPreset::Ours.as_str());
+    let now = opts.syn_preset_effective().as_str();
+    (had != now).then(|| {
+        format!(
+            "the approved normalization was made with the SyN preset {had} (syn_preset), new runs use {now}; \
+             set DBSLOC_SYN_PRESET={now} to redo it"
+        )
+    })
+}
+
 /// The linear check part of [`approved_outputs_match`] (`specs/04` §5.2c): nothing when the run
 /// does not ask (`linear_check_mask` unset); otherwise the record's `linear_check_mask` must
 /// match, a missing record or key counting as off.
@@ -5238,7 +5259,8 @@ mod tests {
 
     #[test]
     fn multispectral_normalize_coregisters_t2_then_runs_two_channel_syn() {
-        let case = norm_case("ms", true, true);
+        let mut case = norm_case("ms", true, true);
+        case.opts.syn_preset = Some(crate::options::SynPreset::Ours);
         let (res, calls) = run_fake(&case, false);
         res.unwrap();
         let sub = &case.sub;
@@ -5361,7 +5383,8 @@ mod tests {
 
     #[test]
     fn without_t2_normalize_is_unchanged_t1_only_and_says_why() {
-        let case = norm_case("t1only", false, false);
+        let mut case = norm_case("t1only", false, false);
+        case.opts.syn_preset = Some(crate::options::SynPreset::Ours);
         let (res, calls) = run_fake(&case, false);
         let space = crate::template_catalog::infer_space(&case.t1_tpl);
         let norm_pfx = norm_work_prefix(&case.sub);
@@ -5745,7 +5768,8 @@ mod tests {
 
     #[test]
     fn ants_scrf_on_ants_adds_the_masked_syn_stage_and_records_the_mask() {
-        let (case, mask, _root) = scrf_case("scrf_ants", true, nii);
+        let (mut case, mask, _root) = scrf_case("scrf_ants", true, nii);
+        case.opts.syn_preset = Some(crate::options::SynPreset::Ours);
         let (res, calls) = run_fake(&case, false);
         res.unwrap();
         let sub = &case.sub;
@@ -6374,6 +6398,15 @@ mod tests {
         case.opts.syn_preset = None;
         let (res, calls) = run_fake(&case, false);
         res.unwrap();
+        assert!(calls.last().unwrap().iter().any(|a| a == "SyN[0.3,4,3]"));
+        assert!(!calls.last().unwrap().iter().any(|a| a == "SyN[0.1,3,0]"));
+        assert_eq!(
+            read_norm_channels(sub).unwrap()["syn_preset"],
+            json!("leaddbs_transform")
+        );
+        case.opts.syn_preset = Some(SynPreset::Ours);
+        let (res, calls) = run_fake(&case, false);
+        res.unwrap();
         assert!(calls.last().unwrap().iter().any(|a| a == "SyN[0.1,3,0]"));
         assert_eq!(
             read_norm_channels(sub).unwrap()["syn_preset"],
@@ -6423,6 +6456,39 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&case.root);
         }
+    }
+
+    #[test]
+    fn an_unset_preset_hands_the_native_engine_leaddbs_transform_and_notes_a_mixed_cohort() {
+        use crate::ants_argv::SynSchedule;
+        use crate::options::SynPreset;
+        let mut case = norm_case_with("syn_default_native", false, false, blob);
+        case.opts.syn_preset = None;
+        let voxel = crate::norm_grid::registration_voxel_mm(
+            crate::norm_grid::resolve(&case.opts, 1, None, None).mm,
+            &case.t1_tpl,
+        );
+        let engine = crate::reg_backend::RecordingEngine::default();
+        let recipes = engine.recipes.clone();
+        let tools = native_tools(Box::new(engine));
+        let mut exec = never_exec;
+        normalize_with(&case.sub, &case.opts, &tools, &mut exec, None).unwrap();
+        let recipes = recipes.lock().unwrap().clone();
+        assert_eq!(
+            recipes,
+            vec![SynSchedule::new(SynPreset::LeaddbsTransform, voxel).main(1)]
+        );
+        assert_eq!(recipes[0].gradient_step, 0.3);
+        assert_eq!(read_record(&case)["syn_preset"], json!("leaddbs_transform"));
+        assert_eq!(approved_syn_preset_note(&case.sub, &case.opts), None);
+        strip_record_keys(&case, &["syn_preset"]);
+        let note = approved_syn_preset_note(&case.sub, &case.opts).unwrap();
+        assert!(note.contains("made with the SyN preset ours"), "{note}");
+        assert!(note.contains("new runs use leaddbs_transform"), "{note}");
+        let mut asks = case.opts.clone();
+        asks.syn_preset = Some(SynPreset::Ours);
+        assert_eq!(approved_syn_preset_note(&case.sub, &asks), None);
+        let _ = std::fs::remove_dir_all(&case.root);
     }
 
     #[test]
@@ -8121,6 +8187,7 @@ mod tests {
     fn registration_stages_read_the_precoreg_image_once_it_exists() {
         let mut case = norm_case("anchor_switch", false, false);
         add_postop_mr(&mut case, "acq-ax_T1w", nii);
+        case.opts.syn_preset = Some(crate::options::SynPreset::Ours);
         let sub = &case.sub;
         let raw = sub.preop_anchor_raw.clone().unwrap();
         std::fs::create_dir_all(&sub.coreg_dir).unwrap();

@@ -60,8 +60,8 @@ impl VatBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SynPreset {
-    /// `SyN[0.1,3,0]`, `[100x70x50x20,1e-6,10]`, `8x4x2x1`, `3x2x1x0vox` (`specs/04` §5.1).
-    #[default]
+    /// `SyN[0.1,3,0]`, `[100x70x50x20,1e-6,10]`, `8x4x2x1`, `3x2x1x0vox` (`specs/04` §5.1); the
+    /// default before 2026-12-04.
     Ours,
     /// Lead-DBS's "Effective: Low Variance, Default" SyN parameters and schedule with our metric.
     Leaddbs,
@@ -69,7 +69,8 @@ pub enum SynPreset {
     /// `SyN[0.1,3,0]`.
     #[serde(rename = "leaddbs_schedule")]
     LeaddbsSchedule,
-    /// Lead-DBS's transform `SyN[0.3,4,3]` with our schedule.
+    /// Lead-DBS's transform `SyN[0.3,4,3]` with our schedule; the default since 2026-12-04.
+    #[default]
     #[serde(rename = "leaddbs_transform")]
     LeaddbsTransform,
 }
@@ -157,7 +158,7 @@ pub struct RunOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ants_scrf: Option<bool>,
     /// Whole-brain SyN preset of the `ants_syn` normalization (`specs/04` §5.2b). `None` (not
-    /// requested) runs [`SynPreset::Ours`] and keeps an approved normalization whatever its record
+    /// requested) runs [`SynPreset::LeaddbsTransform`] (the default) and keeps an approved normalization whatever its record
     /// says; `Some` is compared with the approved record. A developer option: no CLI flag, no GUI
     /// control.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,7 +327,7 @@ impl RunOptions {
         self.linear_check_mask == Some(true)
     }
 
-    /// The whole-brain SyN preset this run uses (`specs/04` §5.2b): the requested one, else ours.
+    /// The whole-brain SyN preset this run uses (`specs/04` §5.2b): the requested one, else the default (`leaddbs_transform`).
     pub fn syn_preset_effective(&self) -> SynPreset {
         self.syn_preset.unwrap_or_default()
     }
@@ -912,7 +913,7 @@ mod tests {
     fn the_syn_preset_is_unrequested_unless_json_or_variable_set_it() {
         let mut o = RunOptions::new("/data", "01");
         assert_eq!(o.syn_preset, None);
-        assert_eq!(o.syn_preset_effective(), SynPreset::Ours);
+        assert_eq!(o.syn_preset_effective(), SynPreset::LeaddbsTransform);
         o.apply_env(&nothing_explicit, &env_of(&[("DBSLOC_SYN_PRESET", "  ")]))
             .unwrap();
         assert_eq!(o.syn_preset, None);
