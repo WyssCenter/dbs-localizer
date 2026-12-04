@@ -2374,6 +2374,7 @@ fn path_json(p: &Path) -> Value {
     json!(absolute(p).to_string_lossy())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn norm_channels_json(
     sub: &Subject,
     moving: &Path,
@@ -2381,6 +2382,7 @@ fn norm_channels_json(
     channels: &NormChannels,
     grid: &ResolvedNormGrid,
     scrf: Option<&ScrfMask>,
+    syn_preset: crate::options::SynPreset,
     reg: Option<&Map<String, Value>>,
 ) -> Value {
     let engine = reg
@@ -2431,6 +2433,7 @@ fn norm_channels_json(
         "template_space".into(),
         json!(crate::template_catalog::infer_space(template)),
     );
+    m.insert("syn_preset".into(), json!(syn_preset.as_str()));
     m.insert("ants_scrf".into(), json!(scrf.is_some()));
     if let Some(scrf) = scrf {
         m.insert("scrf_mask".into(), path_json(&scrf.resolved));
@@ -2520,6 +2523,7 @@ pub fn approved_outputs_match(sub: &Subject, opts: &RunOptions) -> Result<(), St
         }
     }
     scrf_approved_match(record.as_ref(), template, opts)?;
+    syn_preset_approved_match(record.as_ref(), opts)?;
     let Some(rec) = record else {
         return Ok(());
     };
@@ -2643,6 +2647,26 @@ fn scrf_approved_match(
             "the approved outputs were made with another subcortical mask (SHA-256 {have_sha}), this run uses {} (SHA-256 {})",
             plan.masks.coarse.display(),
             plan.sha256
+        ));
+    }
+    Ok(())
+}
+
+/// The SyN preset part of [`approved_outputs_match`] (`specs/04` §5.2b): nothing when the run
+/// does not ask (`syn_preset` unset); otherwise the record's `syn_preset` must match, a missing
+/// record or key counting as `ours`.
+fn syn_preset_approved_match(record: Option<&Value>, opts: &RunOptions) -> Result<(), String> {
+    let Some(want) = opts.syn_preset else {
+        return Ok(());
+    };
+    let had = record
+        .and_then(|r| r.get("syn_preset"))
+        .and_then(Value::as_str)
+        .unwrap_or(crate::options::SynPreset::Ours.as_str());
+    if had != want.as_str() {
+        return Err(format!(
+            "the approved outputs were made with the SyN preset {had} (syn_preset), this run asks for {}",
+            want.as_str()
         ));
     }
     Ok(())
@@ -2973,7 +2997,26 @@ pub(crate) fn normalize_with(
         }
     }
     let scrf_mask = scrf.map(|s| s.used.as_path());
-    let scrf_voxel_mm = crate::norm_grid::registration_voxel_mm(grid.mm, template);
+    let syn = crate::ants_argv::SynSchedule::new(
+        opts.syn_preset_effective(),
+        crate::norm_grid::registration_voxel_mm(grid.mm, template),
+    );
+    if syn.preset != crate::options::SynPreset::Ours {
+        let main = syn.main(1);
+        log(
+            tx,
+            format!(
+                "[normalize] whole-brain SyN preset {} (syn_preset): SyN[{},{},{}], {} levels, shrink {:?}, smoothing {:?} vox",
+                syn.preset.as_str(),
+                main.gradient_step,
+                main.update_field_variance,
+                main.total_field_variance,
+                main.levels(),
+                main.shrink_factors,
+                main.smoothing_sigmas
+            ),
+        );
+    }
 
     std::fs::create_dir_all(&sub.norm_dir)?;
     std::fs::create_dir_all(derivatives::norm_transform_dir(sub))?;
@@ -3080,7 +3123,8 @@ pub(crate) fn normalize_with(
                         .collect::<Vec<_>>(),
                     tmp_prefix: &tmp_prefix,
                     cancel: tools.cancel,
-                    scrf: scrf_mask.map(|m| (m, scrf_voxel_mm)),
+                    scrf: scrf_mask,
+                    syn,
                 },
                 tx,
             )?;
@@ -3091,6 +3135,7 @@ pub(crate) fn normalize_with(
                 &channels,
                 &grid,
                 scrf,
+                syn.preset,
                 Some(&reg_record(&tools.reg, Some(extra))),
             );
             stage_norm_affines(&staged, &transforms, &linear, &mut rec)?;
@@ -3166,7 +3211,8 @@ pub(crate) fn normalize_with(
             &reg_moving,
             &reg_template,
             reg_t2.as_ref().map(|(m2, t2)| (m2.as_path(), t2.as_path())),
-            scrf_mask.map(|m| (m, scrf_voxel_mm)),
+            scrf_mask,
+            syn,
             &tmp_prefix,
             &opts.ants_extra,
         );
@@ -3195,6 +3241,7 @@ pub(crate) fn normalize_with(
             &channels,
             &grid,
             scrf,
+            syn.preset,
             Some(&reg_record(&tools.reg, None)),
         );
         stage_norm_affines(&staged, &transforms, &linear, &mut rec)?;
@@ -5067,7 +5114,7 @@ mod tests {
                 std::fs::copy(&image, arg_after(argv, "-o")).unwrap();
                 return Ok(());
             }
-            let syn = argv.iter().any(|a| a == "SyN[0.1,3,0]");
+            let syn = argv.iter().any(|a| a.starts_with("SyN["));
             if syn && fail_syn {
                 return Err(PipelineError::ToolFailed {
                     tool: "antsRegistration".into(),
@@ -5645,10 +5692,11 @@ mod tests {
                 anchor,
                 &case.t1_tpl,
                 Some((&suffixed(&t2_pfx, "_Warped.nii.gz"), &case.t2_tpl)),
-                Some((
-                    &mask,
+                Some(&mask),
+                crate::ants_argv::SynSchedule::new(
+                    crate::options::SynPreset::Ours,
                     crate::norm_grid::registration_voxel_mm(None, &case.t1_tpl)
-                )),
+                ),
                 &norm_work_prefix(sub),
                 &[],
             )
@@ -5838,7 +5886,11 @@ mod tests {
         let plan = crate::plan_run(&case.opts).unwrap();
         let j = plan.to_json(&case.opts);
         assert!(j["ants_scrf"].is_null() && j["scrf_mask"].is_null());
+        assert!(j["syn_preset"].is_null());
         assert!(!plan.lock_input_paths.as_ref().unwrap()["normalize"].contains(&mask));
+        case.opts.syn_preset = Some(crate::options::SynPreset::Leaddbs);
+        let j = crate::plan_run(&case.opts).unwrap().to_json(&case.opts);
+        assert_eq!(j["syn_preset"], json!("leaddbs"));
         let _ = std::fs::remove_dir_all(&case.root);
     }
 
@@ -6039,6 +6091,153 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&case.root);
         }
+    }
+
+    #[test]
+    fn the_leaddbs_syn_preset_on_ants_runs_its_schedule_and_is_compared_when_asked() {
+        use crate::ants_argv::SynSchedule;
+        use crate::options::SynPreset;
+        let mut case = norm_case("syn_lead_ants", false, false);
+        case.opts.syn_preset = Some(SynPreset::Leaddbs);
+        let (res, calls) = run_fake(&case, false);
+        res.unwrap();
+        let argv = calls.last().unwrap();
+        assert!(!argv.iter().any(|a| a == "SyN[0.1,3,0]"), "{argv:#?}");
+        let i = argv.iter().position(|a| a == "SyN[0.3,4,3]").unwrap();
+        let voxel = crate::norm_grid::registration_voxel_mm(
+            crate::norm_grid::resolve(&case.opts, 1, None, None).mm,
+            &case.t1_tpl,
+        );
+        let main = SynSchedule::new(SynPreset::Leaddbs, voxel).main(1);
+        let join = |v: Vec<String>| v.join("x");
+        assert_eq!(
+            argv[i + 1..i + 9],
+            [
+                "--metric".to_owned(),
+                argv[i + 2].clone(),
+                "--convergence".to_owned(),
+                "[1000x500x500x0,1e-7,7]".to_owned(),
+                "--shrink-factors".to_owned(),
+                join(main.shrink_factors.iter().map(u32::to_string).collect()),
+                "--smoothing-sigmas".to_owned(),
+                format!(
+                    "{}vox",
+                    join(main.smoothing_sigmas.iter().map(f64::to_string).collect())
+                ),
+            ]
+        );
+        assert!(argv[i + 2].starts_with("CC[") && argv[i + 2].ends_with(",1,4]"));
+        assert!(!argv.iter().any(|a| a == "--masks"), "{argv:#?}");
+        let sub = &case.sub;
+        let rec = read_norm_channels(sub).unwrap();
+        assert_eq!(rec["syn_preset"], json!("leaddbs"));
+        approved_outputs_match(sub, &case.opts).unwrap();
+        let mut unset = case.opts.clone();
+        unset.syn_preset = None;
+        approved_outputs_match(sub, &unset).unwrap();
+        let mut ours = case.opts.clone();
+        ours.syn_preset = Some(SynPreset::Ours);
+        let e = approved_outputs_match(sub, &ours).unwrap_err();
+        assert_eq!(
+            e,
+            "the approved outputs were made with the SyN preset leaddbs (syn_preset), this run asks for ours"
+        );
+        strip_record_keys(&case, &["syn_preset"]);
+        approved_outputs_match(sub, &ours).unwrap();
+        approved_outputs_match(sub, &unset).unwrap();
+        let e = approved_outputs_match(sub, &case.opts).unwrap_err();
+        assert!(
+            e.contains("made with the SyN preset ours (syn_preset), this run asks for leaddbs"),
+            "{e}"
+        );
+        let _ = std::fs::remove_file(derivatives::norm_method_log(sub));
+        approved_outputs_match(sub, &ours).unwrap();
+        approved_outputs_match(sub, &unset).unwrap();
+        assert!(approved_outputs_match(sub, &case.opts).is_err());
+        case.opts.syn_preset = None;
+        let (res, calls) = run_fake(&case, false);
+        res.unwrap();
+        assert!(calls.last().unwrap().iter().any(|a| a == "SyN[0.1,3,0]"));
+        assert_eq!(
+            read_norm_channels(sub).unwrap()["syn_preset"],
+            json!("ours")
+        );
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn native_normalize_hands_the_engine_the_leaddbs_preset_on_both_paths() {
+        use crate::ants_argv::SynSchedule;
+        use crate::options::SynPreset;
+        let mut case = norm_case_with("syn_lead_native", false, false, blob);
+        case.opts.syn_preset = Some(SynPreset::Leaddbs);
+        let voxel = crate::norm_grid::registration_voxel_mm(
+            crate::norm_grid::resolve(&case.opts, 1, None, None).mm,
+            &case.t1_tpl,
+        );
+        let lead = SynSchedule::new(SynPreset::Leaddbs, voxel);
+        let engine = crate::reg_backend::RecordingEngine::default();
+        let recipes = engine.recipes.clone();
+        let tools = native_tools(Box::new(engine));
+        let mut exec = never_exec;
+        normalize_with(&case.sub, &case.opts, &tools, &mut exec, None).unwrap();
+        let recipes = recipes.lock().unwrap().clone();
+        assert_eq!(recipes, vec![lead.main(1)]);
+        assert_eq!(recipes[0].iterations, vec![1000, 500, 500, 0]);
+        assert_eq!(read_record(&case)["syn_preset"], json!("leaddbs"));
+        let (mut ants_case, _, _ants_root) = scrf_case("syn_lead_scrf_ants", false, blob);
+        ants_case.opts.syn_preset = Some(SynPreset::Leaddbs);
+        let (res, calls) = run_fake(&ants_case, false);
+        res.unwrap();
+        let argv = calls.last().unwrap();
+        let after = |i: usize, flag: &str| {
+            let j = argv[i..].iter().position(|a| a == flag).unwrap();
+            argv[i + j + 1].clone()
+        };
+        let syn: Vec<usize> = argv
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.as_str() == "SyN[0.3,4,3]")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(syn.len(), 2, "{argv:#?}");
+        let _ = std::fs::remove_dir_all(&ants_case.root);
+        let (mut scrf, _mask, _root) = scrf_case("syn_lead_scrf", false, blob);
+        scrf.opts.syn_preset = Some(SynPreset::Leaddbs);
+        let engine = crate::reg_backend::RecordingEngine::default();
+        let plans = engine.plans.clone();
+        let tools = native_tools(Box::new(engine));
+        normalize_with(&scrf.sub, &scrf.opts, &tools, &mut exec, None).unwrap();
+        let plan = plans.lock().unwrap()[0].clone();
+        assert_eq!(plan.syn.len(), 2);
+        assert_eq!(plan.syn[0], lead.main(1));
+        let refine = &plan.syn[1];
+        assert_eq!(
+            fastwarp_reg::recipe::SynRecipe {
+                fixed_mask: None,
+                ..refine.clone()
+            },
+            lead.refine(1)
+        );
+        let join = |v: Vec<String>| v.join("x");
+        for (k, stage) in [&plan.syn[0], refine].into_iter().enumerate() {
+            assert_eq!(
+                after(syn[k], "--shrink-factors"),
+                join(stage.shrink_factors.iter().map(u32::to_string).collect())
+            );
+            assert_eq!(
+                after(syn[k], "--smoothing-sigmas"),
+                format!(
+                    "{}vox",
+                    join(stage.smoothing_sigmas.iter().map(f64::to_string).collect())
+                )
+            );
+        }
+        let rec = read_record(&scrf);
+        assert_eq!(rec["syn_preset"], json!("leaddbs"));
+        assert_eq!(rec["ants_scrf"], json!(true));
+        let _ = std::fs::remove_dir_all(&case.root);
+        let _ = std::fs::remove_dir_all(&scrf.root);
     }
 
     #[test]

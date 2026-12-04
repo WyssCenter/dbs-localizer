@@ -65,6 +65,13 @@ overlaps the template, and otherwise stops with `E_SCRF_mask`; `dbsloc run --pla
 or the error. With `DBSLOC_ANTS_SCRF` unset an approved normalization is kept as it is; with `1`
 or `0` it is redone when it was made otherwise, or with another mask.
 
+For testing, the environment variable `DBSLOC_SYN_PRESET=leaddbs` runs the whole-brain SyN stage
+with the settings of Lead-DBS's preset *Effective: Low Variance, Default* (its step sizes and its
+schedule, kept in millimetres) instead of the program's own (`ours`, the default); the similarity
+measure and the rigid and affine stages stay the program's. As with the refine, an approved
+normalization is redone only when the variable is set and the approved one was made with the other
+preset.
+
 For a template in another space than MNI152NLin2009bAsym, the step also builds (once, and keeps)
 a registration from the bundled template to it, so that the reconstruction can also be reported
 in MNI152NLin2009bAsym space and the atlases can be shown on the chosen template.

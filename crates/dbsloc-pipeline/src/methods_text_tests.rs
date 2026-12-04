@@ -656,6 +656,44 @@ fn normalize_with_the_subcortical_refine_cites_schoenecker_and_lead_dbs() {
 }
 
 #[test]
+fn normalize_with_the_leaddbs_syn_preset_names_it_and_cites_lead_dbs() {
+    let rec = json!({
+        "method": "ants_syn",
+        "reg_backend": "wgpu",
+        "channels": ["T1w"],
+        "syn_preset": "leaddbs",
+        "ants_scrf": true,
+        "mask_source": "leaddbs",
+    });
+    let (p, refs) = normalize(&rec, None).unwrap();
+    assert!(
+        p.contains("schedule of the Lead-DBS preset \"Effective: Low Variance, Default\""),
+        "{p}"
+    );
+    assert!(p.contains("gradient step 0.3"), "{p}");
+    assert!(
+        p.find("Lead-DBS preset").unwrap() < p.find("A further SyN stage").unwrap(),
+        "{p}"
+    );
+    assert_eq!(
+        refs,
+        vec![REF_AVANTS, REF_SCHOENECKER_2009, REF_HORN_KUEHN_2015]
+    );
+    let alone = json!({"method": "ants_syn", "syn_preset": "leaddbs"});
+    let (p, refs) = normalize(&alone, None).unwrap();
+    assert!(p.contains("Lead-DBS preset"), "{p}");
+    assert_eq!(refs, vec![REF_AVANTS, REF_HORN_KUEHN_2015]);
+    for ours in [
+        json!({"method": "ants_syn", "syn_preset": "ours"}),
+        json!({"method": "ants_syn"}),
+    ] {
+        let (p, refs) = normalize(&ours, None).unwrap();
+        assert!(!p.contains("Lead-DBS preset"), "{p}");
+        assert_eq!(refs, vec![REF_AVANTS]);
+    }
+}
+
+#[test]
 fn brainshift_reports_only_what_the_record_backs() {
     assert!(brainshift(&json!({})).is_none());
     let rec = json!({"method": "scrf", "engine": "ants", "warp": "w", "affine": "a"});
