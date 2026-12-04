@@ -8,11 +8,11 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::case::{simulate_case, CaseOutput, CaseSpec, Envelope};
+use crate::case::{simulate_case, CaseOutput, CaseSpec, Envelope, LeadTruth};
 use crate::error::{Result, SimError};
 use crate::geometry::{GeometryOverrides, LeadModel, Perturbation};
 use crate::nifti::{self, NiftiI16};
-use crate::vec3::{wrap_deg, V3};
+use crate::vec3::{add, cross, dot, scale, unit, wrap_deg, V3};
 
 pub struct Options {
     pub set: String,
@@ -31,7 +31,8 @@ pub struct Options {
 #[serde(rename_all = "snake_case")]
 pub enum Variant {
     Original,
-    /// 6 voxels removed at the low end of i, 5 at the high end of j.
+    /// Up to 6 voxels removed at the low end of i and 5 at the high end of j, keeping a margin
+    /// around every lead (`safe_crop`).
     Crop,
     /// Storage order of i reversed (RAS ↔ LAS), the affine changed to match.
     Las,
@@ -114,6 +115,9 @@ pub struct Score {
     pub error: Option<f64>,
     pub cover: [Option<bool>; 3],
 }
+
+/// 95th-percentile limit of S1 (specs/20 §16.4); also the SenSight mirror check of S6.
+pub const S1_P95_LIMIT_DEG: f64 = 8.0;
 
 /// Error recorded for a `resolved` or `ambiguous` side that has no `roll_deg`.
 pub const MISSING_ROLL_ERROR_DEG: f64 = 180.0;
@@ -335,6 +339,62 @@ pub fn crop(n: &NiftiI16, lo: usize, hi: usize) -> NiftiI16 {
     }
 }
 
+fn invert_affine(a: &[[f64; 4]; 3]) -> [[f64; 4]; 3] {
+    let m = |r: usize, c: usize| a[r][c];
+    let det = m(0, 0) * (m(1, 1) * m(2, 2) - m(1, 2) * m(2, 1))
+        - m(0, 1) * (m(1, 0) * m(2, 2) - m(1, 2) * m(2, 0))
+        + m(0, 2) * (m(1, 0) * m(2, 1) - m(1, 1) * m(2, 0));
+    let mut inv = [[0.0; 4]; 3];
+    for (r, row) in inv.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().take(3).enumerate() {
+            let (r1, r2) = ((c + 1) % 3, (c + 2) % 3);
+            let (c1, c2) = ((r + 1) % 3, (r + 2) % 3);
+            *v = (m(r1, c1) * m(r2, c2) - m(r1, c2) * m(r2, c1)) / det;
+        }
+        row[3] = -(0..3).map(|c| row[c] * a[c][3]).sum::<f64>();
+    }
+    inv
+}
+
+/// Margin kept around a lead (mm in the slice plane): 6 mm widened by the lead's tilt
+/// against the slices.
+pub const CROP_KEEP_MM: f64 = 6.0;
+
+/// The S6 crop: up to 6 voxels removed at the low end of i and 5 at the high end of j, but
+/// every lead keeps `CROP_KEEP_MM / cos α` plus one voxel around its axis from the tip to
+/// the top of its marker (α = tilt of the lead against the slice normal), so no lead's metal
+/// is cut away.
+pub fn safe_crop(n: &NiftiI16, leads: &[LeadTruth]) -> NiftiI16 {
+    let a = &n.affine;
+    let col = |c: usize| [a[0][c], a[1][c], a[2][c]];
+    let spacing = [0, 1].map(|c| dot(col(c), col(c)).sqrt());
+    let normal = unit(cross(col(0), col(1)));
+    let inv = invert_affine(a);
+    let (mut i_min, mut j_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for l in leads {
+        let margin = CROP_KEEP_MM / dot(l.axis, normal).abs().max(0.1);
+        for s in 0..=40 {
+            let f = f64::from(s) / 40.0;
+            let p = add(scale(l.apex, 1.0 - f), scale(l.top, f));
+            let v = voxel_to_world(&inv, p);
+            i_min = i_min.min(v[0] - margin / spacing[0] - 1.0);
+            j_max = j_max.max(v[1] + margin / spacing[1] + 1.0);
+        }
+    }
+    let ny = n.dims[1] as f64;
+    let lo = if i_min.is_finite() {
+        (i_min + 1e-9).floor().clamp(0.0, 6.0)
+    } else {
+        0.0
+    };
+    let hi = if j_max.is_finite() {
+        (ny - 1.0 - (j_max - 1e-9).ceil()).clamp(0.0, 5.0)
+    } else {
+        0.0
+    };
+    crop(n, lo as usize, hi as usize)
+}
+
 /// The same image with the storage order of i reversed.
 pub fn flip_i(n: &NiftiI16) -> NiftiI16 {
     let [nx, ny, nz] = n.dims;
@@ -446,7 +506,7 @@ pub fn make_variant(
     })?;
     let mut truth = original.truth.clone();
     let image = match variant {
-        Variant::Crop => crop(&image, 6, 5),
+        Variant::Crop => safe_crop(&image, &truth.leads),
         Variant::Las => flip_i(&image),
         _ => {
             let mut reco = read_json(&reconstruction)?;
@@ -567,8 +627,9 @@ fn slope(xs: &[f64], ys: &[f64]) -> f64 {
     sxy / sxx
 }
 
-/// S6: the roll of each variant against the unmodified case (the mirror's left lead against
-/// the negated roll of the unmodified right lead; the rotated case against roll + 10°).
+/// S6: the roll of each variant against the unmodified case (the rotated case against
+/// roll + 10°). Mirror: the left roll against minus the right roll of the same case; for the
+/// chiral SenSight leads both errors within the S1 95th-percentile limit instead.
 fn invariance(all: &[LeadResult]) -> Vec<Verdict> {
     let originals: HashMap<(&str, &str), &LeadResult> = all
         .iter()
@@ -583,7 +644,24 @@ fn invariance(all: &[LeadResult]) -> Vec<Verdict> {
     let mut out = Vec::new();
     for v in S6_VARIANTS {
         let (mut n, mut ok, mut worst) = (0usize, 0usize, 0.0f64);
+        let mut worst_accuracy = f64::NAN;
         for r in all.iter().filter(|r| r.variant == v) {
+            if v == Variant::Mirror && r.key == "2" && r.family == "sensight" {
+                let Some(right) = mirror_right.get(r.case.as_str()) else {
+                    continue;
+                };
+                let error = |x: &LeadResult| Some(wrap_deg(x.roll_deg? - x.true_roll_deg?));
+                n += 1;
+                let d = match (error(r), error(right)) {
+                    (Some(el), Some(er)) => el.abs().max(er.abs()),
+                    _ => 180.0,
+                };
+                worst_accuracy = worst_accuracy.max(d);
+                if d <= S1_P95_LIMIT_DEG {
+                    ok += 1;
+                }
+                continue;
+            }
             let reference = match (v, r.key.as_str()) {
                 (Variant::Mirror, "2") => mirror_right
                     .get(r.case.as_str())
@@ -612,7 +690,7 @@ fn invariance(all: &[LeadResult]) -> Vec<Verdict> {
             }
         }
         let scope = if v == Variant::Mirror {
-            "mirror (noise-free): left roll within 1° of minus the right roll".to_owned()
+            format!("mirror (noise-free): left roll within 1° of minus the right roll; SenSight: both errors within {S1_P95_LIMIT_DEG}°")
         } else {
             format!("{}: roll within 1° of the unmodified case", v.name())
         };
@@ -620,7 +698,11 @@ fn invariance(all: &[LeadResult]) -> Vec<Verdict> {
             "S6",
             &scope,
             n,
-            format!("{ok}/{n}, worst {worst:.2}°"),
+            if worst_accuracy.is_nan() {
+                format!("{ok}/{n}, worst {worst:.2}°")
+            } else {
+                format!("{ok}/{n}, worst {worst:.2}°, SenSight worst error {worst_accuracy:.2}°")
+            },
             ok == n,
         ));
     }
@@ -785,7 +867,7 @@ pub fn verdicts(all: &[LeadResult], reference: Option<&[LeadResult]>) -> Vec<Ver
         "core: 95th percentile",
         errs.len(),
         format!("{p95:.2}°"),
-        p95 <= 8.0,
+        p95 <= S1_P95_LIMIT_DEG,
     ));
     let big = errs.iter().filter(|e| **e > 45.0).count();
     out.push(verdict(
@@ -1037,6 +1119,57 @@ mod tests {
         })
     }
 
+    fn vertical_lead(x: f64, y: f64) -> LeadTruth {
+        let p = [x, y, 0.0];
+        LeadTruth {
+            key: "1".into(),
+            side: "right".into(),
+            model: String::new(),
+            reco_model: String::new(),
+            theta_deg: 0.0,
+            roll_deg: 0.0,
+            polar_deg: 0.0,
+            azimuth_deg: 0.0,
+            head: p,
+            tail: p,
+            apex: p,
+            top: [x, y, 2.0],
+            axis: [0.0, 0.0, 1.0],
+            segment_a_direction: [0.0, 1.0, 0.0],
+            reco_head: p,
+            reco_tail: p,
+            perturbation: Perturbation::default(),
+        }
+    }
+
+    #[test]
+    fn safe_crop_keeps_a_margin_around_every_lead() {
+        let n = NiftiI16 {
+            dims: [30, 30, 3],
+            affine: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            data: vec![0; 2700],
+        };
+        let near = safe_crop(&n, &[vertical_lead(8.0, 21.0), vertical_lead(15.0, 15.0)]);
+        assert_eq!(
+            near.dims,
+            [29, 29, 3],
+            "7 voxels kept below i = 8 and above j = 21"
+        );
+        let far = safe_crop(&n, &[vertical_lead(15.0, 15.0)]);
+        assert_eq!(far.dims, [24, 25, 3]);
+        let mut tilted = vertical_lead(10.0, 15.0);
+        tilted.axis = [0.6, 0.0, 0.8];
+        assert_eq!(
+            safe_crop(&n, &[tilted]).dims[0],
+            29,
+            "6 / 0.8 + 1 = 8.5 voxels kept"
+        );
+    }
+
     #[test]
     fn crop_and_flip_keep_every_voxel_in_place() {
         let n = image();
@@ -1102,5 +1235,18 @@ mod tests {
             Some(false),
             "a variant without a roll fails"
         );
+        let sensight = |key: &str, roll: f64, truth: f64| LeadResult {
+            family: "sensight".into(),
+            true_roll_deg: Some(truth),
+            ..lead("s", Variant::Mirror, key, Some(roll))
+        };
+        let chiral = vec![sensight("1", 33.0, 30.0), sensight("2", -27.5, -30.0)];
+        let v = invariance(&chiral);
+        let m = v.iter().find(|x| x.scope.starts_with("mirror")).unwrap();
+        assert_eq!((m.n, m.pass), (1, Some(true)), "errors 3.0 and 2.5");
+        let off = vec![sensight("1", 39.0, 30.0), sensight("2", -30.0, -30.0)];
+        let v = invariance(&off);
+        let m = v.iter().find(|x| x.scope.starts_with("mirror")).unwrap();
+        assert_eq!(m.pass, Some(false), "right error 9° above the limit");
     }
 }

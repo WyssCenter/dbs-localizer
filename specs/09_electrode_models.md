@@ -421,7 +421,7 @@ The orientation stage decides support from the model, not from `isdio_supported`
 | Aleva directSTIM Directed | `unsupported_model` |
 | every non-directional model | `not_directed` |
 
-**Metal parts (`20` §5, implemented 2026-12-03).** Every directional model carries its metal parts (contacts, orientation-marker parts measured on the Lead-DBS meshes, shaft) in the catalogue and `ElectrodeGeometry::metal_parts()`, the input of the detector of `20`; the support rule and the statuses above do not change until that detector lands.
+**Metal parts (`20` §5, implemented 2026-12-03).** Every directional model carries its metal parts (contacts, orientation-marker parts measured on the Lead-DBS meshes, shaft) in the catalogue and `ElectrodeGeometry::metal_parts()`, the input of the detector of `20`; the support rule and the statuses above hold for `orientation_method = auto`. Since 2026-12-03 the detector of `20` is implemented for Medtronic SenSight B33005 / B33015 as the explicit method `roll_fusion_v1` (`20` §12, §17 WP3 / WP4), which reads these parts through `crates/dbsloc-reconstruct/src/roll/model.rs`.
 
 The catalogue flag `isdio_supported` records Lead-DBS's support; it is `true` for Medtronic B33005 / B33015, for which Lead-DBS has a Medtronic-specific method that this implementation does not provide (`06` §10.2).
 

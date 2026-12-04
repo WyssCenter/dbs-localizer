@@ -36,7 +36,9 @@ pub const REF_BANIASADI: &str = "Baniasadi M, Proverbio D, Gonçalves J, Hertel 
 pub const REF_BUTENKO: &str = "Butenko K, Bahls C, Schröder M, Köhling R, van Rienen U (2020) OSS-DBS: Open-source simulation platform for deep brain stimulation with a comprehensive automated modeling. PLoS Comput Biol 16(7):e1008023. doi:10.1371/journal.pcbi.1008023.";
 
 const ENGINE_ANTS: &str = "the Advanced Normalization Tools (ANTs) programs";
+pub const REF_HUNSCHE_2024: &str = "Hunsche S, Fedders D, Hellerbach A, Eichner M, et al. (2024) General algorithm applicability in determining DBS lead orientation: adapting 2D and 3D X-ray techniques for SenSight leads. Stereotact Funct Neurosurg 102(2):120–126. doi:10.1159/000535716.";
 const ORIENTATION_METHOD: &str = "diode_marker_v1";
+const ORIENTATION_MODEL_METHODS: [&str; 2] = ["roll_fusion_v1", "roll_model_v1"];
 const NORM_METHOD_SYN: &str = "ants_syn";
 const BRAINSHIFT_METHOD: &str = "scrf";
 pub const MOVED_MM: f64 = 1e-6;
@@ -780,7 +782,73 @@ pub fn reconstruct(reco: &Value, el_model: Option<&str>) -> Option<Paragraph> {
     Some((paragraph, refs))
 }
 
+fn orientation_model_fit(reco: &Value) -> Option<Paragraph> {
+    let report = reco["meta"]["orientation"].as_object()?;
+    let mut estimated: Vec<&str> = Vec::new();
+    let mut undetermined: Vec<&str> = Vec::new();
+    let mut sensight = false;
+    for key in ["1", "2"] {
+        let (Some(name), Some(entry)) = (side_name(key), report.get(key)) else {
+            continue;
+        };
+        if !reco["meta"]["manual_correction"][key]["roll_review"].is_null() {
+            continue;
+        }
+        if !text(&entry["method"]).is_some_and(|m| ORIENTATION_MODEL_METHODS.contains(&m)) {
+            continue;
+        }
+        match text(&entry["status"]) {
+            Some("resolved" | "ambiguous") => estimated.push(name),
+            Some("low_signal") => undetermined.push(name),
+            _ => continue,
+        }
+        sensight |= text(&reco["props"][key]["elmodel"])
+            .or_else(|| text(&reco["native"][key]["elmodel"]))
+            .is_some_and(|m| m.contains("B330"));
+    }
+    if estimated.is_empty() && undetermined.is_empty() {
+        return None;
+    }
+    let mut paragraph = String::new();
+    if !estimated.is_empty() {
+        paragraph.push_str(&format!(
+            "The rotation (roll) angle of the directional contact segments was estimated for {} by fitting a geometric and physical model of the lead's metal parts to the native post-operative CT image, calibrated on the rotation-independent parts of the same lead and without training data; the result was reported with a 95 % credible interval.",
+            lead_phrase(&estimated)
+        ));
+    }
+    if !undetermined.is_empty() {
+        if !paragraph.is_empty() {
+            paragraph.push(' ');
+        }
+        paragraph.push_str(&format!(
+            "For {} the image did not determine the roll.",
+            lead_phrase(&undetermined)
+        ));
+    }
+    let mut refs = vec![REF_HELLERBACH, REF_DEMBEK_2021];
+    if sensight {
+        refs.push(REF_HUNSCHE_2024);
+    }
+    Some((paragraph, refs))
+}
+
 pub fn orientation(reco: &Value) -> Option<Paragraph> {
+    let marker = orientation_marker(reco);
+    let model = orientation_model_fit(reco);
+    match (marker, model) {
+        (Some((a, mut ra)), Some((b, rb))) => {
+            for r in rb {
+                if !ra.contains(&r) {
+                    ra.push(r);
+                }
+            }
+            Some((format!("{a} {b}"), ra))
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+fn orientation_marker(reco: &Value) -> Option<Paragraph> {
     let report = reco["meta"]["orientation"].as_object()?;
     let mut resolved: Vec<&str> = Vec::new();
     let mut ambiguous: Vec<&str> = Vec::new();

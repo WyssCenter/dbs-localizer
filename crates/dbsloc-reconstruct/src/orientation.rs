@@ -78,6 +78,95 @@ pub fn support(model: &ElectrodeGeometry) -> Support {
     }
 }
 
+pub const METHOD_VERSION: &str = "diode_marker_v1.0";
+pub const METHOD_ROLL_MODEL: &str = "roll_model_v1";
+pub const METHOD_VERSION_ROLL_MODEL: &str = "roll_model_v1.0";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrientationMethod {
+    DiodeMarkerV1,
+    RollFusionV1,
+    RollModelV1,
+}
+
+impl OrientationMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OrientationMethod::DiodeMarkerV1 => METHOD,
+            OrientationMethod::RollFusionV1 => crate::roll::METHOD,
+            OrientationMethod::RollModelV1 => METHOD_ROLL_MODEL,
+        }
+    }
+
+    pub fn version(self) -> &'static str {
+        match self {
+            OrientationMethod::DiodeMarkerV1 => METHOD_VERSION,
+            OrientationMethod::RollFusionV1 => crate::roll::METHOD_VERSION,
+            OrientationMethod::RollModelV1 => METHOD_VERSION_ROLL_MODEL,
+        }
+    }
+
+    pub fn supports(self, model: &ElectrodeGeometry) -> bool {
+        match self {
+            OrientationMethod::DiodeMarkerV1 => support(model) == Support::Supported,
+            OrientationMethod::RollFusionV1 => match crate::roll::roll_family(model) {
+                Some(crate::roll::RollFamily::SenSight) => true,
+                Some(_) => roll_fusion_all_families(),
+                None => false,
+            },
+            OrientationMethod::RollModelV1 => false,
+        }
+    }
+}
+
+pub const ROLL_FUSION_ALL_FAMILIES_ENV: &str = "DBSLOC_ROLL_FUSION_ALL_FAMILIES";
+
+pub fn roll_fusion_all_families() -> bool {
+    std::env::var(ROLL_FUSION_ALL_FAMILIES_ENV)
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodRequest {
+    Auto,
+    Method(OrientationMethod),
+}
+
+impl MethodRequest {
+    pub fn parse(raw: &str) -> Result<MethodRequest, String> {
+        match raw.trim() {
+            "auto" => Ok(MethodRequest::Auto),
+            "diode_marker_v1" => Ok(MethodRequest::Method(OrientationMethod::DiodeMarkerV1)),
+            "roll_fusion_v1" => Ok(MethodRequest::Method(OrientationMethod::RollFusionV1)),
+            "roll_model_v1" => Ok(MethodRequest::Method(OrientationMethod::RollModelV1)),
+            other => Err(format!(
+                "orientation_method: expected auto, diode_marker_v1, roll_fusion_v1 or roll_model_v1, got '{other}'"
+            )),
+        }
+    }
+
+    pub fn resolve(self, model: &ElectrodeGeometry) -> Option<OrientationMethod> {
+        match self {
+            MethodRequest::Auto => auto_method(model),
+            MethodRequest::Method(m) => Some(m),
+        }
+    }
+}
+
+pub fn auto_method(model: &ElectrodeGeometry) -> Option<OrientationMethod> {
+    if !model.is_directed {
+        return None;
+    }
+    match lead_family(model) {
+        LeadFamily::Boston | LeadFamily::Abbott
+            if OrientationMethod::DiodeMarkerV1.supports(model) =>
+        {
+            Some(OrientationMethod::DiodeMarkerV1)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarkerSpec {
     pub marker_offset_mm: f64,
@@ -268,6 +357,16 @@ pub fn refit_axis(
     head: [f64; 3],
     u: [f64; 3],
 ) -> Option<([f64; 3], [f64; 3])> {
+    refit_axis_excluding(data, aff, head, u, &[])
+}
+
+pub fn refit_axis_excluding(
+    data: &Array3<f64>,
+    aff: &Mat4,
+    head: [f64; 3],
+    u: [f64; 3],
+    exclude_mm: &[(f64, f64)],
+) -> Option<([f64; 3], [f64; 3])> {
     let inv = invert_rowmajor(aff)?;
     let dk = inv[2][0] * u[0] + inv[2][1] * u[1] + inv[2][2] * u[2];
     if dk.abs() < 1e-9 {
@@ -282,6 +381,13 @@ pub fn refit_axis(
         if k >= 0.0 && k < n_slices && !slices.contains(&k) {
             slices.push(k);
         }
+    }
+    if !exclude_mm.is_empty() {
+        let k_head = apply_rowmajor(&inv, head)[2];
+        slices.retain(|k| {
+            let s = (k - k_head) / dk;
+            !exclude_mm.iter().any(|(lo, hi)| s >= *lo && s <= *hi)
+        });
     }
     let at = |threshold: f64| -> Vec<Option<[f64; 3]>> {
         slices
@@ -642,6 +748,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn method_names_parse_and_the_auto_table_keeps_the_accepted_methods() {
+        use crate::electrode_catalog::by_name;
+        assert_eq!(MethodRequest::parse(" auto "), Ok(MethodRequest::Auto));
+        for m in [
+            OrientationMethod::DiodeMarkerV1,
+            OrientationMethod::RollFusionV1,
+            OrientationMethod::RollModelV1,
+        ] {
+            assert_eq!(
+                MethodRequest::parse(m.as_str()),
+                Ok(MethodRequest::Method(m))
+            );
+            assert!(m.version().starts_with(m.as_str()));
+        }
+        assert_eq!(
+            MethodRequest::parse("diode").unwrap_err(),
+            "orientation_method: expected auto, diode_marker_v1, roll_fusion_v1 or roll_model_v1, got 'diode'"
+        );
+        let boston = by_name("Boston Scientific Vercise Directed").unwrap();
+        let abbott = by_name("Abbott Directed 6172 (short)").unwrap();
+        let sensight = by_name("Medtronic B33005").unwrap();
+        let aleva = by_name("Aleva directSTIM Directed").unwrap();
+        let ring = by_name("Medtronic 3389").unwrap();
+        assert_eq!(auto_method(boston), Some(OrientationMethod::DiodeMarkerV1));
+        assert_eq!(auto_method(abbott), Some(OrientationMethod::DiodeMarkerV1));
+        assert_eq!(auto_method(sensight), None);
+        assert_eq!(auto_method(aleva), None);
+        assert_eq!(auto_method(ring), None);
+        assert!(!OrientationMethod::RollFusionV1.supports(boston));
+        assert!(!OrientationMethod::RollFusionV1.supports(abbott));
+        assert!(OrientationMethod::RollFusionV1.supports(sensight));
+        assert!(OrientationMethod::RollFusionV1.supports(by_name("Medtronic B33015").unwrap()));
+        assert!(!OrientationMethod::RollFusionV1.supports(aleva));
+        assert!(!OrientationMethod::RollFusionV1.supports(ring));
+        assert!(!OrientationMethod::DiodeMarkerV1.supports(sensight));
+        assert!(!OrientationMethod::RollModelV1.supports(boston));
+        assert_eq!(
+            MethodRequest::Method(OrientationMethod::RollFusionV1).resolve(sensight),
+            Some(OrientationMethod::RollFusionV1)
+        );
+    }
+
     fn spec() -> MarkerSpec {
         MarkerSpec {
             marker_offset_mm: MARKER_OFFSET,
@@ -909,6 +1058,46 @@ mod tests {
     fn distance_to_line(p: [f64; 3], origin: [f64; 3], u: [f64; 3]) -> f64 {
         let q = sub3(p, origin);
         norm3(sub3(q, scale3(u, dot3(q, u))))
+    }
+
+    #[test]
+    fn axis_refit_ignores_a_one_sided_part_inside_an_excluded_range() {
+        let (u_true, _) = lead_frame(20.0, 0.0);
+        let side = unit3(cross3(u_true, [0.0, 1.0, 0.0]));
+        let aff = affine();
+        let mut data = rod(HEAD, u_true);
+        for ((i, j, k), value) in data.indexed_iter_mut() {
+            let p = apply_rowmajor(&aff, [i as f64, j as f64, k as f64]);
+            let q = sub3(p, add3(HEAD, scale3(side, 1.4)));
+            let z = dot3(q, u_true);
+            let rho = norm3(sub3(q, scale3(u_true, z)));
+            if rho <= 1.3 && (13.0..=18.0).contains(&z) {
+                *value = 3000.0;
+            }
+        }
+        let error = |fit: Option<([f64; 3], [f64; 3])>| -> (f64, f64) {
+            let (h, v) = fit.expect("refit");
+            (
+                dot3(v, u_true).clamp(-1.0, 1.0).acos().to_degrees(),
+                distance_to_line(h, HEAD, u_true),
+            )
+        };
+        let plain = error(refit_axis(&data, &aff, HEAD, u_true));
+        let excluded = error(refit_axis_excluding(
+            &data,
+            &aff,
+            HEAD,
+            u_true,
+            &[(12.5, 18.5)],
+        ));
+        assert!(
+            excluded.0 < 0.5 && excluded.1 < 0.2,
+            "excluded range still pulls the axis: {excluded:?}"
+        );
+        assert!(
+            plain.0 > 2.0 * excluded.0.max(0.25),
+            "the one-sided part does not disturb the plain fit: {plain:?} vs {excluded:?}"
+        );
     }
 
     #[test]

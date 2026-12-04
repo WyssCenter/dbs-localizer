@@ -19,6 +19,16 @@ use crate::vec3::{add, axpy, cross, dot, scale, sub, unit, wrap_deg, V3};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const LEAD_VOXEL_MM: f64 = 0.025;
+/// Every written CT keeps at least `BORDER_RHO_MM / cos α + BORDER_EXTRA_MM` in-plane around
+/// each lead from its tip to its marker top (α = tilt of the lead against the slice normal),
+/// and never less than `Protocol::roi_margin_mm`.
+pub const BORDER_RHO_MM: f64 = 6.0;
+pub const BORDER_EXTRA_MM: f64 = 4.0;
+
+/// In-plane margin (mm) a lead with axis `u` needs on slices with unit normal `n`.
+pub fn border_margin_mm(u: V3, n: V3) -> f64 {
+    BORDER_RHO_MM / dot(u, n).abs().max(0.1) + BORDER_EXTRA_MM
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CaseSpec {
@@ -315,7 +325,11 @@ pub fn simulate_case(spec: &CaseSpec, root: &Path) -> Result<CaseOutput> {
         (((z_hi - z_lo) / step).ceil() as usize + 1, z_lo)
     };
     let z_last = z_lo + (slices.saturating_sub(1)) as f64 * step;
-    let (_, e2, _) = slice_axes(p.tilt_deg);
+    let (_, e2, e3) = slice_axes(p.tilt_deg);
+    let margin = drafts
+        .iter()
+        .map(|(t, ..)| border_margin_mm(t.axis, e3))
+        .fold(p.roi_margin_mm, f64::max);
     let inplane: Vec<[f64; 2]> = feature_points
         .iter()
         .map(|q| [q[0], q[1] / e2[1]])
@@ -328,12 +342,15 @@ pub fn simulate_case(spec: &CaseSpec, root: &Path) -> Result<CaseOutput> {
             .fold(f64::NEG_INFINITY, f64::max)
     };
     let (size, centre) = match p.roi_mm {
-        Some(s) => (s, [0.5 * (lo(0) + hi(0)), 0.5 * (lo(1) + hi(1))]),
-        None => (
+        Some(s) => (
             [
-                hi(0) - lo(0) + 2.0 * p.roi_margin_mm,
-                hi(1) - lo(1) + 2.0 * p.roi_margin_mm,
+                s[0].max(hi(0) - lo(0) + 2.0 * margin),
+                s[1].max(hi(1) - lo(1) + 2.0 * margin),
             ],
+            [0.5 * (lo(0) + hi(0)), 0.5 * (lo(1) + hi(1))],
+        ),
+        None => (
+            [hi(0) - lo(0) + 2.0 * margin, hi(1) - lo(1) + 2.0 * margin],
             [0.5 * (lo(0) + hi(0)), 0.5 * (lo(1) + hi(1))],
         ),
     };

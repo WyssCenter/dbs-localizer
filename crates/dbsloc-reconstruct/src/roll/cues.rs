@@ -1,0 +1,498 @@
+// SPDX-FileCopyrightText: 2026 Wyss Center for Bio and Neuroengineering
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::geom::{Ct, LeadFrame};
+use super::model::LeadModel;
+use super::nnls::solve_nonneg;
+use super::slice_model::{gauss_hermite, rotate_harmonics, Harmonics, HARMONICS};
+use crate::math::{add3, scale3};
+
+pub const THETA_STEPS: usize = 360;
+pub const COM_PLANE_STEP_MM: f64 = 0.2;
+pub const COM_GRID_HALF: i32 = 30;
+pub const COM_GRID_STEP_MM: f64 = 0.1;
+pub const COM_SIGMA_FLOOR_MM: f64 = 0.01;
+pub const COM_CORRELATION_LENGTHS: f64 = 2.5;
+
+pub type Variances = [[f64; HARMONICS]; 2];
+
+#[derive(Clone, Debug)]
+pub struct CueResult {
+    pub ell: Vec<f64>,
+    pub tau: f64,
+    pub dof: f64,
+    pub best_deg: f64,
+    pub amplitudes: [f64; 2],
+}
+
+impl CueResult {
+    pub fn empty() -> CueResult {
+        CueResult {
+            ell: vec![0.0; THETA_STEPS],
+            tau: 1.0,
+            dof: 0.0,
+            best_deg: 0.0,
+            amplitudes: [0.0; 2],
+        }
+    }
+
+    pub fn signal(&self) -> f64 {
+        2.0 * self.ell.iter().copied().fold(0.0, f64::max) / self.tau
+    }
+
+    pub fn scaled(&self) -> Vec<f64> {
+        self.ell.iter().map(|v| v / self.tau).collect()
+    }
+}
+
+pub fn argmax(values: &[f64]) -> usize {
+    let mut best = 0;
+    for (i, v) in values.iter().enumerate() {
+        if *v > values[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+pub struct SliceTemplates {
+    pub grid_step_deg: f64,
+    pub streak: Vec<Harmonics>,
+    pub metal: Vec<Harmonics>,
+    pub still: Vec<Harmonics>,
+}
+
+impl SliceTemplates {
+    pub fn at(&self, theta_deg: f64) -> (Harmonics, Harmonics) {
+        let n = self.streak.len() as i64;
+        let cell = (theta_deg / self.grid_step_deg).floor();
+        let t = theta_deg / self.grid_step_deg - cell;
+        let weights = [
+            0.5 * (-t * t * t + 2.0 * t * t - t),
+            0.5 * (3.0 * t * t * t - 5.0 * t * t + 2.0),
+            0.5 * (-3.0 * t * t * t + 4.0 * t * t + t),
+            0.5 * (t * t * t - t * t),
+        ];
+        let mut streak = super::slice_model::zero_harmonics();
+        let mut metal = super::slice_model::zero_harmonics();
+        for (offset, w) in (-1i64..=2).zip(weights) {
+            let knot = cell as i64 + offset;
+            let idx = knot.rem_euclid(n) as usize;
+            let delta = theta_deg - knot as f64 * self.grid_step_deg;
+            let mut moving = self.streak[idx];
+            for band in 0..2 {
+                for h in 0..HARMONICS {
+                    moving[band][h] -= self.still[idx][band][h];
+                }
+            }
+            let turned = rotate_harmonics(&moving, delta);
+            let turned_metal = rotate_harmonics(&self.metal[idx], delta);
+            for band in 0..2 {
+                for h in 0..HARMONICS {
+                    streak[band][h] += (turned[band][h] + self.still[idx][band][h]) * w;
+                    metal[band][h] += turned_metal[band][h] * w;
+                }
+            }
+        }
+        (streak, metal)
+    }
+}
+
+pub fn residual_at(
+    observed: &[Harmonics],
+    templates: &[(Harmonics, Harmonics)],
+    var: &Variances,
+) -> (f64, f64, [f64; 2]) {
+    let mut gram = vec![vec![0.0; 2]; 2];
+    let mut rhs = vec![0.0; 2];
+    let mut r0 = 0.0;
+    for (z, (ts, tm)) in observed.iter().zip(templates) {
+        for band in 0..2 {
+            for h in 0..HARMONICS {
+                let w = 1.0 / var[band][h];
+                let (zv, s, m) = (z[band][h], ts[band][h], tm[band][h]);
+                r0 += zv.norm_sqr() * w;
+                gram[0][0] += s.norm_sqr() * w;
+                gram[1][1] += m.norm_sqr() * w;
+                let cross = (s.conj() * m).re * w;
+                gram[0][1] += cross;
+                gram[1][0] += cross;
+                rhs[0] += (s.conj() * zv).re * w;
+                rhs[1] += (m.conj() * zv).re * w;
+            }
+        }
+    }
+    let (x, value) = solve_nonneg(&gram, &rhs, &[true, true]);
+    (r0, (r0 + value).max(0.0), [x[0], x[1]])
+}
+
+pub fn profile_cue(
+    observed: &[Harmonics],
+    templates: &[SliceTemplates],
+    var: &Variances,
+) -> CueResult {
+    if observed.is_empty() {
+        return CueResult::empty();
+    }
+    let mut ell = Vec::with_capacity(THETA_STEPS);
+    let mut residual = Vec::with_capacity(THETA_STEPS);
+    let mut amps = Vec::with_capacity(THETA_STEPS);
+    for i in 0..THETA_STEPS {
+        let theta = i as f64;
+        let at: Vec<(Harmonics, Harmonics)> = templates.iter().map(|t| t.at(theta)).collect();
+        let (r0, r, a) = residual_at(observed, &at, var);
+        ell.push(0.5 * (r0 - r));
+        residual.push(r);
+        amps.push(a);
+    }
+    let best = argmax(&ell);
+    let dof = (observed.len() * 2 * HARMONICS * 2) as f64 - 2.0;
+    CueResult {
+        tau: (residual[best] / dof.max(1.0)).max(1.0),
+        dof,
+        best_deg: best as f64,
+        amplitudes: amps[best],
+        ell,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ComSettings {
+    pub tau_lo: f64,
+    pub tau_hi: f64,
+}
+
+impl ComSettings {
+    pub fn new(b: f64, c: f64, hu_max: f64) -> ComSettings {
+        let range = c.min(hu_max - b).max(1.0);
+        ComSettings {
+            tau_lo: b + 0.4 * range,
+            tau_hi: b + 0.8 * range,
+        }
+    }
+
+    fn weight(&self, value: f64) -> f64 {
+        ((value - self.tau_lo) / (self.tau_hi - self.tau_lo)).clamp(0.0, 1.0)
+    }
+}
+
+pub fn soft_centroid(
+    settings: &ComSettings,
+    value_at: &dyn Fn(f64, f64) -> f64,
+) -> Option<[f64; 2]> {
+    let mut sum = [0.0; 2];
+    let mut total = 0.0;
+    for i in -COM_GRID_HALF..=COM_GRID_HALF {
+        for j in -COM_GRID_HALF..=COM_GRID_HALF {
+            let (x, y) = (i as f64 * COM_GRID_STEP_MM, j as f64 * COM_GRID_STEP_MM);
+            let w = settings.weight(value_at(x, y));
+            if w > 0.0 {
+                sum[0] += w * x;
+                sum[1] += w * y;
+                total += w;
+            }
+        }
+    }
+    (total > 0.0).then(|| [sum[0] / total, sum[1] / total])
+}
+
+pub fn plane_positions(s_lo: f64, s_hi: f64) -> Vec<f64> {
+    let n = ((s_hi - s_lo) / COM_PLANE_STEP_MM).floor().max(0.0) as usize;
+    let start = 0.5 * (s_lo + s_hi) - 0.5 * n as f64 * COM_PLANE_STEP_MM;
+    (0..=n)
+        .map(|i| start + i as f64 * COM_PLANE_STEP_MM)
+        .collect()
+}
+
+pub fn observed_offset(
+    ct: &Ct<'_>,
+    frame: &LeadFrame,
+    s: f64,
+    settings: &ComSettings,
+) -> Option<[f64; 2]> {
+    let centre = frame.axis_point(s);
+    let k = ct.slice_coord(centre);
+    if !(k >= 0.0 && k <= ct.data.dim().2 as f64 - 1.0)
+        || !ct.holds_square(
+            centre,
+            frame.a0,
+            frame.b0,
+            COM_GRID_HALF as f64 * COM_GRID_STEP_MM,
+        )
+    {
+        return None;
+    }
+    soft_centroid(settings, &|x, y| {
+        ct.sample(add3(centre, add3(scale3(frame.a0, x), scale3(frame.b0, y))))
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RenderParams {
+    pub sigma_xy: f64,
+    pub sigma_a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub hu_max: f64,
+}
+
+pub fn rendered_plane(lm: &LeadModel<'_>, s: f64, shift_mm: f64, p: &RenderParams) -> Vec<f64> {
+    let side = (2 * COM_GRID_HALF + 1) as usize;
+    let gh = gauss_hermite();
+    let mut occ = vec![0.0; side * side];
+    let reach = lm.r_out + COM_GRID_STEP_MM;
+    for i in 0..side {
+        for j in 0..side {
+            let x = (i as i32 - COM_GRID_HALF) as f64 * COM_GRID_STEP_MM;
+            let y = (j as i32 - COM_GRID_HALF) as f64 * COM_GRID_STEP_MM;
+            let r = x.hypot(y);
+            if r > reach {
+                continue;
+            }
+            let phi = y.atan2(x).to_degrees() + 90.0;
+            let mut acc = 0.0;
+            for (offset, w) in gh {
+                acc += w * lm.occupancy(lm.z_of(s + offset * p.sigma_a, shift_mm), r, phi);
+            }
+            occ[i * side + j] = acc;
+        }
+    }
+    let half = ((4.0 * p.sigma_xy / COM_GRID_STEP_MM).ceil() as usize).max(1);
+    let kernel: Vec<f64> = (0..=2 * half)
+        .map(|k| {
+            let d = (k as f64 - half as f64) * COM_GRID_STEP_MM / p.sigma_xy;
+            (-0.5 * d * d).exp()
+        })
+        .collect();
+    let norm: f64 = kernel.iter().sum();
+    let blur = |src: &[f64], along_rows: bool| -> Vec<f64> {
+        let mut dst = vec![0.0; side * side];
+        for i in 0..side {
+            for j in 0..side {
+                let mut acc = 0.0;
+                for (k, w) in kernel.iter().enumerate() {
+                    let off = k as i64 - half as i64;
+                    let (a, b) = if along_rows {
+                        (i as i64 + off, j as i64)
+                    } else {
+                        (i as i64, j as i64 + off)
+                    };
+                    if a >= 0 && b >= 0 && (a as usize) < side && (b as usize) < side {
+                        acc += w * src[a as usize * side + b as usize];
+                    }
+                }
+                dst[i * side + j] = acc / norm;
+            }
+        }
+        dst
+    };
+    let blurred = blur(&blur(&occ, true), false);
+    blurred
+        .into_iter()
+        .map(|v| (p.b + p.c * v).min(p.hu_max))
+        .collect()
+}
+
+pub fn predicted_offset(
+    lm: &LeadModel<'_>,
+    s: f64,
+    shift_mm: f64,
+    render: &RenderParams,
+    settings: &ComSettings,
+) -> [f64; 2] {
+    let image = rendered_plane(lm, s, shift_mm, render);
+    let side = (2 * COM_GRID_HALF + 1) as usize;
+    soft_centroid(settings, &|x, y| {
+        let i = ((x / COM_GRID_STEP_MM).round() as i32 + COM_GRID_HALF) as usize;
+        let j = ((y / COM_GRID_STEP_MM).round() as i32 + COM_GRID_HALF) as usize;
+        image[i.min(side - 1) * side + j.min(side - 1)]
+    })
+    .unwrap_or([0.0; 2])
+}
+
+pub fn rotate2(v: [f64; 2], theta_deg: f64) -> [f64; 2] {
+    let (s, c) = theta_deg.to_radians().sin_cos();
+    [c * v[0] - s * v[1], s * v[0] + c * v[1]]
+}
+
+pub fn com_cue(
+    observed: &[[f64; 2]],
+    predicted_at_zero: &[[f64; 2]],
+    sigma_v: f64,
+    n_eff: f64,
+) -> CueResult {
+    let n = observed.len();
+    if n == 0 {
+        return CueResult::empty();
+    }
+    let weight = (n_eff / n as f64).min(1.0);
+    let scale = weight / (sigma_v * sigma_v);
+    let mut ell = Vec::with_capacity(THETA_STEPS);
+    let mut residual = Vec::with_capacity(THETA_STEPS);
+    for i in 0..THETA_STEPS {
+        let mut gain = 0.0;
+        let mut left = 0.0;
+        for (v, mu0) in observed.iter().zip(predicted_at_zero) {
+            let mu = rotate2(*mu0, i as f64);
+            let d2 = (v[0] - mu[0]).powi(2) + (v[1] - mu[1]).powi(2);
+            gain += v[0] * v[0] + v[1] * v[1] - d2;
+            left += d2;
+        }
+        ell.push(0.5 * scale * gain);
+        residual.push(scale * left);
+    }
+    let best = argmax(&ell);
+    let dof = (2.0 * n_eff.min(n as f64) - 1.0).max(1.0);
+    CueResult {
+        tau: (residual[best] / dof).max(1.0),
+        dof,
+        best_deg: best as f64,
+        amplitudes: [0.0; 2],
+        ell,
+    }
+}
+
+pub fn effective_planes(span_mm: f64, sigma_a: f64) -> f64 {
+    (span_mm / (COM_CORRELATION_LENGTHS * sigma_a)).max(1.0)
+}
+
+pub fn dependence(g: &[f64], v: &[f64]) -> f64 {
+    let (mut gv, mut gg, mut vv) = (0.0, 0.0, 0.0);
+    for (a, b) in g.iter().zip(v) {
+        gv += a * b;
+        gg += a * a;
+        vv += b * b;
+    }
+    let den = (gg * vv).sqrt();
+    if den > 0.0 && den.is_finite() {
+        (gv / den).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+pub fn fuse_block(a: &CueResult, b: &CueResult, r_hat: f64) -> Vec<f64> {
+    a.ell
+        .iter()
+        .zip(&b.ell)
+        .map(|(x, y)| (x / a.tau + y / b.tau) / (1.0 + r_hat))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::slice_model::{zero_harmonics, C64};
+    use super::*;
+
+    fn unit_var() -> Variances {
+        [[1.0; HARMONICS]; 2]
+    }
+
+    fn rotating_template(amplitude: f64, harmonic: usize) -> SliceTemplates {
+        let grid: Vec<Harmonics> = (0..36)
+            .map(|g| {
+                let mut t = zero_harmonics();
+                t[0][harmonic - 1] = C64::from_polar(
+                    amplitude,
+                    -(harmonic as f64) * (g as f64 * 10.0).to_radians(),
+                );
+                t
+            })
+            .collect();
+        SliceTemplates {
+            grid_step_deg: 10.0,
+            streak: grid.clone(),
+            metal: vec![zero_harmonics(); 36],
+            still: vec![zero_harmonics(); 36],
+        }
+    }
+
+    #[test]
+    fn profile_likelihood_equals_the_closed_form_on_a_hand_case() {
+        let templates = [rotating_template(2.0, 1)];
+        let truth = 73.0f64;
+        let mut z = zero_harmonics();
+        z[0][0] = C64::from_polar(6.0, -truth.to_radians());
+        let cue = profile_cue(&[z], &templates, &unit_var());
+        assert_eq!(cue.best_deg, 73.0);
+        assert!((cue.ell[73] - 18.0).abs() < 1e-9);
+        assert!((cue.amplitudes[0] - 3.0).abs() < 1e-9);
+        let off = 0.5 * 36.0 * (30f64.to_radians().cos()).powi(2);
+        assert!((cue.ell[103] - off).abs() < 1e-9);
+        assert!(cue.ell[253].abs() < 1e-12);
+        assert_eq!(cue.tau, 1.0);
+        assert_eq!(cue.dof, 30.0);
+        assert!((cue.signal() - 36.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_three_fold_template_repeats_every_120_degrees() {
+        let templates = [rotating_template(1.0, 3)];
+        let mut z = zero_harmonics();
+        z[0][2] = C64::from_polar(4.0, -3.0 * 20f64.to_radians());
+        let cue = profile_cue(&[z], &templates, &unit_var());
+        for k in 0..3 {
+            assert!((cue.ell[20 + 120 * k] - 8.0).abs() < 1e-9);
+        }
+        assert!(cue.ell[80].abs() < 1e-9);
+    }
+
+    #[test]
+    fn overdispersion_scales_a_cue_whose_model_misses_the_data() {
+        let templates = [rotating_template(1.0, 1)];
+        let mut z = zero_harmonics();
+        z[0][0] = C64::new(3.0, 0.0);
+        z[1][4] = C64::new(40.0, 0.0);
+        let cue = profile_cue(&[z], &templates, &unit_var());
+        assert!((cue.tau - 1600.0 / 30.0).abs() < 1e-9);
+        assert!(cue.signal() < 9.0 / 50.0);
+    }
+
+    #[test]
+    fn centre_of_mass_cue_is_rotation_equivariant() {
+        let mu0 = [[0.15, 0.0], [0.12, 0.02]];
+        for truth in [0.0, 40.0, 215.0] {
+            let observed: Vec<[f64; 2]> = mu0.iter().map(|m| rotate2(*m, truth)).collect();
+            let cue = com_cue(&observed, &mu0, 0.02, 2.0);
+            assert_eq!(cue.best_deg, truth);
+            let shifted: Vec<[f64; 2]> = observed.iter().map(|m| rotate2(*m, 25.0)).collect();
+            let again = com_cue(&shifted, &mu0, 0.02, 2.0);
+            assert_eq!(again.best_deg, (truth + 25.0) % 360.0);
+            assert!((again.signal() - cue.signal()).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn block_dependence_is_one_for_identical_cues_and_small_for_independent_noise() {
+        let mut state = 12345u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 11) as f64 / (1u64 << 53) as f64) - 0.5
+        };
+        let g: Vec<f64> = (0..2000).map(|_| next()).collect();
+        let v: Vec<f64> = (0..2000).map(|_| next()).collect();
+        assert!((dependence(&g, &g) - 1.0).abs() < 1e-12);
+        assert!(dependence(&g, &v) < 0.1);
+        assert_eq!(dependence(&[], &[]), 1.0);
+        let a = CueResult {
+            ell: vec![4.0; THETA_STEPS],
+            tau: 2.0,
+            ..CueResult::empty()
+        };
+        assert!((fuse_block(&a, &a, 1.0)[0] - 2.0).abs() < 1e-12);
+        assert!((fuse_block(&a, &a, 0.0)[0] - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn soft_centroid_follows_a_shifted_blob() {
+        let settings = ComSettings::new(0.0, 5000.0, 3071.0);
+        let c = soft_centroid(&settings, &|x, y| {
+            3071.0 * (-((x - 0.2).powi(2) + (y + 0.1).powi(2)) / 0.5).exp()
+        })
+        .unwrap();
+        assert!((c[0] - 0.2).abs() < 1e-3 && (c[1] + 0.1).abs() < 1e-3);
+        assert!(soft_centroid(&settings, &|_, _| 100.0).is_none());
+    }
+}

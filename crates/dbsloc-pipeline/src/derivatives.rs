@@ -465,6 +465,12 @@ pub fn methods_log(sub: &Subject) -> PathBuf {
         .join(format!("sub-{}_desc-methods.txt", sub.subj_id))
 }
 
+pub fn orientation_method_log(sub: &Subject) -> PathBuf {
+    sub.recon_dir
+        .join("log")
+        .join(format!("sub-{}_desc-orientationmethod.json", sub.subj_id))
+}
+
 pub fn coreg_method_log(sub: &Subject) -> PathBuf {
     coreg_log_dir(sub).join(format!("sub-{}_desc-coregmethod.json", sub.subj_id))
 }

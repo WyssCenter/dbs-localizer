@@ -38,8 +38,11 @@ pub struct Protocol {
     pub sigma_det_channels: f64,
     pub kernel: Kernel,
     pub pixel_mm: f64,
-    /// Region of interest (mm, in-plane); `None` = both leads plus a margin.
+    /// Region of interest (mm, in-plane); `None` = both leads plus the margin. A given size
+    /// grows to that when it is smaller.
     pub roi_mm: Option<[f64; 2]>,
+    /// Least in-plane margin around the leads (mm); a lead tilted against the slices gets
+    /// more (`case::border_margin_mm`).
     pub roi_margin_mm: f64,
     pub extended_hu: bool,
 }
@@ -71,7 +74,7 @@ impl Default for Protocol {
             kernel: Kernel::Standard,
             pixel_mm: 0.45,
             roi_mm: None,
-            roi_margin_mm: 8.0,
+            roi_margin_mm: 15.0,
             extended_hu: false,
         }
     }
@@ -83,7 +86,6 @@ impl Protocol {
         Self {
             views: 576,
             slab_margin_mm: 2.0,
-            roi_mm: Some([40.0, 40.0]),
             ..Self::default()
         }
     }

@@ -563,6 +563,9 @@ fn run_pipeline_with_runner<F: FnMut(&RunEvent)>(
                         Stage::Precoreg => {
                             precoreg::precoreg_approved_outputs_match(&p.subject, opts).err()
                         }
+                        Stage::Orientation => {
+                            orientation_stage::approved_outputs_match(&p.subject, opts).err()
+                        }
                         _ => None,
                     };
                     if let Some(why) = mismatch {
