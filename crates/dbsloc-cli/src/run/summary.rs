@@ -82,6 +82,9 @@ pub fn build(s: &Summary<'_>) -> Value {
     if let Some(preset) = s.plan.get("syn_preset").filter(|v| !v.is_null()) {
         out.insert("syn_preset".into(), preset.clone());
     }
+    if let Some(on) = s.plan.get("linear_check_mask").filter(|v| !v.is_null()) {
+        out.insert("linear_check_mask".into(), on.clone());
+    }
     if s.interrupted {
         out.insert("interrupted".into(), json!(true));
     }
@@ -218,5 +221,27 @@ mod tests {
         assert_eq!(v["syn_preset"], json!("leaddbs"));
         let v = build_with(&json!({"subj_id": "1", "syn_preset": null}));
         assert!(v.get("syn_preset").is_none());
+    }
+
+    #[test]
+    fn the_linear_check_is_shown_when_asked() {
+        let planned = vec!["normalize".to_owned()];
+        let r = rows();
+        let build_with = |plan: &Value| {
+            build(&Summary {
+                plan,
+                apply: false,
+                planned: &planned,
+                rows: &r,
+                profile: false,
+                interrupted: false,
+            })
+        };
+        let v = build_with(&json!({"subj_id": "1", "linear_check_mask": true}));
+        assert_eq!(v["linear_check_mask"], json!(true));
+        let v = build_with(&json!({"subj_id": "1", "linear_check_mask": false}));
+        assert_eq!(v["linear_check_mask"], json!(false));
+        let v = build_with(&json!({"subj_id": "1", "linear_check_mask": null}));
+        assert!(v.get("linear_check_mask").is_none());
     }
 }

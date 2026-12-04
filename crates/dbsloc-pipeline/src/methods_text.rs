@@ -544,6 +544,18 @@ pub fn normalize(rec: &Value, anchor: Option<&str>) -> Option<Paragraph> {
         None => " to a template space".to_owned(),
     };
     let mut paragraph = format!("{subject}{target}{by}.");
+    if method && rec["linear_check_mask"].as_bool() == Some(true) {
+        paragraph.push_str(
+            " The rigid and affine stages were run a second time with their image metric restricted \
+             to the template brain mask, and that result replaced the first one only if the two \
+             placed the voxels of the mask more than 10 mm apart on average",
+        );
+        match rec["linear_check_used_mask"].as_bool() {
+            Some(true) => paragraph.push_str(" (here the masked result was used)."),
+            Some(false) => paragraph.push_str(" (here the first result was kept)."),
+            None => paragraph.push('.'),
+        }
+    }
     let leaddbs_syn = method && text(&rec["syn_preset"]) == Some("leaddbs");
     if leaddbs_syn {
         paragraph.push_str(

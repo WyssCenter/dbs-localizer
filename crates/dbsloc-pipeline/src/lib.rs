@@ -159,6 +159,7 @@ impl RunPlan {
             "norm_grid_source": self.norm_grid.source.as_str(),
             "ants_scrf": opts.ants_scrf,
             "syn_preset": opts.syn_preset.map(crate::options::SynPreset::as_str),
+            "linear_check_mask": opts.linear_check_mask,
             "scrf_mask": self.scrf_mask.as_ref().and_then(|r| r.as_ref().ok()).map(|p| p.to_string_lossy().into_owned()),
             "scrf_mask_error": self.scrf_mask.as_ref().and_then(|r| r.as_ref().err()),
             "lock_input_paths": lip,

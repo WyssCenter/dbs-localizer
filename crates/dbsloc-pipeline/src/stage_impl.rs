@@ -2383,6 +2383,7 @@ fn norm_channels_json(
     grid: &ResolvedNormGrid,
     scrf: Option<&ScrfMask>,
     syn_preset: crate::options::SynPreset,
+    linear_check: Option<&Path>,
     reg: Option<&Map<String, Value>>,
 ) -> Value {
     let engine = reg
@@ -2434,6 +2435,10 @@ fn norm_channels_json(
         json!(crate::template_catalog::infer_space(template)),
     );
     m.insert("syn_preset".into(), json!(syn_preset.as_str()));
+    m.insert("linear_check_mask".into(), json!(linear_check.is_some()));
+    if let Some(mask) = linear_check {
+        m.insert("linear_check_mask_file".into(), path_json(mask));
+    }
     m.insert("ants_scrf".into(), json!(scrf.is_some()));
     if let Some(scrf) = scrf {
         m.insert("scrf_mask".into(), path_json(&scrf.resolved));
@@ -2524,6 +2529,7 @@ pub fn approved_outputs_match(sub: &Subject, opts: &RunOptions) -> Result<(), St
     }
     scrf_approved_match(record.as_ref(), template, opts)?;
     syn_preset_approved_match(record.as_ref(), opts)?;
+    linear_check_approved_match(record.as_ref(), opts)?;
     let Some(rec) = record else {
         return Ok(());
     };
@@ -2670,6 +2676,58 @@ fn syn_preset_approved_match(record: Option<&Value>, opts: &RunOptions) -> Resul
         ));
     }
     Ok(())
+}
+
+/// The linear check part of [`approved_outputs_match`] (`specs/04` §5.2c): nothing when the run
+/// does not ask (`linear_check_mask` unset); otherwise the record's `linear_check_mask` must
+/// match, a missing record or key counting as off.
+fn linear_check_approved_match(record: Option<&Value>, opts: &RunOptions) -> Result<(), String> {
+    let Some(want) = opts.linear_check_mask else {
+        return Ok(());
+    };
+    let had = record
+        .and_then(|r| r.get("linear_check_mask"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if had != want {
+        let (made, asks) = if had {
+            ("with", "without it")
+        } else {
+            ("without", "for it")
+        };
+        return Err(format!(
+            "the approved outputs were made {made} the linear check (linear_check_mask), this run asks {asks}"
+        ));
+    }
+    Ok(())
+}
+
+/// The brain mask of the linear check (`specs/04` §5.2c): `brainmask.nii.gz` beside the template.
+/// Fails before any registration when the run is not on the wgpu backend (the ANTs backend has no
+/// linear check) or the file is missing.
+fn resolve_linear_check_mask(template: &Path, native: bool) -> PipelineResult<PathBuf> {
+    if !native {
+        return Err(PipelineError::Message(
+            "normalize: E_LINEAR_CHECK_backend: linear_check_mask runs only on the wgpu registration \
+             backend, this run uses ants (see the registration backend note above); leave linear_check_mask off \
+             or run on a GPU that fits the registration"
+                .into(),
+        ));
+    }
+    let mask = template
+        .parent()
+        .map(|d| d.join(crate::ct_recon::BRAIN_MASK_NAME))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| {
+            PipelineError::Message(format!(
+                "normalize: E_LINEAR_CHECK_mask: no {} beside the template {}",
+                crate::ct_recon::BRAIN_MASK_NAME,
+                template.display()
+            ))
+        })?;
+    crate::subcortical_mask::load_mask(&mask)
+        .map_err(|e| PipelineError::Message(format!("normalize: E_LINEAR_CHECK_mask: {e}")))?;
+    Ok(mask)
 }
 
 /// The coarse subcortical mask of the subcortical refine (`specs/04` §5.2a), resolved and checked
@@ -2973,6 +3031,12 @@ pub(crate) fn normalize_with(
         }
         (_, false) => None,
     };
+    let linear_check_file = if opts.linear_check_mask_on() {
+        Some(resolve_linear_check_mask(template, native.is_some())?)
+    } else {
+        None
+    };
+    let linear_check = linear_check_file.as_deref();
     let caps = native.and_then(|e| e.capacity_caps());
     let grid = crate::norm_grid::resolve(
         opts,
@@ -3125,6 +3189,7 @@ pub(crate) fn normalize_with(
                     cancel: tools.cancel,
                     scrf: scrf_mask,
                     syn,
+                    linear_check,
                 },
                 tx,
             )?;
@@ -3136,6 +3201,7 @@ pub(crate) fn normalize_with(
                 &grid,
                 scrf,
                 syn.preset,
+                linear_check,
                 Some(&reg_record(&tools.reg, Some(extra))),
             );
             stage_norm_affines(&staged, &transforms, &linear, &mut rec)?;
@@ -3242,6 +3308,7 @@ pub(crate) fn normalize_with(
             &grid,
             scrf,
             syn.preset,
+            None,
             Some(&reg_record(&tools.reg, None)),
         );
         stage_norm_affines(&staged, &transforms, &linear, &mut rec)?;
@@ -6025,6 +6092,156 @@ mod tests {
             assert!(rec.get(key).is_some(), "record lacks {key}: {rec}");
         }
         let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    fn write_brain_mask(case: &NormCase) -> PathBuf {
+        use fastwarp_reg::{Grid, Volume};
+        let mask = case.t1_tpl.parent().unwrap().join("brainmask.nii.gz");
+        let g = Grid::new(
+            [24, 24, 24],
+            [1.0; 3],
+            [0.0; 3],
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        )
+        .unwrap();
+        let data: Vec<f32> = (0..g.num_voxels())
+            .map(|lin| {
+                let [i, j, k] = g.ijk(lin);
+                f32::from(u8::from([i, j, k].iter().all(|v| (6..18).contains(v))))
+            })
+            .collect();
+        Volume::from_vec(g, data)
+            .unwrap()
+            .save_nifti(&mask)
+            .unwrap();
+        mask
+    }
+
+    #[test]
+    fn native_normalize_with_the_linear_check_hands_the_engine_the_masked_linear_stages() {
+        let mut case = norm_case_with("lcm_native", false, false, blob);
+        let mask = write_brain_mask(&case);
+        case.opts.linear_check_mask = Some(true);
+        let engine = crate::reg_backend::RecordingEngine::default();
+        let plans = engine.plans.clone();
+        let tools = native_tools(Box::new(engine));
+        let mut exec = never_exec;
+        normalize_with(&case.sub, &case.opts, &tools, &mut exec, None).unwrap();
+        let plans = plans.lock().unwrap();
+        assert_eq!(plans.len(), 1);
+        let plan = &plans[0];
+        assert_eq!(plan.syn.len(), 1);
+        assert!(plan.linear.iter().all(|l| l.mask.is_none()));
+        let check = plan.linear_check.as_ref().unwrap();
+        assert_eq!(check.stages.len(), plan.linear.len());
+        assert!(check.stages.iter().all(|s| s.mask.is_some()));
+        assert_eq!(check.threshold_mm, fastwarp_reg::stages::LINEAR_CHECK_MM);
+        assert_eq!(check.mask.grid().size(), [12, 12, 12]);
+        let rec = read_record(&case);
+        assert_eq!(rec["linear_check_mask"], json!(true));
+        assert_eq!(rec["linear_check_mask_file"], path_json(&mask));
+        assert!(rec["linear_check_used_mask"].is_boolean(), "{rec}");
+        assert!(rec["linear_check_distance_mm"].is_number(), "{rec}");
+        assert!(rec["reg_syn_levels"].is_array());
+        assert!(rec.get("reg_scrf_levels").is_none());
+        assert!(no_partials(&case.sub.norm_dir));
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn native_normalize_without_the_linear_check_keeps_the_plain_registration() {
+        for ask in [None, Some(false)] {
+            let mut case = norm_case_with("lcm_off", false, false, blob);
+            write_brain_mask(&case);
+            case.opts.linear_check_mask = ask;
+            let engine = crate::reg_backend::RecordingEngine::default();
+            let plans = engine.plans.clone();
+            let tools = native_tools(Box::new(engine));
+            let mut exec = never_exec;
+            normalize_with(&case.sub, &case.opts, &tools, &mut exec, None).unwrap();
+            assert!(
+                plans.lock().unwrap().is_empty(),
+                "plain run uses register()"
+            );
+            let rec = read_record(&case);
+            assert_eq!(rec["linear_check_mask"], json!(false));
+            assert!(rec.get("linear_check_used_mask").is_none());
+            assert!(rec.get("linear_check_mask_file").is_none());
+            let _ = std::fs::remove_dir_all(&case.root);
+        }
+    }
+
+    #[test]
+    fn the_linear_check_with_scrf_adds_both_to_the_stage_plan() {
+        let (mut case, _mask, _root) = scrf_case("lcm_scrf", false, blob);
+        write_brain_mask(&case);
+        case.opts.linear_check_mask = Some(true);
+        let engine = crate::reg_backend::RecordingEngine::default();
+        let plans = engine.plans.clone();
+        let tools = native_tools(Box::new(engine));
+        let mut exec = never_exec;
+        normalize_with(&case.sub, &case.opts, &tools, &mut exec, None).unwrap();
+        let plan = plans.lock().unwrap()[0].clone();
+        assert_eq!(plan.syn.len(), 2);
+        assert!(plan.linear_check.is_some());
+        let rec = read_record(&case);
+        assert_eq!(rec["ants_scrf"], json!(true));
+        assert_eq!(rec["linear_check_mask"], json!(true));
+        assert_eq!(rec["reg_scrf_levels"].as_array().map(Vec::len), Some(2));
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn the_linear_check_fails_clearly_on_ants_or_without_a_brain_mask() {
+        let mut case = norm_case_with("lcm_ants", false, false, blob);
+        write_brain_mask(&case);
+        case.opts.linear_check_mask = Some(true);
+        let (res, calls) = run_fake(&case, false);
+        let e = res.unwrap_err().to_string();
+        assert!(e.starts_with("normalize: E_LINEAR_CHECK_backend: "), "{e}");
+        assert!(calls.is_empty(), "no registration may start: {calls:?}");
+        let _ = std::fs::remove_dir_all(&case.root);
+
+        let mut case = norm_case_with("lcm_nomask", false, false, blob);
+        case.opts.linear_check_mask = Some(true);
+        let tools = native_tools(Box::new(crate::reg_backend::RecordingEngine::default()));
+        let mut exec = never_exec;
+        let e = normalize_with(&case.sub, &case.opts, &tools, &mut exec, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.starts_with("normalize: E_LINEAR_CHECK_mask: no brainmask.nii.gz"),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn an_approved_normalization_is_compared_with_the_linear_check_only_when_asked() {
+        let mut opts = RunOptions::new("/data", "01");
+        let on = json!({"linear_check_mask": true});
+        let off = json!({"linear_check_mask": false});
+        let old = json!({"method": "ants_syn"});
+        for rec in [Some(&on), Some(&off), Some(&old), None] {
+            assert!(linear_check_approved_match(rec, &opts).is_ok());
+        }
+        opts.linear_check_mask = Some(true);
+        assert!(linear_check_approved_match(Some(&on), &opts).is_ok());
+        let e = linear_check_approved_match(Some(&off), &opts).unwrap_err();
+        assert!(
+            e.contains("made without the linear check (linear_check_mask), this run asks for it"),
+            "{e}"
+        );
+        assert!(linear_check_approved_match(Some(&old), &opts).is_err());
+        assert!(linear_check_approved_match(None, &opts).is_err());
+        opts.linear_check_mask = Some(false);
+        assert!(linear_check_approved_match(Some(&off), &opts).is_ok());
+        assert!(linear_check_approved_match(Some(&old), &opts).is_ok());
+        let e = linear_check_approved_match(Some(&on), &opts).unwrap_err();
+        assert!(
+            e.contains("made with the linear check (linear_check_mask), this run asks without it"),
+            "{e}"
+        );
     }
 
     #[test]
