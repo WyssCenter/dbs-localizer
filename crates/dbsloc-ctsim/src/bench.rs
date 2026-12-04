@@ -8,9 +8,9 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::case::{simulate_case, CaseOutput, CaseSpec, Envelope, LeadTruth};
+use crate::case::{simulate_case, CaseOutput, CaseSpec, Envelope, LeadTruth, VERSION};
 use crate::error::{Result, SimError};
-use crate::geometry::{GeometryOverrides, LeadModel, Perturbation};
+use crate::geometry::{GeometryOverrides, LeadModel, Perturbation, PieceShape};
 use crate::nifti::{self, NiftiI16};
 use crate::vec3::{add, cross, dot, scale, unit, wrap_deg, V3};
 
@@ -816,11 +816,61 @@ fn comparison(directional: &[&LeadResult], reference: &[LeadResult]) -> Vec<Verd
     ]
 }
 
+fn curved_pieces(r: &LeadResult) -> bool {
+    r.geometry.sensight_pieces == Some(PieceShape::Curved90)
+}
+
+/// The SenSight piece-shape variants side by side: the curved 90° pieces of the real-CT
+/// evidence are kept out of S1-S8 and reported here only, against the manual-derived pieces
+/// at the same polar angles.
+fn piece_shapes(original: &[&LeadResult]) -> Vec<Verdict> {
+    let polars: Vec<f64> = original
+        .iter()
+        .filter(|r| curved_pieces(r))
+        .map(|r| r.polar_deg)
+        .collect();
+    let mut out = Vec::new();
+    for (name, curved) in [("manual", false), ("curved 90", true)] {
+        let leads: Vec<&LeadResult> = original
+            .iter()
+            .copied()
+            .filter(|r| r.family == "sensight" && curved_pieces(r) == curved)
+            .filter(|r| polars.iter().any(|p| (p - r.polar_deg).abs() < 1e-9))
+            .collect();
+        if leads.is_empty() {
+            continue;
+        }
+        let resolved = leads.iter().filter(|r| r.status == "resolved").count();
+        let errs: Vec<f64> = leads
+            .iter()
+            .filter(|r| estimated(r))
+            .filter_map(|r| r.error_deg.map(f64::abs))
+            .collect();
+        let m = errs.iter().sum::<f64>() / errs.len().max(1) as f64;
+        out.push(report(
+            "pieces",
+            &format!("SenSight pieces {name}: resolved fraction, mean error"),
+            leads.len(),
+            format!(
+                "{:.3}, {m:.2}° (n = {})",
+                frac(resolved, leads.len()),
+                errs.len()
+            ),
+        ));
+    }
+    out
+}
+
 /// Acceptance verdicts of specs/20 §16.4 (S1–S8) over the leads scored.
 pub fn verdicts(all: &[LeadResult], reference: Option<&[LeadResult]>) -> Vec<Verdict> {
-    let results: Vec<&LeadResult> = all
+    let original: Vec<&LeadResult> = all
         .iter()
         .filter(|r| r.variant == Variant::Original)
+        .collect();
+    let results: Vec<&LeadResult> = original
+        .iter()
+        .copied()
+        .filter(|r| !curved_pieces(r))
         .collect();
     let directional: Vec<&LeadResult> = results
         .iter()
@@ -960,11 +1010,13 @@ pub fn verdicts(all: &[LeadResult], reference: Option<&[LeadResult]>) -> Vec<Ver
         format!("{:.3}", frac(low, null.len())),
         frac(low, null.len()) >= 0.99,
     ));
-    out.extend(invariance(all));
+    let kept: Vec<LeadResult> = all.iter().filter(|r| !curved_pieces(r)).cloned().collect();
+    out.extend(invariance(&kept));
     out.extend(sensitivity(&directional));
     if let Some(reference) = reference {
         out.extend(comparison(&directional, reference));
     }
+    out.extend(piece_shapes(&original));
     out
 }
 
@@ -1015,6 +1067,15 @@ pub fn run(opts: &Options) -> Result<(Vec<LeadResult>, Vec<Verdict>)> {
     let reference: Option<Vec<LeadResult>> = match &opts.reference {
         Some(path) => {
             let v = read_json(path)?;
+            for (key, want) in [("set", opts.set.as_str()), ("version", VERSION)] {
+                let got = v.get(key).and_then(Value::as_str).unwrap_or("none");
+                if got != want {
+                    return Err(SimError::Reference {
+                        path: path.clone(),
+                        why: format!("{key} {got}, this run {want}"),
+                    });
+                }
+            }
             let leads = v.get("leads").cloned().unwrap_or(Value::Null);
             Some(
                 serde_json::from_value(leads).map_err(|source| SimError::Json {
@@ -1050,12 +1111,13 @@ pub fn run(opts: &Options) -> Result<(Vec<LeadResult>, Vec<Verdict>)> {
     }
     let v = verdicts(&results, reference.as_deref());
     let json_path = opts.out.join(format!("bench-{}.json", opts.set));
-    let text =
-        serde_json::to_string_pretty(&json!({"set": opts.set, "verdicts": v, "leads": results}))
-            .map_err(|source| SimError::Json {
-                path: json_path.clone(),
-                source,
-            })?;
+    let text = serde_json::to_string_pretty(
+        &json!({"set": opts.set, "version": VERSION, "verdicts": v, "leads": results}),
+    )
+    .map_err(|source| SimError::Json {
+        path: json_path.clone(),
+        source,
+    })?;
     std::fs::write(&json_path, text).map_err(|source| SimError::Write {
         path: json_path.clone(),
         source,

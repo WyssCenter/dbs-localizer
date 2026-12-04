@@ -9,6 +9,7 @@ use crate::fft::Fft;
 #[serde(rename_all = "snake_case")]
 pub enum Kernel {
     Soft,
+    Medium,
     Standard,
     Bone,
 }
@@ -18,6 +19,7 @@ impl Kernel {
     pub fn hann_cutoff(self) -> Option<f64> {
         match self {
             Kernel::Soft => Some(0.5),
+            Kernel::Medium => Some(0.65),
             Kernel::Standard => Some(0.8),
             Kernel::Bone => None,
         }
@@ -26,6 +28,7 @@ impl Kernel {
     pub fn dicom_name(self) -> &'static str {
         match self {
             Kernel::Soft => "SOFT",
+            Kernel::Medium => "MEDIUM",
             Kernel::Standard => "STANDARD",
             Kernel::Bone => "BONE",
         }

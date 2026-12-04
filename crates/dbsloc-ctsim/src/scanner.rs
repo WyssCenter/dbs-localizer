@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SimError};
 use crate::phantom::Phantom;
-use crate::physics::Physics;
+use crate::physics::{Paths, Physics};
 use crate::recon::{FanFilter, Kernel};
 use crate::rng::ChaCha8;
 use crate::vec3::V3;
@@ -36,6 +36,26 @@ pub struct Protocol {
     /// Photons per ray; `None` = noise-free.
     pub i0: Option<f64>,
     pub sigma_det_channels: f64,
+    /// Focal spot width (FWHM, mm); blurs the projections by its image at the isocentre,
+    /// `f · (SDD − SID) / SID` on the detector. Default 0 (none); sweep levels
+    /// `FOCAL_SPOT_LEVELS_MM`.
+    #[serde(default = "default_focal_spot")]
+    pub focal_spot_mm: f64,
+    /// Scatter left after the scanner's scatter correction, as a fraction of the metal-free
+    /// primary signal of the same ray: it fills the shadow of the metal, lowering the metal's
+    /// reconstructed values and deepening the streaks. The scanner's water calibration removes
+    /// it from metal-free rays, so the signal is divided by `1 + scatter_residual`. Default 0;
+    /// sweep levels `SCATTER_LEVELS`.
+    #[serde(default = "default_scatter")]
+    pub scatter_residual: f64,
+    /// Lowest signal (photons per ray) kept before the logarithm: photon starvation and the
+    /// electronic noise floor cap the line integrals of rays through metal.
+    #[serde(default = "default_count_floor")]
+    pub count_floor: f64,
+    /// Slice sensitivity profile FWHM as a multiple of the nominal slice thickness (spiral
+    /// reconstructions broaden it). Default 1; sweep levels `PROFILE_FACTOR_LEVELS`.
+    #[serde(default = "default_profile_factor")]
+    pub profile_fwhm_factor: f64,
     pub kernel: Kernel,
     pub pixel_mm: f64,
     /// Region of interest (mm, in-plane); `None` = both leads plus the margin. A given size
@@ -49,6 +69,39 @@ pub struct Protocol {
 
 fn default_slab_margin() -> f64 {
     5.0
+}
+
+/// Sweep levels of the realism parameters (specs/20 §15 *Sim-to-real realism*). The defaults
+/// keep the earlier behaviour; the levels bracket the in-plane blur 0.76 mm, axial blur
+/// 0.55-0.7 mm and metal contrast of the sim-to-real research note of 2026-12-04, whose values
+/// await the owner's sign-off. Focal spot: nominal size (mm, assumed), the small focal spot of
+/// head CT tubes.
+pub const FOCAL_SPOT_LEVELS_MM: [f64; 1] = [0.9];
+/// Residual scatter after the grid and the scanner's correction, fraction of the metal-free
+/// primary (assumed).
+pub const SCATTER_LEVELS: [f64; 2] = [0.03, 0.06];
+/// Slice-profile FWHM over the nominal thickness (assumed: helical z-interpolation).
+pub const PROFILE_FACTOR_LEVELS: [f64; 2] = [1.3, 1.6];
+pub const FOCAL_SPOT_MM: f64 = 0.0;
+pub const SCATTER_RESIDUAL: f64 = 0.0;
+pub const PROFILE_FWHM_FACTOR: f64 = 1.0;
+
+fn default_focal_spot() -> f64 {
+    FOCAL_SPOT_MM
+}
+
+pub const COUNT_FLOOR: f64 = 1.0;
+
+fn default_count_floor() -> f64 {
+    COUNT_FLOOR
+}
+
+fn default_scatter() -> f64 {
+    SCATTER_RESIDUAL
+}
+
+fn default_profile_factor() -> f64 {
+    PROFILE_FWHM_FACTOR
 }
 
 impl Default for Protocol {
@@ -71,6 +124,10 @@ impl Default for Protocol {
             aperture_samples: 2,
             i0: Some(3e5),
             sigma_det_channels: 0.4,
+            focal_spot_mm: FOCAL_SPOT_MM,
+            scatter_residual: SCATTER_RESIDUAL,
+            count_floor: COUNT_FLOOR,
+            profile_fwhm_factor: PROFILE_FWHM_FACTOR,
             kernel: Kernel::Standard,
             pixel_mm: 0.45,
             roi_mm: None,
@@ -103,9 +160,20 @@ impl Protocol {
         self.spacing_mm / self.tilt_deg.to_radians().cos()
     }
 
+    /// Total Gaussian blur of the projections (channels): detector blur and focal spot.
+    pub fn blur_channels(&self) -> f64 {
+        let m = (self.source_detector_mm - self.source_isocentre_mm) / self.source_isocentre_mm;
+        let focal = self.focal_spot_mm * m / (2.0 * (2.0 * 2f64.ln()).sqrt()) / self.channel_mm;
+        self.sigma_det_channels.hypot(focal)
+    }
+
+    pub fn profile_fwhm_mm(&self) -> f64 {
+        self.slice_thickness_mm * self.profile_fwhm_factor
+    }
+
     /// Sub-slice offsets along the slice normal (mm) and their weights (sum 1).
     pub fn sub_slice_profile(&self) -> Vec<(f64, f64)> {
-        let t = self.slice_thickness_mm;
+        let t = self.profile_fwhm_mm();
         let a = 0.5 * self.profile_plateau * t;
         let b = 0.5 * self.profile_base * t;
         let k = self.sub_slices.max(1);
@@ -280,6 +348,8 @@ pub fn scan(phantom: &Phantom, p: &Protocol, plan: &SlabPlan, seed: u64) -> Resu
                     Vec::new()
                 };
                 let mut inten = vec![0.0; n_ch];
+                let mut background = vec![0.0; n_ch];
+                let scatter = p.scatter_residual > 0.0;
                 for &(off, w) in &profile {
                     let o = [nrm[0] * off, nrm[1] * off, oz + nrm[2] * off];
                     let src = [
@@ -287,7 +357,7 @@ pub fn scan(phantom: &Phantom, p: &Protocol, plan: &SlabPlan, seed: u64) -> Resu
                         o[1] + dist * (cb * e1[1] + sb * e2[1]),
                         o[2] + dist * (cb * e1[2] + sb * e2[2]),
                     ];
-                    for (c, out) in inten.iter_mut().enumerate() {
+                    for (c, (out, bg)) in inten.iter_mut().zip(background.iter_mut()).enumerate() {
                         let (paths, detailed) = phantom.trace(src, centre_dirs[c], detail_margin);
                         let t = if a_n > 1 && detailed {
                             sub_dirs[c * a_n..(c + 1) * a_n]
@@ -298,21 +368,26 @@ pub fn scan(phantom: &Phantom, p: &Protocol, plan: &SlabPlan, seed: u64) -> Resu
                         } else {
                             phys.transmission(&paths)
                         };
+                        if scatter {
+                            *bg += w * phys.transmission(&Paths { ptir: 0.0, ..paths });
+                        }
                         *out += w * t;
                     }
                 }
                 let mut rng = ChaCha8::new(seed, 1 + (j * p.views + v) as u64);
                 let mut lines: Vec<f64> = inten
                     .iter()
-                    .map(|&i| {
+                    .zip(&background)
+                    .map(|(&i, &b)| {
+                        let i = (i + p.scatter_residual * b) / (1.0 + p.scatter_residual);
                         let line = match p.i0 {
-                            Some(i0) => -(rng.poisson(i0 * i).max(1.0) / i0).ln(),
+                            Some(i0) => -(rng.poisson(i0 * i).max(p.count_floor) / i0).ln(),
                             None => -i.max(1e-300).ln(),
                         };
                         phys.water_precorrect(line)
                     })
                     .collect();
-                blur(&mut lines, p.sigma_det_channels);
+                blur(&mut lines, p.blur_channels());
                 for (c, l) in lines.iter_mut().enumerate() {
                     *l *= dist * gamma(c as f64).cos();
                 }
@@ -383,7 +458,8 @@ mod tests {
             .map(|x| x.0)
             .collect();
         let width = above[above.len() - 1] - above[0];
-        assert!((width - 2.0).abs() < 0.02, "{width}");
+        assert!((width - p.profile_fwhm_mm()).abs() < 0.02, "{width}");
+        assert!((p.profile_fwhm_mm() - 2.0 * p.profile_fwhm_factor).abs() < 1e-12);
         let s: f64 = Protocol::default()
             .sub_slice_profile()
             .iter()

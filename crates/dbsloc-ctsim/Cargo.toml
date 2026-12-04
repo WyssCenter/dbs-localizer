@@ -1,6 +1,6 @@
 [package]
 name = "dbsloc-ctsim"
-version.workspace = true
+version = "0.2.1"
 publish = false
 edition = "2021"
 description = "CT simulator for testing the lead-rotation detector (specs/20 §15); test-only, never a dependency of the pipeline"

@@ -3,10 +3,13 @@
 
 use crate::case::CaseSpec;
 use crate::error::{Result, SimError};
-use crate::geometry::{GeometryOverrides, LeadModel, PerturbScale, WALL_RANGE_MM};
+use crate::geometry::{
+    GeometryOverrides, LeadModel, PerturbScale, PieceShape, CONDUCTOR_FILL_LEVELS,
+    MARKER_OFFSETS_MM, WALL_RANGE_MM,
+};
 use crate::recon::Kernel;
 use crate::rng::ChaCha8;
-use crate::scanner::Protocol;
+use crate::scanner::{Protocol, FOCAL_SPOT_LEVELS_MM, PROFILE_FACTOR_LEVELS, SCATTER_LEVELS};
 
 pub const SETS: [&str; 3] = ["quick", "full", "null"];
 const BASE_SEED: u64 = 0x2026_1203;
@@ -23,6 +26,13 @@ pub const DIRECTIONAL: [LeadModel; 7] = [
 ];
 
 pub const RING_MODEL: LeadModel = LeadModel::Medtronic3389;
+
+pub const GRID_POLARS_DEG: [f64; 7] = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+pub const SWEEP_POLARS_DEG: [f64; 3] = [0.0, 30.0, 50.0];
+pub const QUICK_POLARS_DEG: [f64; 2] = [10.0, 40.0];
+/// Polar angles of the `polar steep` sweep: real SenSight leads lie 34-54° from the slice
+/// normal (sim-to-real research note of 2026-12-04, pending the owner's sign-off).
+pub const STEEP_POLARS_DEG: [f64; 3] = [45.0, 55.0, 70.0];
 
 fn seed(set: &str, index: usize) -> u64 {
     let tag = set
@@ -77,7 +87,7 @@ pub fn quick() -> Vec<CaseSpec> {
         RING_MODEL,
     ] {
         for theta in [25.0, 150.0, -95.0] {
-            for polar in [10.0, 40.0] {
+            for polar in QUICK_POLARS_DEG {
                 b.push(base(model, theta, polar, Protocol::quick()));
             }
         }
@@ -95,7 +105,7 @@ pub fn full() -> Vec<CaseSpec> {
     let mut rng = ChaCha8::new(BASE_SEED, 7);
     for model in DIRECTIONAL {
         for r in 0..24 {
-            for polar in [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0] {
+            for polar in GRID_POLARS_DEG {
                 let theta = crate::vec3::wrap_deg(15.0 * r as f64 + rng.range(0.0, 15.0));
                 b.push(base(model, theta, polar, Protocol::default()));
             }
@@ -128,6 +138,10 @@ pub fn full() -> Vec<CaseSpec> {
             Box::new(|c| c.protocol.kernel = Kernel::Soft),
         ),
         (
+            "kernel medium".into(),
+            Box::new(|c| c.protocol.kernel = Kernel::Medium),
+        ),
+        (
             "kernel bone".into(),
             Box::new(|c| c.protocol.kernel = Kernel::Bone),
         ),
@@ -151,10 +165,40 @@ pub fn full() -> Vec<CaseSpec> {
             Box::new(move |c| c.geometry.wall_mm = Some(wall)),
         ));
     }
+    for f in FOCAL_SPOT_LEVELS_MM {
+        sweeps.push((
+            format!("focal spot {f}"),
+            Box::new(move |c| c.protocol.focal_spot_mm = f),
+        ));
+    }
+    for f in PROFILE_FACTOR_LEVELS {
+        sweeps.push((
+            format!("slice profile {f}"),
+            Box::new(move |c| c.protocol.profile_fwhm_factor = f),
+        ));
+    }
+    for s in SCATTER_LEVELS {
+        sweeps.push((
+            format!("scatter {s}"),
+            Box::new(move |c| c.protocol.scatter_residual = s),
+        ));
+    }
+    for f in CONDUCTOR_FILL_LEVELS {
+        sweeps.push((
+            format!("conductor fill {f}"),
+            Box::new(move |c| c.geometry.conductor_fill = Some(f)),
+        ));
+    }
+    for m in MARKER_OFFSETS_MM {
+        sweeps.push((
+            format!("marker offset {m}"),
+            Box::new(move |c| c.geometry.marker_offset_mm = Some(m)),
+        ));
+    }
     for (name, apply) in &sweeps {
         for model in DIRECTIONAL {
             for r in 0..6 {
-                for polar in [0.0, 30.0, 50.0] {
+                for polar in SWEEP_POLARS_DEG {
                     let theta = crate::vec3::wrap_deg(60.0 * r as f64 + rng.range(0.0, 60.0));
                     let mut c = base(model, theta, polar, Protocol::default());
                     apply(&mut c);
@@ -171,13 +215,34 @@ pub fn full() -> Vec<CaseSpec> {
             };
             let arc = lo + (hi - lo) * step as f64 / 3.0;
             for r in 0..6 {
-                for polar in [0.0, 30.0, 50.0] {
+                for polar in SWEEP_POLARS_DEG {
                     let theta = crate::vec3::wrap_deg(60.0 * r as f64 + rng.range(0.0, 60.0));
                     let mut c = base(model, theta, polar, Protocol::default());
                     c.geometry.marker_solid_arc_deg = Some(arc);
                     c.factor = format!("marker arc {arc}");
                     b.push(c);
                 }
+            }
+        }
+    }
+    for model in DIRECTIONAL.into_iter().filter(|m| m.family() == "sensight") {
+        for r in 0..12 {
+            for polar in SWEEP_POLARS_DEG {
+                let theta = crate::vec3::wrap_deg(30.0 * r as f64 + rng.range(0.0, 30.0));
+                let mut c = base(model, theta, polar, Protocol::default());
+                c.geometry.sensight_pieces = Some(PieceShape::Curved90);
+                c.factor = "sensight pieces curved 90".into();
+                b.push(c);
+            }
+        }
+    }
+    for model in DIRECTIONAL {
+        for r in 0..12 {
+            for polar in STEEP_POLARS_DEG {
+                let theta = crate::vec3::wrap_deg(30.0 * r as f64 + rng.range(0.0, 30.0));
+                let mut c = base(model, theta, polar, Protocol::default());
+                c.factor = "polar steep".into();
+                b.push(c);
             }
         }
     }
@@ -228,7 +293,16 @@ mod tests {
             .iter()
             .all(|c| c.protocol.views == 576 && c.protocol.slices == 0));
         let f = full();
-        assert_eq!(f.len(), 7 * 24 * 7 + 14 * 7 * 18 + 4 * 5 * 18);
+        assert_eq!(
+            f.len(),
+            7 * 24 * 7 + 25 * 7 * 18 + 4 * 5 * 18 + 2 * 12 * 3 + 7 * 12 * 3
+        );
+        assert!(f.iter().filter(|c| c.factor == "grid").all(|c| c.geometry
+            == GeometryOverrides::default()
+            && c.protocol == Protocol::default()));
+        assert!(f
+            .iter()
+            .any(|c| c.geometry.sensight_pieces == Some(PieceShape::Curved90)));
         assert!(
             f.iter()
                 .any(|c| c.geometry.marker_solid_arc_deg == Some(60.0)
