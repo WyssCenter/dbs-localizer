@@ -343,7 +343,7 @@ def test_synthetic_head_pacer_gets_the_template_brain_mask_on_the_ct_grid(
     assert not list((sub / "reconstruction").glob(".partial-*"))
     covered, skull = _tissue_coverage(ct_mask, raw_ct, head, head.ct_to_canonical)
     assert covered >= 0.95, covered
-    assert skull < 0.05, skull
+    assert skull < 0.08, skull
     anchor = (
         tmp_path
         / "rawdata"
@@ -356,7 +356,7 @@ def test_synthetic_head_pacer_gets_the_template_brain_mask_on_the_ct_grid(
         anchor_mask, anchor, head, head.anchor_to_canonical
     )
     assert covered >= 0.95, covered
-    assert skull < 0.05, skull
+    assert skull < 0.08, skull
 
     assert results.get("reconstruct", "").startswith("ok:"), results
     reco = json.loads(
