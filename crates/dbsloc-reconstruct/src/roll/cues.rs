@@ -4,7 +4,7 @@
 use super::geom::{Ct, LeadFrame};
 use super::model::LeadModel;
 use super::nnls::solve_nonneg;
-use super::slice_model::{gauss_hermite, rotate_harmonics, Harmonics, HARMONICS};
+use super::slice_model::{gauss_hermite, rotate_harmonics, Harmonics, C64, HARMONICS};
 use crate::math::{add3, scale3};
 
 pub const THETA_STEPS: usize = 360;
@@ -98,10 +98,23 @@ impl SliceTemplates {
     }
 }
 
+pub type Nuisance = [Option<C64>; HARMONICS];
+
+pub const NO_NUISANCE: Nuisance = [None; HARMONICS];
+
 pub fn residual_at(
     observed: &[Harmonics],
     templates: &[(Harmonics, Harmonics)],
     var: &Variances,
+) -> (f64, f64, [f64; 2]) {
+    residual_with(observed, templates, var, &NO_NUISANCE)
+}
+
+pub fn residual_with(
+    observed: &[Harmonics],
+    templates: &[(Harmonics, Harmonics)],
+    var: &Variances,
+    nuisance: &Nuisance,
 ) -> (f64, f64, [f64; 2]) {
     let mut gram = vec![vec![0.0; 2]; 2];
     let mut rhs = vec![0.0; 2];
@@ -111,6 +124,17 @@ pub fn residual_at(
             for h in 0..HARMONICS {
                 let w = 1.0 / var[band][h];
                 let (zv, s, m) = (z[band][h], ts[band][h], tm[band][h]);
+                if let Some(q) = nuisance[h] {
+                    let (zi, si, mi) = ((q * zv).im, (q * s).im, (q * m).im);
+                    r0 += zi * zi * w;
+                    gram[0][0] += si * si * w;
+                    gram[1][1] += mi * mi * w;
+                    gram[0][1] += si * mi * w;
+                    gram[1][0] += si * mi * w;
+                    rhs[0] += si * zi * w;
+                    rhs[1] += mi * zi * w;
+                    continue;
+                }
                 r0 += zv.norm_sqr() * w;
                 gram[0][0] += s.norm_sqr() * w;
                 gram[1][1] += m.norm_sqr() * w;
@@ -131,6 +155,15 @@ pub fn profile_cue(
     templates: &[SliceTemplates],
     var: &Variances,
 ) -> CueResult {
+    profile_cue_with(observed, templates, var, &NO_NUISANCE)
+}
+
+pub fn profile_cue_with(
+    observed: &[Harmonics],
+    templates: &[SliceTemplates],
+    var: &Variances,
+    nuisance: &Nuisance,
+) -> CueResult {
     if observed.is_empty() {
         return CueResult::empty();
     }
@@ -140,13 +173,14 @@ pub fn profile_cue(
     for i in 0..THETA_STEPS {
         let theta = i as f64;
         let at: Vec<(Harmonics, Harmonics)> = templates.iter().map(|t| t.at(theta)).collect();
-        let (r0, r, a) = residual_at(observed, &at, var);
+        let (r0, r, a) = residual_with(observed, &at, var, nuisance);
         ell.push(0.5 * (r0 - r));
         residual.push(r);
         amps.push(a);
     }
     let best = argmax(&ell);
-    let dof = (observed.len() * 2 * HARMONICS * 2) as f64 - 2.0;
+    let dropped = nuisance.iter().filter(|q| q.is_some()).count();
+    let dof = (observed.len() * 2 * (HARMONICS * 2 - dropped)) as f64 - 2.0;
     CueResult {
         tau: (residual[best] / dof.max(1.0)).max(1.0),
         dof,
@@ -423,6 +457,34 @@ mod tests {
         assert_eq!(cue.tau, 1.0);
         assert_eq!(cue.dof, 30.0);
         assert!((cue.signal() - 36.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_tilt_nuisance_ignores_a_pattern_symmetric_about_the_tilt_plane() {
+        let templates = [rotating_template(2.0, 3)];
+        let truth = 25.0f64;
+        let omega_n = 70f64.to_radians();
+        let mut z = zero_harmonics();
+        z[0][2] = C64::from_polar(5.0, -3.0 * truth.to_radians());
+        for (h, amp) in [(2usize, 40.0), (4, 25.0)] {
+            z[0][h - 1] = C64::from_polar(amp, -(h as f64) * omega_n);
+            z[1][h - 1] = C64::from_polar(-0.5 * amp, -(h as f64) * omega_n);
+        }
+        let mut nuisance = NO_NUISANCE;
+        for h in [2usize, 4] {
+            nuisance[h - 1] = Some(C64::from_polar(1.0, h as f64 * omega_n));
+        }
+        let plain = profile_cue(&[z], &templates, &unit_var());
+        let with = profile_cue_with(&[z], &templates, &unit_var(), &nuisance);
+        assert!(plain.tau > 50.0, "{}", plain.tau);
+        assert!((with.tau - 1.0).abs() < 1e-9, "{}", with.tau);
+        assert_eq!(with.dof, plain.dof - 4.0);
+        assert_eq!(with.best_deg % 120.0, truth);
+        assert!((with.ell[25] - plain.ell[25]).abs() < 1e-9);
+        let mut odd = z;
+        odd[0][1] = C64::from_polar(60.0, -2.0 * omega_n + 0.5);
+        let kept = profile_cue_with(&[odd], &templates, &unit_var(), &nuisance);
+        assert!(kept.tau > 10.0, "{}", kept.tau);
     }
 
     #[test]

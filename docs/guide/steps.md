@@ -149,6 +149,12 @@ metal parts of the lead model, at every roll angle. Each lead gets one of these 
 - **low_signal**: the roll cannot be determined from this image (for example thick slices or a
   lead tilted strongly against the slices); the markers are left as they were.
 
+A next version, `roll_fusion_v2` (also experimental, same leads, not chosen automatically), follows
+a slightly bent lead axis, ignores a pattern of the segmented contacts that comes from the lead's
+tilt against the CT slices, and widens the 95 % interval when its separate pieces of evidence
+disagree. To try it, set `orientation_method` to `roll_fusion_v2` (or
+`DBSLOC_ORIENTATION_METHOD=roll_fusion_v2`); `roll_fusion_v1` stays available.
+
 Specification: [`specs/06_orientation.md`](../../specs/06_orientation.md) and
 [`specs/20_rotation_detection.md`](../../specs/20_rotation_detection.md).
 
