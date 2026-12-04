@@ -14,7 +14,7 @@ use crate::nifti;
 use crate::phantom::{Body, LeadInstance, LeadVolume, Phantom, Region};
 use crate::physics::Material;
 use crate::rng::ChaCha8;
-use crate::scanner::{scan, slice_axes, to_int16, Protocol, SlabPlan};
+use crate::scanner::{clip_then_blur, scan, slice_axes, to_int16, Protocol, SlabPlan};
 use crate::vec3::{add, axpy, cross, dot, scale, sub, unit, wrap_deg, V3};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -24,10 +24,11 @@ pub const LEAD_VOXEL_MM: f64 = 0.025;
 /// and never less than `Protocol::roi_margin_mm`.
 pub const BORDER_RHO_MM: f64 = 6.0;
 pub const BORDER_EXTRA_MM: f64 = 4.0;
-/// Polar-angle limits of the envelopes of specs/20 §16.4: core up to 40°, extended up to 55°,
-/// outside beyond (a change to 45° / 60° is proposed in the spec, pending the owner).
-pub const CORE_POLAR_MAX_DEG: f64 = 40.0;
-pub const EXTENDED_POLAR_MAX_DEG: f64 = 55.0;
+/// Polar-angle limits of the envelopes of specs/20 §16.4: core up to 45°, extended up to 60°,
+/// outside beyond (40° / 55° before version 0.3; clinical SenSight leads lie 34-54° from the
+/// slice normal).
+pub const CORE_POLAR_MAX_DEG: f64 = 45.0;
+pub const EXTENDED_POLAR_MAX_DEG: f64 = 60.0;
 
 /// In-plane margin (mm) a lead with axis `u` needs on slices with unit normal `n`.
 pub fn border_margin_mm(u: V3, n: V3) -> f64 {
@@ -54,7 +55,7 @@ pub struct CaseSpec {
     /// What the case varies: `grid` or the one-factor sweep it belongs to.
     pub factor: String,
     /// Values for the simulator's own geometry assumptions (wall, marker arc).
-    #[serde(default)]
+    #[serde(default = "GeometryOverrides::version_0_2")]
     pub geometry: GeometryOverrides,
     /// The left lead mirrors the right one about x = 0 in head position, trajectory, roll and
     /// reconstruction error and copies its perturbation unchanged (specs/06 §10.7 mirror
@@ -84,7 +85,7 @@ impl CaseSpec {
         {
             return Envelope::Outside;
         }
-        let default_noise = p.i0.is_some_and(|i| (i - 3e5).abs() < 1.0);
+        let default_noise = p.i0.is_some_and(|i| (i - crate::scanner::I0).abs() < 1.0);
         if self.polar_deg > CORE_POLAR_MAX_DEG + 1e-9
             || (t > 1.0 + 1e-9 && t <= 2.0 + 1e-9)
             || p.tilt_deg.abs() > 1e-9
@@ -402,7 +403,8 @@ pub fn simulate_case(spec: &CaseSpec, root: &Path) -> Result<CaseOutput> {
         inclusions: Vec::new(),
         leads: placed.into_iter().map(|q| q.instance).collect(),
     };
-    let vol = scan(&phantom, p, &plan, spec.seed)?;
+    let mut vol = scan(&phantom, p, &plan, spec.seed)?;
+    clip_then_blur(&mut vol, p);
     let data = to_int16(&vol, p.extended_hu);
 
     let dataset = root.join(&spec.id);

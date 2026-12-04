@@ -5,11 +5,14 @@ use crate::case::CaseSpec;
 use crate::error::{Result, SimError};
 use crate::geometry::{
     GeometryOverrides, LeadModel, PerturbScale, PieceShape, CONDUCTOR_FILL_LEVELS,
-    MARKER_OFFSETS_MM, WALL_RANGE_MM,
+    MARKER_OFFSETS_MM, WALL_LEVELS_MM,
 };
 use crate::recon::Kernel;
 use crate::rng::ChaCha8;
-use crate::scanner::{Protocol, FOCAL_SPOT_LEVELS_MM, PROFILE_FACTOR_LEVELS, SCATTER_LEVELS};
+use crate::scanner::{
+    Protocol, FOCAL_SPOT_LEVELS_MM, METAL_CAP_LEVELS, PROFILE_FACTOR_LEVELS, SCATTER_LEVELS,
+    SKIRT_LEVEL,
+};
 
 pub const SETS: [&str; 3] = ["quick", "full", "null"];
 const BASE_SEED: u64 = 0x2026_1203;
@@ -97,6 +100,19 @@ pub fn quick() -> Vec<CaseSpec> {
 
 type Sweep = (String, Box<dyn Fn(&mut CaseSpec)>);
 
+/// Every calibrated default of version 0.3 set back to its version 0.2 value (specs/20 §15).
+pub fn version_0_2(c: &mut CaseSpec) {
+    let p = &mut c.protocol;
+    p.i0 = Some(3e5);
+    p.focal_spot_mm = 0.0;
+    p.scatter_residual = 0.0;
+    p.profile_fwhm_factor = 1.0;
+    p.metal_excess_cap = 0.0;
+    p.post_clip_sigma_xy_mm = 0.0;
+    p.post_clip_sigma_z_mm = 0.0;
+    c.geometry.defaults_0_2 = true;
+}
+
 pub fn full() -> Vec<CaseSpec> {
     let mut b = Builder {
         set: "full",
@@ -146,7 +162,7 @@ pub fn full() -> Vec<CaseSpec> {
             Box::new(|c| c.protocol.kernel = Kernel::Bone),
         ),
         ("tilt 15".into(), Box::new(|c| c.protocol.tilt_deg = 15.0)),
-        ("I0 1e5".into(), Box::new(|c| c.protocol.i0 = Some(1e5))),
+        ("I0 3e5".into(), Box::new(|c| c.protocol.i0 = Some(3e5))),
         ("inter-lead 15".into(), Box::new(|c| c.inter_lead_mm = 15.0)),
         ("inter-lead 30".into(), Box::new(|c| c.inter_lead_mm = 30.0)),
         (
@@ -159,7 +175,7 @@ pub fn full() -> Vec<CaseSpec> {
         ),
     ];
     let mut sweeps = sweeps;
-    for wall in WALL_RANGE_MM {
+    for wall in WALL_LEVELS_MM {
         sweeps.push((
             format!("wall {wall}"),
             Box::new(move |c| c.geometry.wall_mm = Some(wall)),
@@ -195,6 +211,31 @@ pub fn full() -> Vec<CaseSpec> {
             Box::new(move |c| c.geometry.marker_offset_mm = Some(m)),
         ));
     }
+    sweeps.push((
+        "conductor thin coil".into(),
+        Box::new(|c| c.geometry.thin_coil = true),
+    ));
+    for m in METAL_CAP_LEVELS {
+        sweeps.push((
+            format!("metal cap {m}"),
+            Box::new(move |c| c.protocol.metal_excess_cap = m),
+        ));
+    }
+    sweeps.push((
+        "post-clip blur 0".into(),
+        Box::new(|c| {
+            c.protocol.post_clip_sigma_xy_mm = 0.0;
+            c.protocol.post_clip_sigma_z_mm = 0.0;
+        }),
+    ));
+    sweeps.push((
+        format!("skirt {} {}", SKIRT_LEVEL.0, SKIRT_LEVEL.1),
+        Box::new(|c| {
+            c.protocol.skirt_weight = SKIRT_LEVEL.0;
+            c.protocol.skirt_sigma_mm = SKIRT_LEVEL.1;
+        }),
+    ));
+    sweeps.push(("defaults 0.2".into(), Box::new(version_0_2)));
     for (name, apply) in &sweeps {
         for model in DIRECTIONAL {
             for r in 0..6 {
@@ -295,7 +336,7 @@ mod tests {
         let f = full();
         assert_eq!(
             f.len(),
-            7 * 24 * 7 + 25 * 7 * 18 + 4 * 5 * 18 + 2 * 12 * 3 + 7 * 12 * 3
+            7 * 24 * 7 + 31 * 7 * 18 + 4 * 5 * 18 + 2 * 12 * 3 + 7 * 12 * 3
         );
         assert!(f.iter().filter(|c| c.factor == "grid").all(|c| c.geometry
             == GeometryOverrides::default()

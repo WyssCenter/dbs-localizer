@@ -37,15 +37,15 @@ pub struct Protocol {
     pub i0: Option<f64>,
     pub sigma_det_channels: f64,
     /// Focal spot width (FWHM, mm); blurs the projections by its image at the isocentre,
-    /// `f · (SDD − SID) / SID` on the detector. Default 0 (none); sweep levels
+    /// `f · (SDD − SID) / SID` on the detector. Default `FOCAL_SPOT_MM`; sweep levels
     /// `FOCAL_SPOT_LEVELS_MM`.
     #[serde(default = "default_focal_spot")]
     pub focal_spot_mm: f64,
     /// Scatter left after the scanner's scatter correction, as a fraction of the metal-free
     /// primary signal of the same ray: it fills the shadow of the metal, lowering the metal's
     /// reconstructed values and deepening the streaks. The scanner's water calibration removes
-    /// it from metal-free rays, so the signal is divided by `1 + scatter_residual`. Default 0;
-    /// sweep levels `SCATTER_LEVELS`.
+    /// it from metal-free rays, so the signal is divided by `1 + scatter_residual`. Default
+    /// `SCATTER_RESIDUAL`; sweep levels `SCATTER_LEVELS`.
     #[serde(default = "default_scatter")]
     pub scatter_residual: f64,
     /// Lowest signal (photons per ray) kept before the logarithm: photon starvation and the
@@ -53,9 +53,34 @@ pub struct Protocol {
     #[serde(default = "default_count_floor")]
     pub count_floor: f64,
     /// Slice sensitivity profile FWHM as a multiple of the nominal slice thickness (spiral
-    /// reconstructions broaden it). Default 1; sweep levels `PROFILE_FACTOR_LEVELS`.
+    /// reconstructions broaden it). Default `PROFILE_FWHM_FACTOR`; sweep levels
+    /// `PROFILE_FACTOR_LEVELS`.
     #[serde(default = "default_profile_factor")]
     pub profile_fwhm_factor: f64,
+    /// Wide component of the in-plane point-spread function: the projections are blurred by
+    /// `(1 − w) · G(core) + w · G(skirt)`, `w` this weight and the core the detector and
+    /// focal-spot blur. 0 = a single Gaussian (default); sweep level `SKIRT_LEVEL`.
+    #[serde(default)]
+    pub skirt_weight: f64,
+    /// Standard deviation of the wide component at the isocentre (mm).
+    #[serde(default)]
+    pub skirt_sigma_mm: f64,
+    /// Soft cap (line-integral units) on the attenuation that platinum–iridium adds to a ray:
+    /// the excess over the same ray traced without it becomes `c · tanh(excess / c)`.
+    /// Empirical: calibrated on clinical CTs, whose metal reads several times weaker than the
+    /// polychromatic model gives (specs/20 §15). 0 = no cap. Default `METAL_EXCESS_CAP`;
+    /// sweep levels `METAL_CAP_LEVELS`.
+    #[serde(default)]
+    pub metal_excess_cap: f64,
+    /// Gaussian blur (standard deviation, mm) applied in-plane and along the slice normal
+    /// after the reconstruction is clamped to the stored scale: the scanner clips before it
+    /// reformats (thin slices combined into the written thickness, in-plane resampling), so
+    /// clipped metal reads just below the top of the scale and its edges spread. 0 = none.
+    /// Defaults `POST_CLIP_SIGMA_XY_MM` / `POST_CLIP_SIGMA_Z_MM`; sweep level `post-clip blur 0`.
+    #[serde(default)]
+    pub post_clip_sigma_xy_mm: f64,
+    #[serde(default)]
+    pub post_clip_sigma_z_mm: f64,
     pub kernel: Kernel,
     pub pixel_mm: f64,
     /// Region of interest (mm, in-plane); `None` = both leads plus the margin. A given size
@@ -71,23 +96,38 @@ fn default_slab_margin() -> f64 {
     5.0
 }
 
-/// Sweep levels of the realism parameters (specs/20 §15 *Sim-to-real realism*). The defaults
-/// keep the earlier behaviour; the levels bracket the in-plane blur 0.76 mm, axial blur
-/// 0.55-0.7 mm and metal contrast of the sim-to-real research note of 2026-12-04, whose values
-/// await the owner's sign-off. Focal spot: nominal size (mm, assumed), the small focal spot of
-/// head CT tubes.
-pub const FOCAL_SPOT_LEVELS_MM: [f64; 1] = [0.9];
+/// Defaults calibrated on clinical SenSight CTs (specs/20 §15 *Calibrated defaults*, 2026-12-04):
+/// image statistics of six real leads (in-plane and axial blur of the shaft, clipped radius and
+/// radial profile of the ring contacts, segment and marker contrast, streaks, noise) against the
+/// same statistics measured on simulated leads. Every value of version 0.2 stays a sweep level.
+/// Photons per ray (version 0.2: 3e5, sweep level `I0 3e5`).
+pub const I0: f64 = 1e5;
+/// Nominal small focal spot of head CT tubes (mm, assumed; version 0.2: none).
+pub const FOCAL_SPOT_MM: f64 = 0.9;
+pub const FOCAL_SPOT_LEVELS_MM: [f64; 1] = [0.0];
 /// Residual scatter after the grid and the scanner's correction, fraction of the metal-free
-/// primary (assumed).
-pub const SCATTER_LEVELS: [f64; 2] = [0.03, 0.06];
-/// Slice-profile FWHM over the nominal thickness (assumed: helical z-interpolation).
-pub const PROFILE_FACTOR_LEVELS: [f64; 2] = [1.3, 1.6];
-pub const FOCAL_SPOT_MM: f64 = 0.0;
-pub const SCATTER_RESIDUAL: f64 = 0.0;
-pub const PROFILE_FWHM_FACTOR: f64 = 1.0;
+/// primary (assumed; version 0.2: none).
+pub const SCATTER_RESIDUAL: f64 = 0.06;
+pub const SCATTER_LEVELS: [f64; 2] = [0.0, 0.03];
+/// Slice-profile FWHM over the nominal thickness (helical z-interpolation; version 0.2: 1).
+pub const PROFILE_FWHM_FACTOR: f64 = 1.6;
+pub const PROFILE_FACTOR_LEVELS: [f64; 2] = [1.0, 1.3];
+/// Soft cap on the platinum–iridium excess of a ray (line-integral units; version 0.2: none).
+pub const METAL_EXCESS_CAP: f64 = 0.25;
+pub const METAL_CAP_LEVELS: [f64; 2] = [0.0, 0.5];
+/// Blur after the clamp to the stored scale (mm; version 0.2: none).
+pub const POST_CLIP_SIGMA_XY_MM: f64 = 0.15;
+pub const POST_CLIP_SIGMA_Z_MM: f64 = 0.3;
+/// Wide point-spread component: (weight, standard deviation in mm); off by default.
+pub const SKIRT_WEIGHT: f64 = 0.0;
+pub const SKIRT_SIGMA_MM: f64 = 0.0;
+pub const SKIRT_LEVEL: (f64, f64) = (0.1, 2.5);
+/// Upper bound of the cap and of every extra blur width (mm), so a kernel stays small.
+pub const MAX_BLUR_MM: f64 = 10.0;
 
+/// A field missing from a saved case takes the value of the version that did not write it.
 fn default_focal_spot() -> f64 {
-    FOCAL_SPOT_MM
+    0.0
 }
 
 pub const COUNT_FLOOR: f64 = 1.0;
@@ -97,11 +137,11 @@ fn default_count_floor() -> f64 {
 }
 
 fn default_scatter() -> f64 {
-    SCATTER_RESIDUAL
+    0.0
 }
 
 fn default_profile_factor() -> f64 {
-    PROFILE_FWHM_FACTOR
+    1.0
 }
 
 impl Default for Protocol {
@@ -122,12 +162,17 @@ impl Default for Protocol {
             profile_plateau: 0.6,
             profile_base: 1.4,
             aperture_samples: 2,
-            i0: Some(3e5),
+            i0: Some(I0),
             sigma_det_channels: 0.4,
             focal_spot_mm: FOCAL_SPOT_MM,
             scatter_residual: SCATTER_RESIDUAL,
             count_floor: COUNT_FLOOR,
             profile_fwhm_factor: PROFILE_FWHM_FACTOR,
+            skirt_weight: SKIRT_WEIGHT,
+            skirt_sigma_mm: SKIRT_SIGMA_MM,
+            metal_excess_cap: METAL_EXCESS_CAP,
+            post_clip_sigma_xy_mm: POST_CLIP_SIGMA_XY_MM,
+            post_clip_sigma_z_mm: POST_CLIP_SIGMA_Z_MM,
             kernel: Kernel::Standard,
             pixel_mm: 0.45,
             roi_mm: None,
@@ -217,6 +262,20 @@ impl Protocol {
         if !(0.0 < self.profile_plateau && self.profile_plateau < 1.0 && self.profile_base > 1.0) {
             return bad("slice profile: plateau below 1 and base above 1 slice thickness");
         }
+        let non_negative = |v: f64| (0.0..=MAX_BLUR_MM).contains(&v);
+        if ![
+            self.metal_excess_cap,
+            self.post_clip_sigma_xy_mm,
+            self.post_clip_sigma_z_mm,
+        ]
+        .into_iter()
+        .all(non_negative)
+        {
+            return bad("metal cap and post-clip blur must lie in 0-10");
+        }
+        if !(0.0..=1.0).contains(&self.skirt_weight) || !non_negative(self.skirt_sigma_mm) {
+            return bad("skirt weight must lie in 0-1 and its width in 0-10 mm");
+        }
         if self.i0.is_some_and(|i| i.is_nan() || i < 1.0) {
             return bad("I0 must be at least 1");
         }
@@ -300,6 +359,21 @@ fn blur(row: &mut [f64], sigma: f64) {
     }
 }
 
+/// Detector, focal-spot and skirt blur of one projection (`Protocol::skirt_weight`).
+fn blur_psf(row: &mut [f64], p: &Protocol) {
+    let w = p.skirt_weight.clamp(0.0, 1.0);
+    if w <= 0.0 || p.skirt_sigma_mm <= 0.0 {
+        blur(row, p.blur_channels());
+        return;
+    }
+    let mut wide = row.to_vec();
+    blur(&mut wide, p.skirt_sigma_mm / p.iso_channel_mm());
+    blur(row, p.blur_channels());
+    for (r, s) in row.iter_mut().zip(&wide) {
+        *r = (1.0 - w) * *r + w * s;
+    }
+}
+
 /// Simulates the scan of `phantom` and reconstructs the slab in Hounsfield units.
 pub fn scan(phantom: &Phantom, p: &Protocol, plan: &SlabPlan, seed: u64) -> Result<HuVolume> {
     let phys = Physics::shared()?;
@@ -349,7 +423,8 @@ pub fn scan(phantom: &Phantom, p: &Protocol, plan: &SlabPlan, seed: u64) -> Resu
                 };
                 let mut inten = vec![0.0; n_ch];
                 let mut background = vec![0.0; n_ch];
-                let scatter = p.scatter_residual > 0.0;
+                let mut metal = vec![false; n_ch];
+                let need_background = p.scatter_residual > 0.0 || p.metal_excess_cap > 0.0;
                 for &(off, w) in &profile {
                     let o = [nrm[0] * off, nrm[1] * off, oz + nrm[2] * off];
                     let src = [
@@ -357,19 +432,33 @@ pub fn scan(phantom: &Phantom, p: &Protocol, plan: &SlabPlan, seed: u64) -> Resu
                         o[1] + dist * (cb * e1[1] + sb * e2[1]),
                         o[2] + dist * (cb * e1[2] + sb * e2[2]),
                     ];
-                    for (c, (out, bg)) in inten.iter_mut().zip(background.iter_mut()).enumerate() {
+                    for (c, ((out, bg), hit)) in inten
+                        .iter_mut()
+                        .zip(background.iter_mut())
+                        .zip(metal.iter_mut())
+                        .enumerate()
+                    {
                         let (paths, detailed) = phantom.trace(src, centre_dirs[c], detail_margin);
+                        *hit |= paths.ptir > 0.0;
                         let t = if a_n > 1 && detailed {
                             sub_dirs[c * a_n..(c + 1) * a_n]
                                 .iter()
-                                .map(|d| phys.transmission(&phantom.paths(src, *d)))
+                                .map(|d| {
+                                    let sub = phantom.paths(src, *d);
+                                    *hit |= sub.ptir > 0.0;
+                                    phys.transmission(&sub)
+                                })
                                 .sum::<f64>()
                                 / a_n as f64
                         } else {
                             phys.transmission(&paths)
                         };
-                        if scatter {
-                            *bg += w * phys.transmission(&Paths { ptir: 0.0, ..paths });
+                        if need_background {
+                            *bg += w * if paths.ptir == 0.0 && !(a_n > 1 && detailed) {
+                                t
+                            } else {
+                                phys.transmission(&Paths { ptir: 0.0, ..paths })
+                            };
                         }
                         *out += w * t;
                     }
@@ -378,16 +467,26 @@ pub fn scan(phantom: &Phantom, p: &Protocol, plan: &SlabPlan, seed: u64) -> Resu
                 let mut lines: Vec<f64> = inten
                     .iter()
                     .zip(&background)
-                    .map(|(&i, &b)| {
+                    .zip(&metal)
+                    .map(|((&i, &b), &hit)| {
                         let i = (i + p.scatter_residual * b) / (1.0 + p.scatter_residual);
                         let line = match p.i0 {
                             Some(i0) => -(rng.poisson(i0 * i).max(p.count_floor) / i0).ln(),
                             None => -i.max(1e-300).ln(),
                         };
-                        phys.water_precorrect(line)
+                        let line = phys.water_precorrect(line);
+                        let cap = p.metal_excess_cap;
+                        if cap > 0.0 && hit {
+                            let base = phys.water_precorrect(-b.max(1e-300).ln());
+                            let excess = line - base;
+                            if excess > 0.0 {
+                                return base + cap * (excess / cap).tanh();
+                            }
+                        }
+                        line
                     })
                     .collect();
-                blur(&mut lines, p.blur_channels());
+                blur_psf(&mut lines, p);
                 for (c, l) in lines.iter_mut().enumerate() {
                     *l *= dist * gamma(c as f64).cos();
                 }
@@ -431,17 +530,100 @@ pub fn scan(phantom: &Phantom, p: &Protocol, plan: &SlabPlan, seed: u64) -> Resu
     })
 }
 
+/// Top of the stored scale (HU).
+pub fn scale_max(extended: bool) -> f64 {
+    if extended {
+        32767.0
+    } else {
+        3071.0
+    }
+}
+
 /// Clamps and rounds to the stored integer scale.
 pub fn to_int16(v: &HuVolume, extended: bool) -> Vec<i16> {
-    let hi = if extended { 32767.0 } else { 3071.0 };
+    let hi = scale_max(extended);
     v.hu.iter()
         .map(|&h| f64::from(h).round().clamp(-1024.0, hi) as i16)
         .collect()
 }
 
+/// Clamps to the stored scale and then blurs (`Protocol::post_clip_sigma_xy_mm`,
+/// `post_clip_sigma_z_mm`); without a blur the volume is left as it is.
+pub fn clip_then_blur(v: &mut HuVolume, p: &Protocol) {
+    let sx = p.post_clip_sigma_xy_mm / p.pixel_mm;
+    let sz = p.post_clip_sigma_z_mm / p.spacing_mm;
+    if sx <= 0.0 && sz <= 0.0 {
+        return;
+    }
+    let hi = scale_max(p.extended_hu) as f32;
+    for h in v.hu.iter_mut() {
+        *h = h.clamp(-1024.0, hi);
+    }
+    let (nx, ny, nz) = (v.nx, v.ny, v.nz);
+    let mut line = Vec::new();
+    let mut pass = |hu: &mut [f32], n: usize, stride: usize, starts: Vec<usize>, sigma: f64| {
+        if sigma <= 0.0 || n < 2 {
+            return;
+        }
+        for s in starts {
+            line.clear();
+            line.extend((0..n).map(|k| f64::from(hu[s + k * stride])));
+            blur(&mut line, sigma);
+            for (k, val) in line.iter().enumerate() {
+                hu[s + k * stride] = *val as f32;
+            }
+        }
+    };
+    let rows: Vec<usize> = (0..ny * nz).map(|r| r * nx).collect();
+    pass(&mut v.hu, nx, 1, rows, sx);
+    let cols: Vec<usize> = (0..nz)
+        .flat_map(|k| (0..nx).map(move |i| k * nx * ny + i))
+        .collect();
+    pass(&mut v.hu, ny, nx, cols, sx);
+    let pillars: Vec<usize> = (0..nx * ny).collect();
+    pass(&mut v.hu, nz, nx * ny, pillars, sz);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_then_blur_clamps_before_it_spreads() {
+        let n = 15;
+        let mut v = HuVolume {
+            nx: n,
+            ny: n,
+            nz: n,
+            hu: vec![0.0; n * n * n],
+            affine: [[0.0; 4]; 3],
+        };
+        let c = (7 * n + 7) * n + 7;
+        v.hu[c] = 20000.0;
+        let p = Protocol::default();
+        clip_then_blur(&mut v, &p);
+        let total: f64 = v.hu.iter().map(|h| f64::from(*h)).sum();
+        assert!((total - 3071.0).abs() < 1.0, "{total}");
+        assert!(v.hu[c] < 3071.0 && v.hu[c] > 0.0);
+        assert!((v.get(6, 7, 7) - v.get(8, 7, 7)).abs() < 1e-3);
+        assert!(
+            (v.get(7, 6, 7) - v.get(7, 7, 6)).abs() > 1.0,
+            "z blur differs"
+        );
+        let mut off = HuVolume {
+            hu: vec![5000.0; n * n * n],
+            ..v
+        };
+        clip_then_blur(
+            &mut off,
+            &Protocol {
+                post_clip_sigma_xy_mm: 0.0,
+                post_clip_sigma_z_mm: 0.0,
+                ..p
+            },
+        );
+        assert!(off.hu.iter().all(|h| *h == 5000.0), "no blur, no clamp");
+    }
 
     #[test]
     fn sub_slice_profile_has_the_requested_fwhm() {
