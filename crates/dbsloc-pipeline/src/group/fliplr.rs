@@ -318,6 +318,7 @@ fn build_in_staging(
             tmp_prefix: &staging.join(WORK_PREFIX),
             cancel,
             scrf: None,
+            syn: crate::ants_argv::SynSchedule::OURS,
         },
         &fixed,
         &moving,

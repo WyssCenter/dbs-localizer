@@ -542,6 +542,15 @@ pub fn normalize(rec: &Value, anchor: Option<&str>) -> Option<Paragraph> {
         None => " to a template space".to_owned(),
     };
     let mut paragraph = format!("{subject}{target}{by}.");
+    let leaddbs_syn = method && text(&rec["syn_preset"]) == Some("leaddbs");
+    if leaddbs_syn {
+        paragraph.push_str(
+            " The whole-brain SyN stage used the transform parameters (gradient step 0.3, update-field \
+             variance 4, total-field variance 3) and the iteration, shrink-factor and smoothing \
+             schedule of the Lead-DBS preset \"Effective: Low Variance, Default\", with the \
+             schedule kept in millimetres of its 0.5 mm template.",
+        );
+    }
     let scrf = method && rec["ants_scrf"].as_bool() == Some(true);
     if scrf {
         let mask = match text(&rec["mask_source"]) {
@@ -566,7 +575,9 @@ pub fn normalize(rec: &Value, anchor: Option<&str>) -> Option<Paragraph> {
     }
     if scrf {
         refs.push(REF_SCHOENECKER_2009);
-        refs.push(REF_HORN_KUEHN_2015);
+    }
+    if scrf || leaddbs_syn {
+        push_unique(&mut refs, REF_HORN_KUEHN_2015);
     }
     if let Some(engine) = engine_phrase(token, "registration engine", rec) {
         paragraph.push_str(&format!(" The registration was carried out with {engine}."));

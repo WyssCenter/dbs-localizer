@@ -79,6 +79,9 @@ pub fn build(s: &Summary<'_>) -> Value {
             out.insert(key.into(), s.plan.get(key).cloned().unwrap_or(Value::Null));
         }
     }
+    if let Some(preset) = s.plan.get("syn_preset").filter(|v| !v.is_null()) {
+        out.insert("syn_preset".into(), preset.clone());
+    }
     if s.interrupted {
         out.insert("interrupted".into(), json!(true));
     }
@@ -195,5 +198,25 @@ mod tests {
         let plan = json!({"subj_id": "1", "ants_scrf": null, "scrf_mask": null});
         let v = build_with(&plan);
         assert!(v.get("ants_scrf").is_none() && v.get("scrf_mask").is_none());
+    }
+
+    #[test]
+    fn the_syn_preset_is_shown_when_asked() {
+        let planned = vec!["normalize".to_owned()];
+        let r = rows();
+        let build_with = |plan: &Value| {
+            build(&Summary {
+                plan,
+                apply: false,
+                planned: &planned,
+                rows: &r,
+                profile: false,
+                interrupted: false,
+            })
+        };
+        let v = build_with(&json!({"subj_id": "1", "syn_preset": "leaddbs"}));
+        assert_eq!(v["syn_preset"], json!("leaddbs"));
+        let v = build_with(&json!({"subj_id": "1", "syn_preset": null}));
+        assert!(v.get("syn_preset").is_none());
     }
 }

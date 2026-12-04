@@ -54,6 +54,37 @@ impl VatBackend {
     }
 }
 
+/// Parameters and schedule of the whole-brain SyN stage of the `ants_syn` normalization
+/// (`specs/04` §5.2b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SynPreset {
+    /// `SyN[0.1,3,0]`, `[100x70x50x20,1e-6,10]`, `8x4x2x1`, `3x2x1x0vox` (`specs/04` §5.1).
+    #[default]
+    Ours,
+    /// Lead-DBS's "Effective: Low Variance, Default" SyN parameters and schedule with our metric.
+    Leaddbs,
+}
+
+impl SynPreset {
+    /// Parses `ours` or `leaddbs` (case-insensitive).
+    pub fn parse(raw: &str) -> Result<SynPreset, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ours" => Ok(SynPreset::Ours),
+            "leaddbs" => Ok(SynPreset::Leaddbs),
+            _ => Err(format!("unknown SyN preset {raw:?} (known: ours, leaddbs)")),
+        }
+    }
+
+    /// The lower-case name, as in the run options and the method log.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SynPreset::Ours => "ours",
+            SynPreset::Leaddbs => "leaddbs",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NormMethod {
     AntsSyn,
@@ -99,6 +130,12 @@ pub struct RunOptions {
     /// approved record. Off by default until the cohort passes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ants_scrf: Option<bool>,
+    /// Whole-brain SyN preset of the `ants_syn` normalization (`specs/04` §5.2b). `None` (not
+    /// requested) runs [`SynPreset::Ours`] and keeps an approved normalization whatever its record
+    /// says; `Some` is compared with the approved record. A developer option: no CLI flag, no GUI
+    /// control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syn_preset: Option<SynPreset>,
     /// Normalization method (e.g. `"ants_syn"`, `"synthmorph"`).
     #[serde(default = "default_norm_method")]
     pub norm_method: String,
@@ -192,6 +229,7 @@ impl RunOptions {
             normalization_template_t2: None,
             norm_multispectral: true,
             ants_scrf: None,
+            syn_preset: None,
             norm_method: default_norm_method(),
             reg_backend: RegBackend::Auto,
             reg_backend_preprocess: None,
@@ -239,6 +277,11 @@ impl RunOptions {
     /// Whether this run asks for the subcortical refine `ants_scrf` (`specs/04` §5.2a).
     pub fn scrf_on(&self) -> bool {
         self.ants_scrf == Some(true)
+    }
+
+    /// The whole-brain SyN preset this run uses (`specs/04` §5.2b): the requested one, else ours.
+    pub fn syn_preset_effective(&self) -> SynPreset {
+        self.syn_preset.unwrap_or_default()
     }
 
     /// Registration engine request of one step: the step's override, else the run-wide default.
@@ -324,6 +367,11 @@ impl RunOptions {
         if let Some(v) = var("ants_scrf").and_then(|(_, raw)| env_flag(&raw, &ENV_ON)) {
             self.ants_scrf = Some(v);
         }
+        if let Some((name, raw)) = var("syn_preset") {
+            if !raw.trim().is_empty() {
+                self.syn_preset = Some(SynPreset::parse(&raw).map_err(|e| format!("{name}: {e}"))?);
+            }
+        }
         if let Some((name, raw)) = var("ants_max_threads") {
             let raw = raw.trim();
             if !raw.is_empty() {
@@ -398,7 +446,7 @@ impl RunOptions {
     }
 }
 
-pub const RUN_OPTION_ENV: [(&str, &str); 18] = [
+pub const RUN_OPTION_ENV: [(&str, &str); 19] = [
     ("DBSLOC_HEADLESS", "headless"),
     ("DBSLOC_OPEN_CHECKREG", "checkreg"),
     ("DBSLOC_OPEN_SCENE3D", "no_scene3d"),
@@ -410,6 +458,7 @@ pub const RUN_OPTION_ENV: [(&str, &str); 18] = [
     ("DBSLOC_NORM_ISOTROPIC_MM", "norm_isotropic_mm"),
     ("DBSLOC_NORM_METHOD", "norm_method"),
     ("DBSLOC_ANTS_SCRF", "ants_scrf"),
+    ("DBSLOC_SYN_PRESET", "syn_preset"),
     ("DBSLOC_ANTS_MAX_THREADS", "ants_max_threads"),
     (crate::paths::OUTPUT_DIR_ENV, "output_dir"),
     ("DBSLOC_POSTOP_MODALITY", "postop_modality"),
@@ -659,6 +708,7 @@ mod tests {
         o.reg_backend_normalize = Some(RegBackend::Ants);
         o.norm_isotropic_mm = NormGrid::Full;
         o.ants_scrf = Some(false);
+        o.syn_preset = Some(SynPreset::Ours);
         let v = serde_json::to_value(&o).unwrap_or_default();
         for (name, field) in RUN_OPTION_ENV {
             assert!(name.starts_with("DBSLOC_"), "{name}");
@@ -736,6 +786,65 @@ mod tests {
         o.ants_scrf = Some(false);
         let text = serde_json::to_string(&o).unwrap();
         assert!(text.contains("\"ants_scrf\":false"), "{text}");
+    }
+
+    #[test]
+    fn the_syn_preset_is_unrequested_unless_json_or_variable_set_it() {
+        let mut o = RunOptions::new("/data", "01");
+        assert_eq!(o.syn_preset, None);
+        assert_eq!(o.syn_preset_effective(), SynPreset::Ours);
+        o.apply_env(&nothing_explicit, &env_of(&[("DBSLOC_SYN_PRESET", "  ")]))
+            .unwrap();
+        assert_eq!(o.syn_preset, None);
+        o.apply_env(
+            &nothing_explicit,
+            &env_of(&[("DBSLOC_SYN_PRESET", " LeadDBS ")]),
+        )
+        .unwrap();
+        assert_eq!(o.syn_preset, Some(SynPreset::Leaddbs));
+        assert_eq!(o.syn_preset_effective(), SynPreset::Leaddbs);
+        o.apply_env(&nothing_explicit, &env_of(&[("DBSLOC_SYN_PRESET", "ours")]))
+            .unwrap();
+        assert_eq!(o.syn_preset, Some(SynPreset::Ours));
+        let e = RunOptions::new("/data", "01")
+            .apply_env(&nothing_explicit, &env_of(&[("DBSLOC_SYN_PRESET", "ants")]))
+            .unwrap_err();
+        assert!(
+            e.starts_with("DBSLOC_SYN_PRESET: unknown SyN preset"),
+            "{e}"
+        );
+        let o = RunOptions::from_runner_json(
+            r#"{"bids_dir": "/data", "subject": "01", "syn_preset": "ours"}"#,
+            &env_of(&[("DBSLOC_SYN_PRESET", "leaddbs")]),
+        )
+        .unwrap();
+        assert_eq!(o.syn_preset, Some(SynPreset::Ours));
+        let o = RunOptions::from_runner_json(
+            r#"{"bids_dir": "/data", "subject": "01"}"#,
+            &env_of(&[("DBSLOC_SYN_PRESET", "leaddbs")]),
+        )
+        .unwrap();
+        assert_eq!(o.syn_preset, Some(SynPreset::Leaddbs));
+        let o = RunOptions::from_runner_json(
+            r#"{"bids_dir": "/data", "subject": "01", "syn_preset": null}"#,
+            &env_of(&[("DBSLOC_SYN_PRESET", "leaddbs")]),
+        )
+        .unwrap();
+        assert_eq!(o.syn_preset, None);
+        assert!(RunOptions::from_runner_json(
+            r#"{"bids_dir": "/data", "subject": "01", "syn_preset": "fast"}"#,
+            &env_of(&[]),
+        )
+        .unwrap_err()
+        .starts_with("invalid RunOptions JSON"));
+        let text = serde_json::to_string(&RunOptions::new("/data", "01")).unwrap();
+        assert!(!text.contains("syn_preset"), "{text}");
+        let mut o = RunOptions::new("/data", "01");
+        o.syn_preset = Some(SynPreset::Leaddbs);
+        let text = serde_json::to_string(&o).unwrap();
+        assert!(text.contains("\"syn_preset\":\"leaddbs\""), "{text}");
+        assert_eq!(SynPreset::parse("OURS"), Ok(SynPreset::Ours));
+        assert_eq!(SynPreset::Leaddbs.as_str(), "leaddbs");
     }
 
     #[test]

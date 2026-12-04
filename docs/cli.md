@@ -85,7 +85,8 @@ Most options can also be set with environment variables, for example `DBSLOC_REG
 `DBSLOC_OUTPUT_DIR` or `DBSLOC_HEADLESS=1`. An option on the command line wins over the variable.
 [Run reference](RUN_REFERENCE.md) lists them all. The desktop application ignores them. A few
 settings have a variable and no flag, for example `DBSLOC_ANTS_SCRF=1`, the subcortical refine of
-the normalization ([Normalization](guide/steps.md#normalization)).
+the normalization, or `DBSLOC_SYN_PRESET=leaddbs`, Lead-DBS's settings for its whole-brain SyN
+stage ([Normalization](guide/steps.md#normalization)).
 
 ## All commands
 

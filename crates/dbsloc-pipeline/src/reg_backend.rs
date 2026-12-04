@@ -1044,11 +1044,13 @@ pub(crate) fn choose_n4_for_run(requested: RegBackend) -> Result<N4Choice, Strin
     })
 }
 
-/// Test engine: keeps every stage plan it is handed and runs it on [`CpuReferenceEngine`].
+/// Test engine: keeps every stage plan and single-stage SyN recipe it is handed and runs it on
+/// [`CpuReferenceEngine`].
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct RecordingEngine {
     pub plans: std::sync::Arc<std::sync::Mutex<Vec<StagePlan>>>,
+    pub recipes: std::sync::Arc<std::sync::Mutex<Vec<SynRecipe>>>,
 }
 
 #[cfg(test)]
@@ -1069,6 +1071,9 @@ impl RegEngine for RecordingEngine {
         moving: &[Volume<f64>],
         iso_mm: Option<f64>,
     ) -> fastwarp_reg::Result<RegisterOutput> {
+        if let Ok(mut recipes) = self.recipes.lock() {
+            recipes.push(recipe.clone());
+        }
         CpuReferenceEngine.register(plan, recipe, fixed, moving, iso_mm)
     }
 

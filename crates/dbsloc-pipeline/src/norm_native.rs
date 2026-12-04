@@ -15,7 +15,6 @@ use serde_json::{json, Map, Value};
 
 use fastwarp_reg::apply::{apply_chain, apply_nifti, Interpolation};
 use fastwarp_reg::linear::{LinearRecipe, LinearStageResult};
-use fastwarp_reg::recipe::SynRecipe;
 use fastwarp_reg::register::{write_linear_output, write_outputs, LinearPlan};
 use fastwarp_reg::stages::{StagePlan, StagesOutput};
 use fastwarp_reg::syn::SynLevelTrace;
@@ -26,6 +25,7 @@ use fastwarp_reg::transform::{
 };
 use fastwarp_reg::Volume;
 
+use crate::ants_argv::SynSchedule;
 use crate::error::{PipelineError, PipelineResult};
 use crate::protocol::RunEvent;
 use crate::reg_backend::{cancelled_or, RegEngine};
@@ -50,10 +50,11 @@ pub(crate) struct NativeNormalize<'a> {
     pub apply: &'a [NativeApply],
     pub tmp_prefix: &'a Path,
     pub cancel: Option<&'a AtomicBool>,
-    /// The fixed mask of the subcortical refine SyN stage and the registration voxel size in mm
-    /// its schedule is expressed on (`norm_grid::registration_voxel_mm`, `specs/04` §5.2a);
-    /// `None` = no stage.
-    pub scrf: Option<(&'a Path, f64)>,
+    /// The fixed mask of the subcortical refine SyN stage (`specs/04` §5.2a); `None` = no stage.
+    pub scrf: Option<&'a Path>,
+    /// The whole-brain SyN preset and the registration voxel size in mm its millimetre schedules
+    /// are expressed on (`norm_grid::registration_voxel_mm`, `specs/04` §5.2b).
+    pub syn: SynSchedule,
 }
 
 fn cancelled(cancel: Option<&AtomicBool>) -> PipelineResult<()> {
@@ -245,9 +246,10 @@ pub(crate) struct PairJob<'a> {
     pub iso_mm: Option<f64>,
     pub tmp_prefix: &'a Path,
     pub cancel: Option<&'a AtomicBool>,
-    /// The fixed mask of an extra SyN stage after the whole-brain SyN and the registration voxel
-    /// size in mm of its schedule (`specs/04` §5.2a).
-    pub scrf: Option<(&'a Path, f64)>,
+    /// The fixed mask of an extra SyN stage after the whole-brain SyN (`specs/04` §5.2a).
+    pub scrf: Option<&'a Path>,
+    /// The SyN stages' preset and registration voxel size (`specs/04` §5.2b).
+    pub syn: SynSchedule,
 }
 
 fn record_timings(timings: &mut Map<String, Value>, tm: &fastwarp_reg::register::RegisterTimings) {
@@ -280,18 +282,17 @@ fn record_linear(
     extra.insert("reg_affine_parameters".into(), json!(total.parameters()));
 }
 
-/// The cohort stages of `fixed.len()` channels with the subcortical refine SyN stage after them
-/// for a registration grid of `voxel_mm` voxels, its fixed mask read from `mask` (`specs/04`
-/// §5.2a).
+/// The cohort linear stages and the whole-brain SyN stage of `syn` for `channels` channels, with
+/// the subcortical refine SyN stage after them, its fixed mask read from `mask` (`specs/04`
+/// §5.2a, §5.2b).
 pub(crate) fn scrf_stage_plan(
+    syn: SynSchedule,
     channels: usize,
-    voxel_mm: f64,
     mask: &Path,
     stage: &str,
 ) -> PipelineResult<StagePlan> {
-    let main = SynRecipe::cohort_channels(channels);
-    let mut plan = StagePlan::cohort(&LinearPlan::cohort(), &main);
-    let mut refine = crate::ants_argv::scrf_syn_recipe(channels, voxel_mm);
+    let mut plan = StagePlan::cohort(&LinearPlan::cohort(), &syn.main(channels));
+    let mut refine = syn.refine(channels);
     refine.fixed_mask = Some(
         crate::subcortical_mask::load_mask(mask)
             .map_err(|e| PipelineError::Message(format!("{stage}: E_SCRF_mask: {e}")))?,
@@ -302,7 +303,7 @@ pub(crate) fn scrf_stage_plan(
 
 fn register_stages_and_write(
     job: &PairJob<'_>,
-    (mask, voxel_mm): (&Path, f64),
+    mask: &Path,
     fixed: Vec<Volume<f64>>,
     moving: Vec<Volume<f64>>,
     tx: Option<&mpsc::Sender<RunEvent>>,
@@ -311,7 +312,7 @@ fn register_stages_and_write(
 ) -> PipelineResult<StagesOutput> {
     let engine = job.engine;
     let stage = job.stage;
-    let plan = scrf_stage_plan(fixed.len(), voxel_mm, mask, stage)?;
+    let plan = scrf_stage_plan(job.syn, fixed.len(), mask, stage)?;
     cancelled(job.cancel)?;
     log(
         tx,
@@ -369,9 +370,8 @@ fn register_and_write(
     extra: &mut Map<String, Value>,
     timings: &mut Map<String, Value>,
 ) -> PipelineResult<CompositePair> {
-    if let Some((mask, voxel_mm)) = job.scrf {
-        let out =
-            register_stages_and_write(job, (mask, voxel_mm), fixed, moving, tx, extra, timings)?;
+    if let Some(mask) = job.scrf {
+        let out = register_stages_and_write(job, mask, fixed, moving, tx, extra, timings)?;
         let t = Instant::now();
         fastwarp_reg::transform::write_composite_pair(job.tmp_prefix, &out.pair)
             .and_then(|()| {
@@ -391,11 +391,7 @@ fn register_and_write(
     let engine = job.engine;
     let stage = job.stage;
     cancelled(job.cancel)?;
-    let recipe = if fixed.len() > 1 {
-        SynRecipe::cohort_multispectral()
-    } else {
-        SynRecipe::cohort()
-    };
+    let recipe = job.syn.main(fixed.len());
     let t = Instant::now();
     let out = engine
         .register_cancellable(
@@ -625,6 +621,7 @@ fn run_inner(
             tmp_prefix: job.tmp_prefix,
             cancel: job.cancel,
             scrf: job.scrf,
+            syn: job.syn,
         },
         fixed,
         moving,
@@ -764,6 +761,8 @@ mod tests {
 
     #[test]
     fn the_scrf_plan_masks_only_the_appended_syn_stage() {
+        use crate::ants_argv::SynSchedule;
+        use crate::options::SynPreset;
         use fastwarp_reg::grid::Grid;
         use fastwarp_reg::linalg::IDENTITY3;
         use fastwarp_reg::recipe::SynRecipe;
@@ -782,7 +781,13 @@ mod tests {
             (1, SynRecipe::cohort()),
             (2, SynRecipe::cohort_multispectral()),
         ] {
-            let plan = super::scrf_stage_plan(channels, 0.5, &mask, "normalize").unwrap();
+            let plan = super::scrf_stage_plan(
+                SynSchedule::new(SynPreset::Ours, 0.5),
+                channels,
+                &mask,
+                "normalize",
+            )
+            .unwrap();
             plan.validate().unwrap();
             assert_eq!(plan.linear.len(), 2);
             assert!(plan.linear.iter().all(|l| l.mask.is_none()));
@@ -798,14 +803,41 @@ mod tests {
                 },
                 crate::ants_argv::scrf_syn_recipe(channels, 0.5)
             );
-            let one = super::scrf_stage_plan(channels, 1.0, &mask, "normalize").unwrap();
+            let one = super::scrf_stage_plan(
+                SynSchedule::new(SynPreset::Ours, 1.0),
+                channels,
+                &mask,
+                "normalize",
+            )
+            .unwrap();
             assert_eq!(one.syn[1].shrink_factors, vec![2, 2, 1, 1]);
             assert_eq!(one.syn[1].smoothing_sigmas, vec![1.0, 1.0, 0.5, 0.5]);
             one.validate().unwrap();
             assert_eq!(refine.iterations, vec![200, 50, 10, 0]);
             assert_eq!(refine.channel_weights, main.channel_weights);
         }
-        let e = super::scrf_stage_plan(1, 0.5, &dir.join("missing.nii"), "normalize").unwrap_err();
+        for channels in [1, 2] {
+            let lead = SynSchedule::new(SynPreset::Leaddbs, 1.0);
+            let plan = super::scrf_stage_plan(lead, channels, &mask, "normalize").unwrap();
+            plan.validate().unwrap();
+            assert_eq!(plan.syn.len(), 2);
+            assert_eq!(plan.syn[0], lead.main(channels));
+            assert_eq!(plan.syn[0].shrink_factors, vec![4, 2, 2, 1]);
+            assert_eq!(plan.syn[0].smoothing_sigmas, vec![2.0, 1.5, 0.5, 0.5]);
+            assert_eq!(plan.syn[0].iterations, vec![1000, 500, 500, 0]);
+            assert!(plan.syn[0].fixed_mask.is_none());
+            assert_eq!(
+                SynRecipe {
+                    fixed_mask: None,
+                    ..plan.syn[1].clone()
+                },
+                lead.refine(channels)
+            );
+            assert_eq!(plan.syn[1].gradient_step, 0.3);
+            assert_eq!(plan.syn[1].shrink_factors, vec![2, 2, 1, 1]);
+        }
+        let e = super::scrf_stage_plan(SynSchedule::OURS, 1, &dir.join("missing.nii"), "normalize")
+            .unwrap_err();
         assert!(e.to_string().starts_with("normalize: E_SCRF_mask: "), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }

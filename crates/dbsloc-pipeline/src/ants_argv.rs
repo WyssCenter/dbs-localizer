@@ -8,6 +8,10 @@
 
 use std::path::Path;
 
+use fastwarp_reg::recipe::SynRecipe;
+
+use crate::options::SynPreset;
+
 /// Fixed `antsRegistration --random-seed`.
 ///
 /// ANTs seeds from the **system clock** by default and the MI metric samples voxels randomly,
@@ -198,10 +202,123 @@ pub fn build_ants_precoreg_argv(
 
 pub const MULTISPECTRAL_CC_WEIGHT: &str = "0.5";
 
-/// The voxel size (mm) of the template Lead-DBS's refine schedule is written for.
-pub const SCRF_REFERENCE_VOXEL_MM: f64 = 0.5;
+/// The voxel size (mm) of the template Lead-DBS's SyN schedules are written for.
+pub const LEADDBS_TEMPLATE_VOXEL_MM: f64 = 0.5;
+const SHRINK_ROUNDING_EPSILON: f64 = 1e-9;
 const SCRF_REFERENCE_SHRINK: [u32; 4] = [4, 4, 2, 1];
 const SCRF_REFERENCE_SIGMAS_VOX: [f64; 4] = [2.0, 2.0, 1.0, 1.0];
+const LEADDBS_SYN_GRADIENT_STEP: f64 = 0.3;
+const LEADDBS_SYN_UPDATE_FIELD_VARIANCE: f64 = 4.0;
+const LEADDBS_SYN_TOTAL_FIELD_VARIANCE: f64 = 3.0;
+const LEADDBS_SYN_ITERATIONS: [u32; 4] = [1000, 500, 500, 0];
+const LEADDBS_SYN_CONVERGENCE_THRESHOLD: f64 = 1e-7;
+const LEADDBS_SYN_CONVERGENCE_WINDOW: usize = 7;
+const LEADDBS_SYN_SHRINK: [u32; 4] = [8, 4, 4, 1];
+const LEADDBS_SYN_SIGMAS_VOX: [f64; 4] = [4.0, 3.0, 1.0, 1.0];
+
+/// A shrink / smoothing schedule written in voxels of Lead-DBS's 0.5 mm template, kept in
+/// millimetres on a grid of `voxel_mm` voxels: shrink factors rounded to whole numbers of at
+/// least 1 with the last level always 1, sigmas rounded to 0.001 voxel.
+fn leaddbs_schedule_on(shrink: &[u32], sigmas: &[f64], voxel_mm: f64) -> (Vec<u32>, Vec<f64>) {
+    let voxel = if voxel_mm.is_finite() && voxel_mm > 0.0 {
+        voxel_mm
+    } else {
+        LEADDBS_TEMPLATE_VOXEL_MM
+    };
+    let ratio = LEADDBS_TEMPLATE_VOXEL_MM / voxel;
+    let last = shrink.len().saturating_sub(1);
+    let shrink_factors = shrink
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            if i == last {
+                1
+            } else {
+                ((f64::from(*s) * ratio + SHRINK_ROUNDING_EPSILON).round() as u32).max(1)
+            }
+        })
+        .collect();
+    let smoothing_sigmas = sigmas
+        .iter()
+        .map(|s| (s * ratio * 1000.0).round() / 1000.0)
+        .collect();
+    (shrink_factors, smoothing_sigmas)
+}
+
+/// The whole-brain SyN preset of a normalization and the registration voxel size (mm) its
+/// millimetre schedules are expressed on (`specs/04` §5.2a, §5.2b).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SynSchedule {
+    pub preset: SynPreset,
+    pub voxel_mm: f64,
+}
+
+impl SynSchedule {
+    /// Our preset; the voxel size matters only to the subcortical refine.
+    pub const OURS: SynSchedule = SynSchedule {
+        preset: SynPreset::Ours,
+        voxel_mm: LEADDBS_TEMPLATE_VOXEL_MM,
+    };
+
+    pub fn new(preset: SynPreset, voxel_mm: f64) -> Self {
+        SynSchedule { preset, voxel_mm }
+    }
+
+    /// The whole-brain SyN stage for `channels` channels: ours (`specs/04` §5.1) or Lead-DBS's
+    /// parameters and schedule with our metrics and weights (§5.2b).
+    pub fn main(&self, channels: usize) -> SynRecipe {
+        let ours = SynRecipe::cohort_channels(channels);
+        match self.preset {
+            SynPreset::Ours => ours,
+            SynPreset::Leaddbs => {
+                let (shrink_factors, smoothing_sigmas) = leaddbs_schedule_on(
+                    &LEADDBS_SYN_SHRINK,
+                    &LEADDBS_SYN_SIGMAS_VOX,
+                    self.voxel_mm,
+                );
+                SynRecipe {
+                    iterations: LEADDBS_SYN_ITERATIONS.to_vec(),
+                    convergence_threshold: LEADDBS_SYN_CONVERGENCE_THRESHOLD,
+                    convergence_window: LEADDBS_SYN_CONVERGENCE_WINDOW,
+                    shrink_factors,
+                    smoothing_sigmas,
+                    ..leaddbs_transform(ours)
+                }
+            }
+        }
+    }
+
+    /// The subcortical refine stage (`specs/04` §5.2a): Lead-DBS's refine schedule, with the
+    /// transform parameters of the whole-brain stage, as Lead-DBS uses its preset's for both.
+    pub fn refine(&self, channels: usize) -> SynRecipe {
+        let (shrink_factors, smoothing_sigmas) = leaddbs_schedule_on(
+            &SCRF_REFERENCE_SHRINK,
+            &SCRF_REFERENCE_SIGMAS_VOX,
+            self.voxel_mm,
+        );
+        let base = SynRecipe {
+            iterations: vec![200, 50, 10, 0],
+            convergence_threshold: 1e-6,
+            convergence_window: 7,
+            shrink_factors,
+            smoothing_sigmas,
+            ..SynRecipe::cohort_channels(channels)
+        };
+        match self.preset {
+            SynPreset::Ours => base,
+            SynPreset::Leaddbs => leaddbs_transform(base),
+        }
+    }
+}
+
+fn leaddbs_transform(r: SynRecipe) -> SynRecipe {
+    SynRecipe {
+        gradient_step: LEADDBS_SYN_GRADIENT_STEP,
+        update_field_variance: LEADDBS_SYN_UPDATE_FIELD_VARIANCE,
+        total_field_variance: LEADDBS_SYN_TOTAL_FIELD_VARIANCE,
+        ..r
+    }
+}
 
 /// The subcortical refine SyN stage of `ants_scrf` (`specs/04` §5.2a) for `channels` channels on
 /// a registration grid of `voxel_mm` voxels: the transform, metrics and weights of the main SyN
@@ -210,37 +327,8 @@ const SCRF_REFERENCE_SIGMAS_VOX: [f64; 4] = [2.0, 2.0, 1.0, 1.0];
 /// shrink factors rounded to whole numbers of at least 1 with the last level always 1, sigmas in
 /// voxels of `voxel_mm`. On a 1 mm grid: `2x2x1x1`, `1x1x0.5x0.5vox`. The mask is the caller's
 /// to set.
-pub fn scrf_syn_recipe(channels: usize, voxel_mm: f64) -> fastwarp_reg::recipe::SynRecipe {
-    let voxel = if voxel_mm.is_finite() && voxel_mm > 0.0 {
-        voxel_mm
-    } else {
-        SCRF_REFERENCE_VOXEL_MM
-    };
-    let ratio = SCRF_REFERENCE_VOXEL_MM / voxel;
-    let last = SCRF_REFERENCE_SHRINK.len() - 1;
-    let shrink_factors = SCRF_REFERENCE_SHRINK
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            if i == last {
-                1
-            } else {
-                ((f64::from(*s) * ratio).round() as u32).max(1)
-            }
-        })
-        .collect();
-    let smoothing_sigmas = SCRF_REFERENCE_SIGMAS_VOX
-        .iter()
-        .map(|s| (s * ratio * 1000.0).round() / 1000.0)
-        .collect();
-    fastwarp_reg::recipe::SynRecipe {
-        iterations: vec![200, 50, 10, 0],
-        convergence_threshold: 1e-6,
-        convergence_window: 7,
-        shrink_factors,
-        smoothing_sigmas,
-        ..fastwarp_reg::recipe::SynRecipe::cohort_channels(channels)
-    }
+pub fn scrf_syn_recipe(channels: usize, voxel_mm: f64) -> SynRecipe {
+    SynSchedule::new(SynPreset::Ours, voxel_mm).refine(channels)
 }
 
 /// Build `antsRegistration` argv for Rigid + Affine + SyN normalization (`specs/04` §5).
@@ -251,23 +339,35 @@ pub fn build_ants_syn_argv(
     out_prefix: &Path,
     extra: &[String],
 ) -> Vec<String> {
-    syn_argv(ants_bin, moving, fixed, None, None, out_prefix, extra)
+    syn_argv(
+        ants_bin,
+        moving,
+        fixed,
+        None,
+        None,
+        SynSchedule::OURS,
+        out_prefix,
+        extra,
+    )
 }
 
-/// The normalization argv of `specs/04` §5.1–§5.2a: [`build_ants_syn_argv`] (`t2` = `None`) or
-/// [`build_ants_syn_multispectral_argv`] (`t2` = `(moving T2, fixed T2)`), and with `scrf` =
-/// `(mask, registration voxel mm)` the subcortical refine SyN stage after the whole-brain SyN
-/// ([`scrf_syn_recipe`]), its fixed mask `mask`, every earlier stage with `--masks [NULL,NULL]`.
+/// The normalization argv of `specs/04` §5.1–§5.2b: [`build_ants_syn_argv`] (`t2` = `None`) or
+/// [`build_ants_syn_multispectral_argv`] (`t2` = `(moving T2, fixed T2)`) with the whole-brain
+/// SyN stage of `syn` ([`SynSchedule::main`]), and with `scrf` = the mask the subcortical refine
+/// SyN stage after it ([`SynSchedule::refine`]), its fixed mask `scrf`, every earlier stage with
+/// `--masks [NULL,NULL]`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_ants_normalize_argv(
     ants_bin: &Path,
     moving: &Path,
     fixed: &Path,
     t2: Option<(&Path, &Path)>,
-    scrf: Option<(&Path, f64)>,
+    scrf: Option<&Path>,
+    syn: SynSchedule,
     out_prefix: &Path,
     extra: &[String],
 ) -> Vec<String> {
-    syn_argv(ants_bin, moving, fixed, t2, scrf, out_prefix, extra)
+    syn_argv(ants_bin, moving, fixed, t2, scrf, syn, out_prefix, extra)
 }
 
 pub fn build_ants_syn_multispectral_argv(
@@ -285,6 +385,7 @@ pub fn build_ants_syn_multispectral_argv(
         fixed,
         Some((moving_t2, fixed_t2)),
         None,
+        SynSchedule::OURS,
         out_prefix,
         extra,
     )
@@ -292,12 +393,14 @@ pub fn build_ants_syn_multispectral_argv(
 
 const NO_MASKS: &str = "[NULL,NULL]";
 
+#[allow(clippy::too_many_arguments)]
 fn syn_argv(
     ants_bin: &Path,
     moving: &Path,
     fixed: &Path,
     t2: Option<(&Path, &Path)>,
-    scrf: Option<(&Path, f64)>,
+    scrf: Option<&Path>,
+    syn: SynSchedule,
     out_prefix: &Path,
     extra: &[String],
 ) -> Vec<String> {
@@ -329,37 +432,17 @@ fn syn_argv(
     v.extend(["--transform".into(), "Affine[0.1]".into()]);
     v.extend(mi_stage(&fix, &mov));
     masks(&mut v);
-    v.extend(["--transform".into(), "SyN[0.1,3,0]".into()]);
-    match t2 {
-        None => v.extend(["--metric".into(), format!("CC[{fix},{mov},1,4]")]),
-        Some((mov2, fix2)) => {
-            let w = MULTISPECTRAL_CC_WEIGHT;
-            v.extend([
-                "--metric".into(),
-                format!("CC[{fix},{mov},{w},4]"),
-                "--metric".into(),
-                format!("CC[{},{},{w},4]", s(fix2), s(mov2)),
-            ]);
-        }
-    }
-    v.extend([
-        "--convergence".into(),
-        "[100x70x50x20,1e-6,10]".into(),
-        "--shrink-factors".into(),
-        "8x4x2x1".into(),
-        "--smoothing-sigmas".into(),
-        "3x2x1x0vox".into(),
-    ]);
-    if let Some((mask, voxel_mm)) = scrf {
+    let channels: Vec<(String, String)> = std::iter::once((fix.clone(), mov.clone()))
+        .chain(t2.map(|(mov2, fix2)| (s(fix2), s(mov2))))
+        .collect();
+    let pairs: Vec<(&str, &str)> = channels
+        .iter()
+        .map(|(f, m)| (f.as_str(), m.as_str()))
+        .collect();
+    v.extend(syn.main(pairs.len()).to_ants_args(&pairs));
+    if let Some(mask) = scrf {
         masks(&mut v);
-        let channels: Vec<(String, String)> = std::iter::once((fix.clone(), mov.clone()))
-            .chain(t2.map(|(mov2, fix2)| (s(fix2), s(mov2))))
-            .collect();
-        let pairs: Vec<(&str, &str)> = channels
-            .iter()
-            .map(|(f, m)| (f.as_str(), m.as_str()))
-            .collect();
-        v.extend(scrf_syn_recipe(pairs.len(), voxel_mm).to_ants_args(&pairs));
+        v.extend(syn.refine(pairs.len()).to_ants_args(&pairs));
         v.extend(["--masks".into(), format!("[{},NULL]", s(mask))]);
     }
     v.extend([
@@ -877,6 +960,7 @@ mod tests {
                 &p("/t.nii.gz"),
                 None,
                 None,
+                SynSchedule::OURS,
                 &p("/n/pfx"),
                 &extra
             ),
@@ -887,7 +971,8 @@ mod tests {
             &p("/m.nii.gz"),
             &p("/t.nii.gz"),
             None,
-            Some((&mask, 0.5)),
+            Some(&mask),
+            SynSchedule::new(SynPreset::Ours, 0.5),
             &p("/n/pfx"),
             &extra,
         );
@@ -970,7 +1055,8 @@ mod tests {
             &p("/m.nii.gz"),
             &p("/t.nii.gz"),
             None,
-            Some((&p("/lead/secondstepmask.nii"), 1.0)),
+            Some(&p("/lead/secondstepmask.nii")),
+            SynSchedule::new(SynPreset::Ours, 1.0),
             &p("/n/pfx"),
             &[],
         );
@@ -1005,7 +1091,8 @@ mod tests {
             &p("/m.nii.gz"),
             &p("/t.nii.gz"),
             None,
-            Some((&p("/lead/secondstepmask.nii"), 0.5)),
+            Some(&p("/lead/secondstepmask.nii")),
+            SynSchedule::new(SynPreset::Ours, 0.5),
             &p("/n/pfx"),
             &strs(&["--float", "1"]),
         );
@@ -1089,7 +1176,8 @@ mod tests {
             &p("/m.nii.gz"),
             &p("/t.nii.gz"),
             Some((&p("/m2.nii.gz"), &p("/t2.nii.gz"))),
-            Some((&mask, 0.5)),
+            Some(&mask),
+            SynSchedule::new(SynPreset::Ours, 0.5),
             &p("/n/pfx"),
             &[],
         );
@@ -1135,6 +1223,7 @@ mod tests {
                 &p("/t.nii.gz"),
                 Some((&p("/m2.nii.gz"), &p("/t2.nii.gz"))),
                 None,
+                SynSchedule::OURS,
                 &p("/n/pfx"),
                 &[],
             ),
@@ -1149,6 +1238,176 @@ mod tests {
                 .last()
         );
         assert!(r.fixed_mask.is_none() && r.moving_mask.is_none());
+    }
+
+    #[test]
+    fn the_leaddbs_preset_keeps_lead_dbs_millimetres_on_any_grid() {
+        let at = |mm: f64| {
+            let r = SynSchedule::new(SynPreset::Leaddbs, mm).main(1);
+            (r.shrink_factors, r.smoothing_sigmas)
+        };
+        assert_eq!(at(0.5), (vec![8, 4, 4, 1], vec![4.0, 3.0, 1.0, 1.0]));
+        assert_eq!(at(1.0), (vec![4, 2, 2, 1], vec![2.0, 1.5, 0.5, 0.5]));
+        assert_eq!(
+            at(0.7),
+            (vec![6, 3, 3, 1], vec![2.857, 2.143, 0.714, 0.714])
+        );
+        assert_eq!(at(2.0), (vec![2, 1, 1, 1], vec![1.0, 0.75, 0.25, 0.25]));
+        assert_eq!(at(1.5), (vec![3, 1, 1, 1], vec![1.333, 1.0, 0.333, 0.333]));
+        assert_eq!(
+            SynSchedule::new(SynPreset::Leaddbs, 1.5)
+                .refine(1)
+                .shrink_factors,
+            vec![1, 1, 1, 1]
+        );
+        assert_eq!(at(f64::NAN), at(0.5));
+        let main = SynSchedule::new(SynPreset::Leaddbs, 1.0).main(2);
+        main.validate().unwrap();
+        assert_eq!(
+            (
+                main.gradient_step,
+                main.update_field_variance,
+                main.total_field_variance
+            ),
+            (0.3, 4.0, 3.0)
+        );
+        assert_eq!(main.iterations, vec![1000, 500, 500, 0]);
+        assert_eq!(main.convergence_threshold, 1e-7);
+        assert_eq!(main.convergence_window, 7);
+        assert_eq!(main.channel_weights, vec![0.5, 0.5]);
+        assert_eq!(main.cc_radius, 4);
+        assert!(main.channel_metrics.is_empty());
+        for mm in [0.5, 1.0] {
+            let ours = SynSchedule::new(SynPreset::Ours, mm);
+            let lead = SynSchedule::new(SynPreset::Leaddbs, mm);
+            assert_eq!(ours.main(1), fastwarp_reg::recipe::SynRecipe::cohort());
+            assert_eq!(ours.refine(2), scrf_syn_recipe(2, mm));
+            let refine = lead.refine(1);
+            assert_eq!(
+                fastwarp_reg::recipe::SynRecipe {
+                    gradient_step: 0.1,
+                    update_field_variance: 3.0,
+                    total_field_variance: 0.0,
+                    ..refine.clone()
+                },
+                scrf_syn_recipe(1, mm)
+            );
+            assert_eq!(refine.gradient_step, 0.3);
+            assert_eq!(lead.main(1).shrink_factors.last(), Some(&1));
+        }
+    }
+
+    #[test]
+    fn the_leaddbs_preset_argv_matches_its_literal_snapshot() {
+        let got = build_ants_normalize_argv(
+            &p("antsRegistration"),
+            &p("/m.nii.gz"),
+            &p("/t.nii.gz"),
+            None,
+            None,
+            SynSchedule::new(SynPreset::Leaddbs, 1.0),
+            &p("/n/pfx"),
+            &strs(&["--float", "1"]),
+        );
+        let mi = "MI[/t.nii.gz,/m.nii.gz,1,32,Regular,0.25]";
+        let want = strs(&[
+            "antsRegistration",
+            "--dimensionality",
+            "3",
+            "--output",
+            "[/n/pfx,/n/pfx_Warped.nii.gz]",
+            "--winsorize-image-intensities",
+            "[0.005,0.995]",
+            "--use-histogram-matching",
+            "0",
+            "--initial-moving-transform",
+            "[/t.nii.gz,/m.nii.gz,1]",
+            "--transform",
+            "Rigid[0.1]",
+            "--metric",
+            mi,
+            "--convergence",
+            "[1000x500x250x100,1e-6,10]",
+            "--shrink-factors",
+            "8x4x2x1",
+            "--smoothing-sigmas",
+            "3x2x1x0vox",
+            "--transform",
+            "Affine[0.1]",
+            "--metric",
+            mi,
+            "--convergence",
+            "[1000x500x250x100,1e-6,10]",
+            "--shrink-factors",
+            "8x4x2x1",
+            "--smoothing-sigmas",
+            "3x2x1x0vox",
+            "--transform",
+            "SyN[0.3,4,3]",
+            "--metric",
+            "CC[/t.nii.gz,/m.nii.gz,1,4]",
+            "--convergence",
+            "[1000x500x500x0,1e-7,7]",
+            "--shrink-factors",
+            "4x2x2x1",
+            "--smoothing-sigmas",
+            "2x1.5x0.5x0.5vox",
+            "--write-composite-transform",
+            "1",
+            "--random-seed",
+            "20260910",
+            "--float",
+            "1",
+        ]);
+        assert_eq!(got, want);
+        let half = build_ants_normalize_argv(
+            &p("antsRegistration"),
+            &p("/m.nii.gz"),
+            &p("/t.nii.gz"),
+            Some((&p("/m2.nii.gz"), &p("/t2.nii.gz"))),
+            Some(&p("/lead/secondstepmask.nii")),
+            SynSchedule::new(SynPreset::Leaddbs, 0.5),
+            &p("/n/pfx"),
+            &[],
+        );
+        let syn = half.iter().position(|a| a == "SyN[0.3,4,3]").unwrap();
+        assert_eq!(
+            half[syn - 1..],
+            strs(&[
+                "--transform",
+                "SyN[0.3,4,3]",
+                "--metric",
+                "CC[/t.nii.gz,/m.nii.gz,0.5,4]",
+                "--metric",
+                "CC[/t2.nii.gz,/m2.nii.gz,0.5,4]",
+                "--convergence",
+                "[1000x500x500x0,1e-7,7]",
+                "--shrink-factors",
+                "8x4x4x1",
+                "--smoothing-sigmas",
+                "4x3x1x1vox",
+                "--masks",
+                "[NULL,NULL]",
+                "--transform",
+                "SyN[0.3,4,3]",
+                "--metric",
+                "CC[/t.nii.gz,/m.nii.gz,0.5,4]",
+                "--metric",
+                "CC[/t2.nii.gz,/m2.nii.gz,0.5,4]",
+                "--convergence",
+                "[200x50x10x0,1e-6,7]",
+                "--shrink-factors",
+                "4x4x2x1",
+                "--smoothing-sigmas",
+                "2x2x1x1vox",
+                "--masks",
+                "[/lead/secondstepmask.nii,NULL]",
+                "--write-composite-transform",
+                "1",
+                "--random-seed",
+                "20260910",
+            ])[..]
+        );
     }
 
     #[test]
