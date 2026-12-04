@@ -159,6 +159,7 @@ impl RunPlan {
             "norm_grid_source": self.norm_grid.source.as_str(),
             "ants_scrf": opts.ants_scrf,
             "syn_preset": opts.syn_preset.map(crate::options::SynPreset::as_str),
+            "syn_preset_effective": opts.syn_preset_effective().as_str(),
             "linear_check_mask": opts.linear_check_mask,
             "scrf_mask": self.scrf_mask.as_ref().and_then(|r| r.as_ref().ok()).map(|p| p.to_string_lossy().into_owned()),
             "scrf_mask_error": self.scrf_mask.as_ref().and_then(|r| r.as_ref().err()),
@@ -577,6 +578,13 @@ fn run_pipeline_with_runner<F: FnMut(&RunEvent)>(
                             ),
                         });
                         skip = false;
+                    }
+                }
+                if skip && stage == Stage::Normalize {
+                    if let Some(note) = stage_impl::approved_syn_preset_note(&p.subject, opts) {
+                        sink(&RunEvent::LogLine {
+                            line: format!("dbsloc: warning: normalize: {note}"),
+                        });
                     }
                 }
                 if skip {

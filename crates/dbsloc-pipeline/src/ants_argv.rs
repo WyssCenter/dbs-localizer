@@ -333,7 +333,10 @@ pub fn scrf_syn_recipe(channels: usize, voxel_mm: f64) -> SynRecipe {
     SynSchedule::new(SynPreset::Ours, voxel_mm).refine(channels)
 }
 
-/// Build `antsRegistration` argv for Rigid + Affine + SyN normalization (`specs/04` §5).
+/// Build the `antsRegistration` argv of `specs/04` §5.1 with our SyN stage (`ours`,
+/// `SyN[0.1,3,0]`), for the space bridge and research tools only; the normalization stage uses
+/// [`build_ants_normalize_argv`] with the run's preset (`specs/04` §5.2b, default
+/// `leaddbs_transform`).
 pub fn build_ants_syn_argv(
     ants_bin: &Path,
     moving: &Path,
@@ -372,6 +375,8 @@ pub fn build_ants_normalize_argv(
     syn_argv(ants_bin, moving, fixed, t2, scrf, syn, out_prefix, extra)
 }
 
+/// The two-channel argv of `specs/04` §5.2 with our SyN stage (`ours`), for the space bridge and
+/// research tools only; the normalization stage uses [`build_ants_normalize_argv`].
 pub fn build_ants_syn_multispectral_argv(
     ants_bin: &Path,
     moving: &Path,

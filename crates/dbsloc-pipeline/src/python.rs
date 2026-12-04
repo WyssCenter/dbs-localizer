@@ -138,6 +138,8 @@ pub fn ants_coreg_argv(
     )
 }
 
+/// The `ours` argv (`SyN[0.1,3,0]`) for research tools only; the normalization stage runs the
+/// preset of the run (`specs/04` §5.2b, default `leaddbs_transform`).
 #[pyfunction]
 #[pyo3(signature = (moving, fixed, out_prefix, *, moving_t2 = None, fixed_t2 = None, extra = Vec::new(), binary = "antsRegistration"))]
 pub fn ants_syn_argv(
