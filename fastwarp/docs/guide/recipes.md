@@ -147,7 +147,9 @@ fixed mask to every stage, the moving mask to every SyN stage (see
 [Masks](normalization.md#masks)). In a stage list each stage can switch them off for itself:
 
 `"fixed_mask"`
-: `True` (the default) or `False`: whether this stage uses the fixed mask.
+: `True` (the default) or `False`: whether this stage uses the fixed mask. On a rigid or affine
+  stage it also says whether the masked run of a
+  [linear check](normalization.md#scans-that-reach-below-the-brain) uses the linear-check mask.
 
 `"moving_mask"`
 : `True` (the default) or `False`: whether this SyN stage uses the moving mask. Rigid and affine

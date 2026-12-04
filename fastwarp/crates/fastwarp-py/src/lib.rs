@@ -197,11 +197,12 @@ fn to_volume(img: &ImageArgs<'_>) -> PyResult<Volume<f64>> {
 /// layout (`"composite"`: `Composite.h5`, `InverseComposite.h5`, `0GenericAffine.mat`;
 /// `"split"`: `0GenericAffine.mat` and, after a SyN stage, `1Warp.nii.gz` / `1InverseWarp.nii.gz`;
 /// `"both"`), and with `write_warped` `<out_prefix>_Warped.nii.gz`. `fixed_mask` (every stage) and
-/// `moving_mask` (the SyN stage) restrict the metrics to their non-zero voxels. `engine`
+/// `moving_mask` (the SyN stage) restrict the metrics to their non-zero voxels; `linear_check_mask`
+/// adds a masked second run of the linear stages, used when it lands far from the plain one. `engine`
 /// (`"gpu"`, `"cpu"` or `"auto"`; default: `FASTWARP_ENGINE`, else `"gpu"`) picks the engine.
 /// Returns a dict of timings and diagnostics. The GIL is released while it runs.
 #[pyfunction]
-#[pyo3(signature = (fixed, moving, out_prefix, iso_mm=1.0, write_warped=false, adapter=None, cancel=None, recipe=None, outputs="composite", fixed_mask=None, moving_mask=None, engine=None))]
+#[pyo3(signature = (fixed, moving, out_prefix, iso_mm=1.0, write_warped=false, adapter=None, cancel=None, recipe=None, outputs="composite", fixed_mask=None, moving_mask=None, engine=None, linear_check_mask=None))]
 #[allow(clippy::too_many_arguments)]
 fn register_syn<'py>(
     py: Python<'py>,
@@ -217,6 +218,7 @@ fn register_syn<'py>(
     fixed_mask: Option<ImageArgs<'py>>,
     moving_mask: Option<ImageArgs<'py>>,
     engine: Option<&str>,
+    linear_check_mask: Option<ImageArgs<'py>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     engine::check_channels(fixed.len(), moving.len()).map_err(py_err)?;
     let device = PyEngine::new(engine, adapter)?;
@@ -226,7 +228,13 @@ fn register_syn<'py>(
         m.map(|m| to_volume(&m).map(MaskVolume::from_volume))
             .transpose()
     };
-    engine::apply_masks(&mut recipe, mask(fixed_mask)?, mask(moving_mask)?).map_err(py_err)?;
+    engine::apply_masks(
+        &mut recipe,
+        mask(fixed_mask)?,
+        mask(moving_mask)?,
+        mask(linear_check_mask)?,
+    )
+    .map_err(py_err)?;
     let layout = engine::output_layout(outputs).map_err(py_err)?;
     engine::check_iso_mm(iso_mm).map_err(py_err)?;
     // Checked up front: otherwise a missing folder only shows when the outputs are written.
@@ -281,6 +289,15 @@ fn register_syn<'py>(
         stages.append(e)?;
     }
     d.set_item("linear_stages", stages)?;
+    match run.linear_check {
+        Some(c) => {
+            let e = PyDict::new(py);
+            e.set_item("distance_mm", c.distance_mm)?;
+            e.set_item("used_mask", c.used_mask)?;
+            d.set_item("linear_check", e)?;
+        }
+        None => d.set_item("linear_check", py.None())?,
+    }
     d.set_item("deformable", run.deformable)?;
     d.set_item("warnings", run.warnings.clone())?;
     let files: Vec<String> = run

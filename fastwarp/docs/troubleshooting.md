@@ -163,7 +163,15 @@ FastWarp follows the ANTs algorithms but does not reproduce ANTs' numbers digit 
 
 The tests check how close the results are; [Performance and validation](validation.md#what-the-tests-check-today)
 lists the tolerances. The [accuracy benchmark](benchmarks.md) compares both tools on public
-data; its results are not published yet.
+data; its comparison of the two is not published yet.
+
+## The template ends up too small or too high
+
+When the moving scans reach far below the brain (neck, shoulders), the rigid and affine stages can
+find a wrong match: a template that is too small and sits too high, with the brain off by 2 cm or
+more, which the SyN stage does not repair. `antsRegistration` with the same stages does the same.
+Give the template's brain mask as `linear_check_mask` (`--linear-check-mask` on the command line);
+see [Scans that reach below the brain](guide/normalization.md#scans-that-reach-below-the-brain).
 
 ## Something else
 

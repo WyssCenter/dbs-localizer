@@ -164,6 +164,10 @@ pub(crate) fn syn_run_json(run: &SynRun) -> Value {
             "iterations": s.iterations,
             "metric": s.metric,
         })).collect::<Vec<_>>(),
+        "linear_check": run.linear_check.map(|c| json!({
+            "distance_mm": c.distance_mm,
+            "used_mask": c.used_mask,
+        })),
         "deformable": run.deformable,
         "warnings": run.warnings,
         "files": run.files.iter().map(|p| path_text(p)).collect::<Vec<_>>(),
@@ -190,7 +194,11 @@ fn register(
     for (_, m, _, moving_role) in &pairs {
         image::check_nifti_name(m, moving_role)?;
     }
-    let masks = [(&a.mask, "--mask"), (&a.moving_mask, "--moving-mask")];
+    let masks = [
+        (&a.mask, "--mask"),
+        (&a.moving_mask, "--moving-mask"),
+        (&a.linear_check_mask, "--linear-check-mask"),
+    ];
     for (path, role) in masks {
         if let Some(p) = path {
             image::check_nifti_name(p, role)?;
@@ -204,12 +212,12 @@ fn register(
         .iter()
         .map(|(_, p, _, role)| image::load(p, role))
         .collect::<Result<Vec<_>, _>>()?;
-    let [fixed_mask, moving_mask] = masks.map(|(path, role)| {
+    let [fixed_mask, moving_mask, linear_check_mask] = masks.map(|(path, role)| {
         path.as_deref()
             .map(|p| image::load(p, role).map(MaskVolume::from_volume))
             .transpose()
     });
-    engine::apply_masks(&mut recipe, fixed_mask?, moving_mask?)?;
+    engine::apply_masks(&mut recipe, fixed_mask?, moving_mask?, linear_check_mask?)?;
     let outputs_layout = engine::output_layout(a.outputs.name())?;
     prepare_prefix(&a.output)?;
     engine::check_out_folder(&a.output)?;
@@ -242,6 +250,17 @@ fn register(
             t.syn_s,
             run.total_s
         );
+        if let Some(c) = run.linear_check {
+            let kept = if c.used_mask {
+                "the masked linear stages"
+            } else {
+                "the plain linear stages"
+            };
+            text.push_str(&format!(
+                "linear check: the two results are {:.1} mm apart; using {kept}\n",
+                c.distance_mm
+            ));
+        }
         for f in files {
             text.push_str(&format!("wrote {}\n", f.display()));
         }
