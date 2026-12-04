@@ -5238,7 +5238,8 @@ mod tests {
 
     #[test]
     fn multispectral_normalize_coregisters_t2_then_runs_two_channel_syn() {
-        let case = norm_case("ms", true, true);
+        let mut case = norm_case("ms", true, true);
+        case.opts.syn_preset = Some(crate::options::SynPreset::Ours);
         let (res, calls) = run_fake(&case, false);
         res.unwrap();
         let sub = &case.sub;
@@ -5361,7 +5362,8 @@ mod tests {
 
     #[test]
     fn without_t2_normalize_is_unchanged_t1_only_and_says_why() {
-        let case = norm_case("t1only", false, false);
+        let mut case = norm_case("t1only", false, false);
+        case.opts.syn_preset = Some(crate::options::SynPreset::Ours);
         let (res, calls) = run_fake(&case, false);
         let space = crate::template_catalog::infer_space(&case.t1_tpl);
         let norm_pfx = norm_work_prefix(&case.sub);
@@ -5745,7 +5747,8 @@ mod tests {
 
     #[test]
     fn ants_scrf_on_ants_adds_the_masked_syn_stage_and_records_the_mask() {
-        let (case, mask, _root) = scrf_case("scrf_ants", true, nii);
+        let (mut case, mask, _root) = scrf_case("scrf_ants", true, nii);
+        case.opts.syn_preset = Some(crate::options::SynPreset::Ours);
         let (res, calls) = run_fake(&case, false);
         res.unwrap();
         let sub = &case.sub;
@@ -6372,6 +6375,15 @@ mod tests {
         approved_outputs_match(sub, &unset).unwrap();
         assert!(approved_outputs_match(sub, &case.opts).is_err());
         case.opts.syn_preset = None;
+        let (res, calls) = run_fake(&case, false);
+        res.unwrap();
+        assert!(calls.last().unwrap().iter().any(|a| a == "SyN[0.3,4,3]"));
+        assert!(!calls.last().unwrap().iter().any(|a| a == "SyN[0.1,3,0]"));
+        assert_eq!(
+            read_norm_channels(sub).unwrap()["syn_preset"],
+            json!("leaddbs_transform")
+        );
+        case.opts.syn_preset = Some(SynPreset::Ours);
         let (res, calls) = run_fake(&case, false);
         res.unwrap();
         assert!(calls.last().unwrap().iter().any(|a| a == "SyN[0.1,3,0]"));
@@ -8121,6 +8133,7 @@ mod tests {
     fn registration_stages_read_the_precoreg_image_once_it_exists() {
         let mut case = norm_case("anchor_switch", false, false);
         add_postop_mr(&mut case, "acq-ax_T1w", nii);
+        case.opts.syn_preset = Some(crate::options::SynPreset::Ours);
         let sub = &case.sub;
         let raw = sub.preop_anchor_raw.clone().unwrap();
         std::fs::create_dir_all(&sub.coreg_dir).unwrap();
