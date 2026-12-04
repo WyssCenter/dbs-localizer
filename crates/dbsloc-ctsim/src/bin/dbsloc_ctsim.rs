@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use dbsloc_ctsim::{bench, sets, simulate_case, validate, Protocol};
 
 const USAGE: &str = "usage:
-  dbsloc_ctsim list <quick|full|null|helical>
+  dbsloc_ctsim list <quick|full|null|helical|azimuth>
   dbsloc_ctsim simulate <set> <out-dir> [--case ID] [--limit N] [--stride K]
   dbsloc_ctsim render <cases.json> <out-dir>
   dbsloc_ctsim validate [--out FILE.json]

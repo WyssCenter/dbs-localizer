@@ -70,6 +70,34 @@ fn helical_case_is_deterministic_and_axial_stays_axial() {
     let _ = std::fs::remove_dir_all(&dir);
     let text = serde_json::to_string(&sets::quick()[0]).unwrap();
     assert!(!text.contains("helical"), "axial cases keep their JSON");
+    assert!(
+        !text.contains("tilt_azimuth"),
+        "default-azimuth cases keep their JSON"
+    );
+}
+
+#[test]
+fn tilt_azimuth_sets_the_axis_and_default_draw_is_unchanged() {
+    let dir = scratch("azimuth");
+    let mut spec = sets::quick().remove(0);
+    spec.polar_deg = 40.0;
+    let default = simulate_case(&spec, &dir).unwrap();
+    let again = simulate_case(&spec, &dir).unwrap();
+    assert_eq!(
+        default.truth.leads[0].azimuth_deg,
+        again.truth.leads[0].azimuth_deg
+    );
+    assert!((default.truth.leads[0].azimuth_deg - 90.0).abs() <= 15.0);
+    spec.tilt_azimuth_deg = Some(200.0);
+    let custom = simulate_case(&spec, &dir).unwrap();
+    let near = |a: f64, b: f64| {
+        let d = (a - b).rem_euclid(360.0);
+        d.min(360.0 - d) < 1e-9
+    };
+    assert!(near(custom.truth.leads[0].azimuth_deg, 200.0));
+    assert!(near(custom.truth.leads[1].azimuth_deg, 340.0));
+    assert!(custom.truth.leads[0].axis[0] < 0.0 && custom.truth.leads[0].axis[1] < 0.0);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn simulate_and_check(name: &str, cases: &[CaseSpec]) {
@@ -147,6 +175,7 @@ fn marker_direction_in_the_ct_matches_the_true_roll() {
         factor: "test".into(),
         geometry: GeometryOverrides::default(),
         mirror_pair: false,
+        tilt_azimuth_deg: None,
     };
     let out = simulate_case(&spec, &dir).unwrap();
     let ct = decode_i16(&std::fs::read(&out.ct).unwrap()).unwrap();
