@@ -556,14 +556,29 @@ pub fn normalize(rec: &Value, anchor: Option<&str>) -> Option<Paragraph> {
             None => paragraph.push('.'),
         }
     }
-    let leaddbs_syn = method && text(&rec["syn_preset"]) == Some("leaddbs");
-    if leaddbs_syn {
-        paragraph.push_str(
-            " The whole-brain SyN stage used the transform parameters (gradient step 0.3, update-field \
-             variance 4, total-field variance 3) and the iteration, shrink-factor and smoothing \
-             schedule of the Lead-DBS preset \"Effective: Low Variance, Default\", with the \
-             schedule kept in millimetres of its 0.5 mm template.",
-        );
+    let preset = method
+        .then(|| text(&rec["syn_preset"]))
+        .flatten()
+        .and_then(|p| crate::options::SynPreset::parse(p).ok());
+    let leaddbs_syn = preset.is_some_and(|p| p.leaddbs_schedule() || p.leaddbs_transform());
+    if let Some(p) = preset.filter(|_| leaddbs_syn) {
+        let transform = "the transform parameters (gradient step 0.3, update-field variance 4, \
+             total-field variance 3)";
+        let schedule = "the iteration, shrink-factor and smoothing schedule";
+        let used = match (p.leaddbs_transform(), p.leaddbs_schedule()) {
+            (true, true) => format!("{transform} and {schedule}"),
+            (true, false) => transform.to_string(),
+            _ => schedule.to_string(),
+        };
+        paragraph.push_str(&format!(
+            " The whole-brain SyN stage used {used} of the Lead-DBS preset \"Effective: Low \
+             Variance, Default\"{}.",
+            if p.leaddbs_schedule() {
+                ", with the schedule kept in millimetres of its 0.5 mm template"
+            } else {
+                ""
+            }
+        ));
     }
     let scrf = method && rec["ants_scrf"].as_bool() == Some(true);
     if scrf {

@@ -69,8 +69,10 @@ For testing, the environment variable `DBSLOC_SYN_PRESET=leaddbs` runs the whole
 with the settings of Lead-DBS's preset *Effective: Low Variance, Default* (its step sizes and its
 schedule, kept in millimetres) instead of the program's own (`ours`, the default); the similarity
 measure and the rigid and affine stages stay the program's. As with the refine, an approved
-normalization is redone only when the variable is set and the approved one was made with the other
-preset.
+normalization is redone only when the variable is set and the approved one was made with a different
+preset. `leaddbs_schedule` takes only the schedule (iterations, shrink factors, smoothing) of that
+preset with the program's own step sizes, and `leaddbs_transform` only its step sizes with the
+program's own schedule; the subcortical refine takes the step sizes of the whole-brain preset.
 
 Also for testing, `DBSLOC_LINEAR_CHECK_MASK=1` guards the rigid and affine stages against a wrong
 match (for example a template that ends up too small and too high when the scan reaches far below

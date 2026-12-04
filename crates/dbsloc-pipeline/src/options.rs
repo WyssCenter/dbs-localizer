@@ -65,15 +65,26 @@ pub enum SynPreset {
     Ours,
     /// Lead-DBS's "Effective: Low Variance, Default" SyN parameters and schedule with our metric.
     Leaddbs,
+    /// Lead-DBS's iterations, convergence, shrink factors and smoothing with our transform
+    /// `SyN[0.1,3,0]`.
+    #[serde(rename = "leaddbs_schedule")]
+    LeaddbsSchedule,
+    /// Lead-DBS's transform `SyN[0.3,4,3]` with our schedule.
+    #[serde(rename = "leaddbs_transform")]
+    LeaddbsTransform,
 }
 
 impl SynPreset {
-    /// Parses `ours` or `leaddbs` (case-insensitive).
+    /// Parses `ours`, `leaddbs`, `leaddbs_schedule` or `leaddbs_transform` (case-insensitive).
     pub fn parse(raw: &str) -> Result<SynPreset, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "ours" => Ok(SynPreset::Ours),
             "leaddbs" => Ok(SynPreset::Leaddbs),
-            _ => Err(format!("unknown SyN preset {raw:?} (known: ours, leaddbs)")),
+            "leaddbs_schedule" => Ok(SynPreset::LeaddbsSchedule),
+            "leaddbs_transform" => Ok(SynPreset::LeaddbsTransform),
+            _ => Err(format!(
+                "unknown SyN preset {raw:?} (known: ours, leaddbs, leaddbs_schedule, leaddbs_transform)"
+            )),
         }
     }
 
@@ -82,7 +93,21 @@ impl SynPreset {
         match self {
             SynPreset::Ours => "ours",
             SynPreset::Leaddbs => "leaddbs",
+            SynPreset::LeaddbsSchedule => "leaddbs_schedule",
+            SynPreset::LeaddbsTransform => "leaddbs_transform",
         }
+    }
+
+    /// Whether the whole-brain stage takes Lead-DBS's iterations, convergence, shrink factors and
+    /// smoothing.
+    pub fn leaddbs_schedule(self) -> bool {
+        matches!(self, SynPreset::Leaddbs | SynPreset::LeaddbsSchedule)
+    }
+
+    /// Whether the whole-brain stage (and the subcortical refine) takes Lead-DBS's transform
+    /// `SyN[0.3,4,3]`.
+    pub fn leaddbs_transform(self) -> bool {
+        matches!(self, SynPreset::Leaddbs | SynPreset::LeaddbsTransform)
     }
 }
 
@@ -938,6 +963,23 @@ mod tests {
         o.syn_preset = Some(SynPreset::Leaddbs);
         let text = serde_json::to_string(&o).unwrap();
         assert!(text.contains("\"syn_preset\":\"leaddbs\""), "{text}");
+        for (raw, want) in [
+            ("leaddbs_schedule", SynPreset::LeaddbsSchedule),
+            (" LeadDBS_Transform ", SynPreset::LeaddbsTransform),
+        ] {
+            let mut o = RunOptions::new("/data", "01");
+            o.apply_env(&nothing_explicit, &env_of(&[("DBSLOC_SYN_PRESET", raw)]))
+                .unwrap();
+            assert_eq!(o.syn_preset, Some(want));
+            assert_eq!(SynPreset::parse(want.as_str()), Ok(want));
+            let text = serde_json::to_string(&o).unwrap();
+            assert!(
+                text.contains(&format!("\"syn_preset\":\"{}\"", want.as_str())),
+                "{text}"
+            );
+            let back = RunOptions::from_runner_json(&text, &env_of(&[])).unwrap();
+            assert_eq!(back.syn_preset, Some(want));
+        }
         assert_eq!(SynPreset::parse("OURS"), Ok(SynPreset::Ours));
         assert_eq!(SynPreset::Leaddbs.as_str(), "leaddbs");
     }

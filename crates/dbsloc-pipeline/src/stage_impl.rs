@@ -6383,6 +6383,49 @@ mod tests {
     }
 
     #[test]
+    fn the_split_syn_presets_on_ants_run_one_half_each_and_are_compared_when_asked() {
+        use crate::options::SynPreset;
+        for (preset, transform, convergence) in [
+            (
+                SynPreset::LeaddbsSchedule,
+                "SyN[0.1,3,0]",
+                "[1000x500x500x0,1e-7,7]",
+            ),
+            (
+                SynPreset::LeaddbsTransform,
+                "SyN[0.3,4,3]",
+                "[100x70x50x20,1e-6,10]",
+            ),
+        ] {
+            let mut case = norm_case(&format!("syn_split_{}", preset.as_str()), false, false);
+            case.opts.syn_preset = Some(preset);
+            let (res, calls) = run_fake(&case, false);
+            res.unwrap();
+            let argv = calls.last().unwrap();
+            let i = argv.iter().position(|a| a == transform).unwrap();
+            assert_eq!(argv[i + 3], "--convergence", "{argv:#?}");
+            assert_eq!(argv[i + 4], convergence, "{argv:#?}");
+            let sub = &case.sub;
+            assert_eq!(
+                read_norm_channels(sub).unwrap()["syn_preset"],
+                json!(preset.as_str())
+            );
+            approved_outputs_match(sub, &case.opts).unwrap();
+            let mut full = case.opts.clone();
+            full.syn_preset = Some(SynPreset::Leaddbs);
+            let e = approved_outputs_match(sub, &full).unwrap_err();
+            assert_eq!(
+                e,
+                format!(
+                    "the approved outputs were made with the SyN preset {} (syn_preset), this run asks for leaddbs",
+                    preset.as_str()
+                )
+            );
+            let _ = std::fs::remove_dir_all(&case.root);
+        }
+    }
+
+    #[test]
     fn native_normalize_hands_the_engine_the_leaddbs_preset_on_both_paths() {
         use crate::ants_argv::SynSchedule;
         use crate::options::SynPreset;

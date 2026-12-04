@@ -694,6 +694,29 @@ fn normalize_with_the_leaddbs_syn_preset_names_it_and_cites_lead_dbs() {
 }
 
 #[test]
+fn normalize_with_a_split_syn_preset_names_only_what_it_took() {
+    let record = |preset: &str| json!({"method": "ants_syn", "syn_preset": preset});
+    let (p, refs) = normalize(&record("leaddbs_schedule"), None).unwrap();
+    assert!(
+        p.contains(
+            "used the iteration, shrink-factor and smoothing schedule of the Lead-DBS preset"
+        ),
+        "{p}"
+    );
+    assert!(!p.contains("gradient step"), "{p}");
+    assert!(p.contains("kept in millimetres"), "{p}");
+    assert_eq!(refs, vec![REF_AVANTS, REF_HORN_KUEHN_2015]);
+    let (p, refs) = normalize(&record("leaddbs_transform"), None).unwrap();
+    assert!(
+        p.contains("used the transform parameters (gradient step 0.3"),
+        "{p}"
+    );
+    assert!(!p.contains("schedule"), "{p}");
+    assert!(!p.contains("millimetres"), "{p}");
+    assert_eq!(refs, vec![REF_AVANTS, REF_HORN_KUEHN_2015]);
+}
+
+#[test]
 fn normalize_with_the_linear_check_says_which_result_was_used() {
     let base = json!({"method": "ants_syn", "reg_backend": "wgpu", "channels": ["T1w"]});
     let (plain, _) = normalize(&base, None).unwrap();

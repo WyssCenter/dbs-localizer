@@ -268,23 +268,24 @@ impl SynSchedule {
     /// parameters and schedule with our metrics and weights (§5.2b).
     pub fn main(&self, channels: usize) -> SynRecipe {
         let ours = SynRecipe::cohort_channels(channels);
-        match self.preset {
-            SynPreset::Ours => ours,
-            SynPreset::Leaddbs => {
-                let (shrink_factors, smoothing_sigmas) = leaddbs_schedule_on(
-                    &LEADDBS_SYN_SHRINK,
-                    &LEADDBS_SYN_SIGMAS_VOX,
-                    self.voxel_mm,
-                );
-                SynRecipe {
-                    iterations: LEADDBS_SYN_ITERATIONS.to_vec(),
-                    convergence_threshold: LEADDBS_SYN_CONVERGENCE_THRESHOLD,
-                    convergence_window: LEADDBS_SYN_CONVERGENCE_WINDOW,
-                    shrink_factors,
-                    smoothing_sigmas,
-                    ..leaddbs_transform(ours)
-                }
+        let base = if self.preset.leaddbs_schedule() {
+            let (shrink_factors, smoothing_sigmas) =
+                leaddbs_schedule_on(&LEADDBS_SYN_SHRINK, &LEADDBS_SYN_SIGMAS_VOX, self.voxel_mm);
+            SynRecipe {
+                iterations: LEADDBS_SYN_ITERATIONS.to_vec(),
+                convergence_threshold: LEADDBS_SYN_CONVERGENCE_THRESHOLD,
+                convergence_window: LEADDBS_SYN_CONVERGENCE_WINDOW,
+                shrink_factors,
+                smoothing_sigmas,
+                ..ours
             }
+        } else {
+            ours
+        };
+        if self.preset.leaddbs_transform() {
+            leaddbs_transform(base)
+        } else {
+            base
         }
     }
 
@@ -304,9 +305,10 @@ impl SynSchedule {
             smoothing_sigmas,
             ..SynRecipe::cohort_channels(channels)
         };
-        match self.preset {
-            SynPreset::Ours => base,
-            SynPreset::Leaddbs => leaddbs_transform(base),
+        if self.preset.leaddbs_transform() {
+            leaddbs_transform(base)
+        } else {
+            base
         }
     }
 }
@@ -1294,6 +1296,64 @@ mod tests {
             );
             assert_eq!(refine.gradient_step, 0.3);
             assert_eq!(lead.main(1).shrink_factors.last(), Some(&1));
+        }
+    }
+
+    #[test]
+    fn the_split_presets_take_one_half_of_the_leaddbs_preset_each() {
+        use fastwarp_reg::recipe::SynRecipe;
+        for mm in [0.5, 1.0] {
+            let at = |p: SynPreset| SynSchedule::new(p, mm);
+            let ours = SynRecipe::cohort();
+            let full = at(SynPreset::Leaddbs).main(1);
+            let schedule = at(SynPreset::LeaddbsSchedule).main(1);
+            let transform = at(SynPreset::LeaddbsTransform).main(1);
+            schedule.validate().unwrap();
+            transform.validate().unwrap();
+            assert_eq!(
+                (
+                    schedule.gradient_step,
+                    schedule.update_field_variance,
+                    schedule.total_field_variance
+                ),
+                (0.1, 3.0, 0.0)
+            );
+            assert_eq!(
+                SynRecipe {
+                    gradient_step: 0.3,
+                    update_field_variance: 4.0,
+                    total_field_variance: 3.0,
+                    ..schedule.clone()
+                },
+                full
+            );
+            assert_eq!(
+                (
+                    transform.gradient_step,
+                    transform.update_field_variance,
+                    transform.total_field_variance
+                ),
+                (0.3, 4.0, 3.0)
+            );
+            assert_eq!(
+                SynRecipe {
+                    gradient_step: 0.1,
+                    update_field_variance: 3.0,
+                    total_field_variance: 0.0,
+                    ..transform.clone()
+                },
+                ours
+            );
+            assert_eq!(schedule.iterations, vec![1000, 500, 500, 0]);
+            assert_eq!(transform.iterations, ours.iterations);
+            let refine = |p: SynPreset| at(p).refine(1);
+            assert_eq!(refine(SynPreset::LeaddbsSchedule), refine(SynPreset::Ours));
+            assert_eq!(
+                refine(SynPreset::LeaddbsTransform),
+                refine(SynPreset::Leaddbs)
+            );
+            assert_eq!(refine(SynPreset::LeaddbsTransform).gradient_step, 0.3);
+            assert_eq!(refine(SynPreset::LeaddbsSchedule).gradient_step, 0.1);
         }
     }
 
