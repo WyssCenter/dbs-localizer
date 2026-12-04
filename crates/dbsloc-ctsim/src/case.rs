@@ -374,7 +374,7 @@ pub fn simulate_case(spec: &CaseSpec, root: &Path) -> Result<CaseOutput> {
         nx,
         ny,
     };
-    let reach = z_last + 0.5 * p.profile_base * p.slice_thickness_mm + 2.0;
+    let reach = z_last + p.z_reach_mm() + 2.0;
     let mut placed = Vec::new();
     for (truth, geom, x, w, u) in drafts {
         let rise = u[2] - u[1] * tan_tilt;
@@ -424,9 +424,7 @@ pub fn simulate_case(spec: &CaseSpec, root: &Path) -> Result<CaseOutput> {
             "dbsloc-ctsim synthetic CT",
         ),
     )?;
-    write_json(
-        &ct.with_extension("json"),
-        &json!({
+    let mut sidecar = json!({
             "Modality": "CT",
             "Manufacturer": "dbsloc-ctsim",
             "ManufacturersModelName": "dbsloc-ctsim fan-beam simulator",
@@ -438,8 +436,15 @@ pub fn simulate_case(spec: &CaseSpec, root: &Path) -> Result<CaseOutput> {
             "SpacingBetweenSlices": p.spacing_mm,
             "ConvolutionKernel": p.kernel.dicom_name(),
             "GantryDetectorTilt": p.tilt_deg,
-        }),
-    )?;
+    });
+    if let (Some(h), Some(obj)) = (&p.helical, sidecar.as_object_mut()) {
+        obj.insert("ScanOptions".into(), json!("HELICAL MODE"));
+        obj.insert("SpiralPitchFactor".into(), json!(h.pitch));
+        obj.insert("TableFeedPerRotation".into(), json!(h.feed_mm()));
+        obj.insert("SingleCollimationWidth".into(), json!(h.row_mm));
+        obj.insert("TotalCollimationWidth".into(), json!(h.collimation_mm()));
+    }
+    write_json(&ct.with_extension("json"), &sidecar)?;
     let t1 = anat
         .join("ses-preop")
         .join("anat")

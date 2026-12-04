@@ -30,6 +30,48 @@ fn self_validation_passes_on_the_default_protocol() {
     assert!(r.passed(), "{}", r.markdown());
 }
 
+#[test]
+fn helical_protocols_pass_water_and_slice_profile() {
+    use dbsloc_ctsim::{Helical, HelicalInterpolation};
+    for h in [
+        Helical::new(16, 0.75, 1.0, HelicalInterpolation::Li180, 1.0),
+        Helical::new(64, 0.625, 1.5, HelicalInterpolation::Li180, 1.0),
+        Helical::new(16, 0.75, 0.5, HelicalInterpolation::Li360, 1.0),
+    ] {
+        let p = Protocol {
+            helical: Some(h),
+            ..Protocol::default()
+        };
+        let t = std::time::Instant::now();
+        let r = validate::run_helical(&p).unwrap();
+        eprintln!("{}{:.1} s", r.markdown(), t.elapsed().as_secs_f64());
+        assert!(r.passed(), "{}", r.markdown());
+    }
+}
+
+#[test]
+fn helical_case_is_deterministic_and_axial_stays_axial() {
+    let cases = sets::helical();
+    let pick: Vec<CaseSpec> = cases
+        .iter()
+        .filter(|c| c.factor == "helical 16x0.75 p1 180li" && c.polar_deg == 30.0)
+        .take(1)
+        .cloned()
+        .collect();
+    assert_eq!(pick.len(), 1);
+    simulate_and_check("helical-sample", &pick);
+    let dir = scratch("helical-sidecar");
+    let out = simulate_case(&pick[0], &dir).unwrap();
+    let side: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.ct.with_extension("json")).unwrap())
+            .unwrap();
+    assert_eq!(side["ScanOptions"], "HELICAL MODE");
+    assert_eq!(side["TableFeedPerRotation"], 12.0);
+    let _ = std::fs::remove_dir_all(&dir);
+    let text = serde_json::to_string(&sets::quick()[0]).unwrap();
+    assert!(!text.contains("helical"), "axial cases keep their JSON");
+}
+
 fn simulate_and_check(name: &str, cases: &[CaseSpec]) {
     let dir = scratch(name);
     let t = std::time::Instant::now();
