@@ -79,7 +79,7 @@ fn quick_set_one_case_per_model() {
 }
 
 #[test]
-#[ignore = "full.yml: all 24 quick cases take about 80 s on 4 threads"]
+#[ignore = "full.yml: all 24 quick cases take about 60 s on 4 threads"]
 fn quick_set_simulates_every_case() {
     simulate_and_check("quick", &sets::quick());
 }
@@ -160,9 +160,21 @@ fn marker_direction_in_the_ct_matches_the_true_roll() {
 #[ignore = "full.yml: default protocol, strided sample of the full and null sets"]
 fn full_and_null_sets_sample() {
     let dir = scratch("full");
-    for spec in sets::full()
-        .into_iter()
+    let full = sets::full();
+    let edges = [
+        full.iter().find(|c| c.polar_deg > 65.0),
+        full.iter()
+            .find(|c| c.factor == "sensight pieces curved 90" && c.polar_deg >= 50.0),
+        full.iter().find(|c| {
+            c.factor == "conductor fill 0.6" && c.model == LeadModel::BostonVerciseDirected
+        }),
+    ];
+    let edges: Vec<CaseSpec> = edges.into_iter().map(|c| c.unwrap().clone()).collect();
+    for spec in full
+        .iter()
         .step_by(330)
+        .cloned()
+        .chain(edges)
         .chain(sets::null().into_iter().step_by(14))
     {
         let t = std::time::Instant::now();

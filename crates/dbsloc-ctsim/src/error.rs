@@ -33,6 +33,8 @@ pub enum SimError {
     UnknownSet(String),
     #[error("detector run for case {case} failed: {why}")]
     Detector { case: String, why: String },
+    #[error("reference {path}: {why}")]
+    Reference { path: PathBuf, why: String },
 }
 
 pub type Result<T> = std::result::Result<T, SimError>;

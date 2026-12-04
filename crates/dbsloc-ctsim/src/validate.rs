@@ -261,13 +261,14 @@ fn slice_profile(p: &Protocol, thickness: f64) -> Result<Check> {
             .map(|(_, y)| *y),
     );
     let m = fwhm(&xs, &ys, base) * beta.tan();
+    let target = q.profile_fwhm_mm();
     Ok(check(
-        &format!("slice profile FWHM, tilted plate, {thickness} mm"),
+        &format!("slice profile FWHM, tilted plate, {thickness} mm nominal"),
         m,
-        thickness,
+        target,
         "±10 %".into(),
         "mm",
-        Some((m - thickness).abs() <= 0.10 * thickness),
+        Some((m - target).abs() <= 0.10 * target),
     ))
 }
 
@@ -283,7 +284,7 @@ pub fn predicted_mtf(p: &Protocol, f: f64) -> f64 {
         })
         .sum::<f64>()
         / a as f64;
-    let w = crate::scanner::blur_weights(p.sigma_det_channels);
+    let w = crate::scanner::blur_weights(p.blur_channels());
     let r = (w.len() / 2) as f64;
     let blur = w
         .iter()

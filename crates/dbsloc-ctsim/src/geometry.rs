@@ -103,6 +103,20 @@ pub const COIL_FILAR_PITCH: Dim = dim(
     &CTSIM_ASSUMPTION,
     "pitch of one filar (mm); 8 filars",
 );
+/// Centre-line radius of the close-wound conductor coil of the `conductor fill` sweep (mm).
+pub const FILL_COIL_RADIUS: Dim = dim(
+    0.4,
+    Basis::Assumed,
+    &CTSIM_ASSUMPTION,
+    "centre-line radius of the close-wound conductor coil of the conductor-fill sweep (mm)",
+);
+/// Sweep levels of the conductor fill (platinum-iridium cross-section of the conductor bundle
+/// per mm of lead over that of a ring contact), around the body/contact amplitude 0.43 of the
+/// sim-to-real research note of 2026-12-04; pending the owner's sign-off, so sweep levels only.
+pub const CONDUCTOR_FILL_LEVELS: [f64; 3] = [0.2, 0.4, 0.6];
+/// Marker axial offsets of the sweep (mm), from the 0.17-0.41 mm of the same research note
+/// (pending sign-off); the manuals give the marker position only as a figure.
+pub const MARKER_OFFSETS_MM: [f64; 2] = [0.2, 0.4];
 pub const FILLET: Dim = dim(
     0.05,
     Basis::Assumed,
@@ -526,6 +540,30 @@ impl LeadModel {
         }
     }
 
+    /// Conductor material (1 = platinum-iridium) and where it is stated, per family.
+    pub fn conductor_material(self) -> Dim {
+        match self.family() {
+            "ring" => dim(
+                1.0,
+                Basis::Stated,
+                &MEDTRONIC_3389,
+                "materials table: conductor wire platinum-iridium",
+            ),
+            "sensight" => dim(
+                1.0,
+                Basis::Stated,
+                &MEDTRONIC_SENSIGHT,
+                "materials list: polyurethane, platinum iridium (the conductor is not itemised)",
+            ),
+            _ => dim(
+                1.0,
+                Basis::Assumed,
+                &CTSIM_ASSUMPTION,
+                "conductor material: platinum-iridium assumed",
+            ),
+        }
+    }
+
     /// Every dimension with its source, for `truth.json` and the report.
     pub fn sources(self) -> Vec<serde_json::Value> {
         let d = self.dims();
@@ -573,6 +611,8 @@ impl LeadModel {
             ("coil_radius_mm", COIL_RADIUS),
             ("wire_radius_mm", WIRE_RADIUS),
             ("coil_filar_pitch_mm", COIL_FILAR_PITCH),
+            ("fill_coil_radius_mm", FILL_COIL_RADIUS),
+            ("conductor_material_pt_ir", self.conductor_material()),
             ("fillet_mm", FILLET),
         ] {
             out.push((name, v));
@@ -655,13 +695,15 @@ pub enum Shape {
         centre_deg: f64,
         width_deg: f64,
     },
-    /// Angular extent from the fixed edge, width linear in z: `[edge, edge + width(z)]` when
-    /// `ccw`, else `[edge - width(z), edge]`.
+    /// Angular extent from the fixed edge: `[edge, edge + width(z)]` when `ccw`, else
+    /// `[edge - width(z), edge]`; the width is linear in z, or a quarter circle from the wide
+    /// end when `curved`.
     Taper {
         edge_deg: f64,
         width_z0_deg: f64,
         width_z1_deg: f64,
         ccw: bool,
+        curved: bool,
     },
 }
 
@@ -696,6 +738,7 @@ pub struct LeadGeometry {
     pub tail_z: f64,
     pub top_feature_z: f64,
     pub coil_z0: f64,
+    pub coil: Coil,
 }
 
 pub const SEGMENT_A_DEG: f64 = 90.0;
@@ -707,6 +750,67 @@ pub struct GeometryOverrides {
     pub wall_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker_solid_arc_deg: Option<f64>,
+    /// Conductor fill: replaces the default 8-filar coil by a close-wound coil, one filar per
+    /// electrode (`Coil::close_wound`, levels `CONDUCTOR_FILL_LEVELS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conductor_fill: Option<f64>,
+    /// Added to the marker's distance from the contact array (mm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_offset_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensight_pieces: Option<PieceShape>,
+}
+
+/// Shape of the SenSight marker pieces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PieceShape {
+    /// From the implant manual's Figures 1 and 3: 72° at the wide end, straight slanted edge.
+    #[default]
+    Manual,
+    /// From the real-CT evidence of the sim-to-real research note of 2026-12-04 (pending the
+    /// owner's sign-off): 90° at the wide end, curved slanted edge (the width falls as a
+    /// quarter circle, `w = 90° · √(1 − s²)`, `s` the fraction from the wide end; the curve's
+    /// form is the simulator's assumption). Same fixed edges.
+    Curved90,
+}
+
+pub const CURVED_PIECE_ARC_DEG: f64 = 90.0;
+
+/// Helical conductor coil: `filars` wires of radius `wire_radius` on a centre line of radius
+/// `radius`, pitch `pitch` per filar.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Coil {
+    pub filars: usize,
+    pub radius: f64,
+    pub wire_radius: f64,
+    pub pitch: f64,
+}
+
+impl Coil {
+    /// The close-wound coil whose platinum-iridium cross-section per mm of lead is `fill`
+    /// times `contact_area`: with circumference `C` and helix angle `λ`, the wire radius is
+    /// `C sin λ / (2N)` and the cross-section `π C² sin λ / (4N)`.
+    pub fn close_wound(filars: usize, radius: f64, fill: f64, contact_area: f64) -> Self {
+        let n = filars.max(1) as f64;
+        let c = std::f64::consts::TAU * radius;
+        let sin_l =
+            (4.0 * n * fill * contact_area / (std::f64::consts::PI * c * c)).clamp(1e-3, 0.999);
+        let cos_l = (1.0 - sin_l * sin_l).sqrt();
+        Self {
+            filars: filars.max(1),
+            radius,
+            wire_radius: c * sin_l / (2.0 * n),
+            pitch: c * sin_l / cos_l,
+        }
+    }
+
+    /// Platinum-iridium cross-section per mm of lead (mm²).
+    pub fn area_per_length(&self) -> f64 {
+        let c = std::f64::consts::TAU * self.radius;
+        let sin_l = self.pitch / self.pitch.hypot(c);
+        self.filars as f64 * std::f64::consts::PI * self.wire_radius.powi(2) / sin_l
+    }
 }
 
 impl LeadGeometry {
@@ -772,6 +876,26 @@ impl LeadGeometry {
         let tail_z = 0.5 * (levels[t].z0 + levels[t].z1);
         let array_top = levels.last().map_or(0.0, |l| l.z1);
         let mut top = array_top;
+        let offset = o.marker_offset_mm.unwrap_or(0.0);
+        let filars = d.levels.iter().map(|l| match l {
+            LevelKind::Ring => 1,
+            LevelKind::Segmented => 3,
+        });
+        let contact_area = std::f64::consts::PI * (radius * radius - r_in * r_in);
+        let coil = match o.conductor_fill {
+            Some(fill) => Coil::close_wound(
+                filars.sum::<usize>(),
+                FILL_COIL_RADIUS.value,
+                fill,
+                contact_area,
+            ),
+            None => Coil {
+                filars: COIL_FILARS,
+                radius: COIL_RADIUS.value,
+                wire_radius: WIRE_RADIUS.value,
+                pitch: COIL_FILAR_PITCH.value,
+            },
+        };
         match d.marker {
             MarkerDims::None => {}
             MarkerDims::Window {
@@ -780,7 +904,7 @@ impl LeadGeometry {
                 window,
                 solid_arc,
             } => {
-                let m0 = array_top + gap.value + p.marker_axial_mm;
+                let m0 = array_top + gap.value + offset + p.marker_axial_mm;
                 let w = window.value + p.marker_length_mm;
                 let m1 = m0 + ring.value;
                 let m2 = m1 + w;
@@ -820,8 +944,13 @@ impl LeadGeometry {
                 proximal_edge,
             } => {
                 let len = piece.value + p.marker_length_mm;
-                let w = wide_arc.value + p.marker_arc_deg;
-                let d0 = array_top + gap.value + p.marker_axial_mm;
+                let curved = o.sensight_pieces == Some(PieceShape::Curved90);
+                let w = if curved {
+                    CURVED_PIECE_ARC_DEG
+                } else {
+                    wide_arc.value
+                } + p.marker_arc_deg;
+                let d0 = array_top + gap.value + offset + p.marker_axial_mm;
                 let d1 = d0 + len;
                 let p0 = d1 + piece_gap.value;
                 let p1 = p0 + len;
@@ -836,6 +965,7 @@ impl LeadGeometry {
                         width_z0_deg: w,
                         width_z1_deg: 0.0,
                         ccw: false,
+                        curved,
                     },
                     dome: false,
                 });
@@ -850,6 +980,7 @@ impl LeadGeometry {
                         width_z0_deg: 0.0,
                         width_z1_deg: w,
                         ccw: true,
+                        curved,
                     },
                     dome: false,
                 });
@@ -861,6 +992,7 @@ impl LeadGeometry {
             radius,
             wall,
             coil_z0: levels[0].z0.max(radius),
+            coil,
             levels,
             parts,
             head_z,
@@ -898,13 +1030,23 @@ impl LeadGeometry {
                 width_z0_deg,
                 width_z1_deg,
                 ccw,
+                curved,
             } => {
                 let t = if part.z1 > part.z0 {
                     (z - part.z0) / (part.z1 - part.z0)
                 } else {
                     0.0
                 };
-                let w = width_z0_deg + t * (width_z1_deg - width_z0_deg);
+                let w = if curved {
+                    let (wide, s) = if width_z0_deg >= width_z1_deg {
+                        (width_z0_deg, t)
+                    } else {
+                        (width_z1_deg, 1.0 - t)
+                    };
+                    wide * (1.0 - s * s).max(0.0).sqrt()
+                } else {
+                    width_z0_deg + t * (width_z1_deg - width_z0_deg)
+                };
                 let off = if ccw {
                     (phi - edge_deg).rem_euclid(360.0)
                 } else {
@@ -956,11 +1098,11 @@ impl LeadGeometry {
         if self.parts.iter().any(|p| self.part_contains(p, r, phi, z)) {
             return 2;
         }
-        let wr = WIRE_RADIUS.value;
-        let rh = COIL_RADIUS.value;
+        let wr = self.coil.wire_radius;
+        let rh = self.coil.radius;
         if z >= self.coil_z0 && (r - rh).abs() <= wr {
-            let pitch = COIL_FILAR_PITCH.value;
-            let spacing = std::f64::consts::TAU / COIL_FILARS as f64;
+            let pitch = self.coil.pitch;
+            let spacing = std::f64::consts::TAU / self.coil.filars as f64;
             let phase = (phi.to_radians() - std::f64::consts::TAU * z / pitch).rem_euclid(spacing);
             let s = phase.min(spacing - phase) * rh;
             let sin_psi = pitch / (pitch.hypot(std::f64::consts::TAU * rh));
@@ -1163,6 +1305,7 @@ mod tests {
         let o = GeometryOverrides {
             wall_mm: Some(0.35),
             marker_solid_arc_deg: Some(150.0),
+            ..GeometryOverrides::default()
         };
         let g = LeadGeometry::build(LeadModel::Abbott6172, &none, &o);
         let strip = g.parts.iter().find(|p| p.label == "marker strip").unwrap();

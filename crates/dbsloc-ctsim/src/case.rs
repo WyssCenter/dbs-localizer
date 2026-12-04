@@ -24,6 +24,10 @@ pub const LEAD_VOXEL_MM: f64 = 0.025;
 /// and never less than `Protocol::roi_margin_mm`.
 pub const BORDER_RHO_MM: f64 = 6.0;
 pub const BORDER_EXTRA_MM: f64 = 4.0;
+/// Polar-angle limits of the envelopes of specs/20 §16.4: core up to 40°, extended up to 55°,
+/// outside beyond (a change to 45° / 60° is proposed in the spec, pending the owner).
+pub const CORE_POLAR_MAX_DEG: f64 = 40.0;
+pub const EXTENDED_POLAR_MAX_DEG: f64 = 55.0;
 
 /// In-plane margin (mm) a lead with axis `u` needs on slices with unit normal `n`.
 pub fn border_margin_mm(u: V3, n: V3) -> f64 {
@@ -75,11 +79,16 @@ impl CaseSpec {
     pub fn envelope(&self) -> Envelope {
         let p = &self.protocol;
         let t = p.slice_thickness_mm;
-        if self.polar_deg > 55.0 || (t >= 2.0 - 1e-9 && p.spacing_mm >= 2.0 - 1e-9) {
+        if self.polar_deg > EXTENDED_POLAR_MAX_DEG + 1e-9
+            || (t >= 2.0 - 1e-9 && p.spacing_mm >= 2.0 - 1e-9)
+        {
             return Envelope::Outside;
         }
         let default_noise = p.i0.is_some_and(|i| (i - 3e5).abs() < 1.0);
-        if self.polar_deg > 40.0 || (t > 1.0 + 1e-9 && t <= 2.0 + 1e-9) || p.tilt_deg.abs() > 1e-9 {
+        if self.polar_deg > CORE_POLAR_MAX_DEG + 1e-9
+            || (t > 1.0 + 1e-9 && t <= 2.0 + 1e-9)
+            || p.tilt_deg.abs() > 1e-9
+        {
             return Envelope::Extended;
         }
         if t <= 1.0 + 1e-9 && default_noise {
@@ -354,8 +363,8 @@ pub fn simulate_case(spec: &CaseSpec, root: &Path) -> Result<CaseOutput> {
             [0.5 * (lo(0) + hi(0)), 0.5 * (lo(1) + hi(1))],
         ),
     };
-    let nx = (size[0] / p.pixel_mm).round().max(1.0) as usize;
-    let ny = (size[1] / p.pixel_mm).round().max(1.0) as usize;
+    let nx = (size[0] / p.pixel_mm - 1e-9).ceil().max(0.0) as usize + 1;
+    let ny = (size[1] / p.pixel_mm - 1e-9).ceil().max(0.0) as usize + 1;
     let plan = SlabPlan {
         z0: z_lo,
         slices,
