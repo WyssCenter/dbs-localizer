@@ -590,7 +590,7 @@ pub fn foreign_metal(ct: &Ct<'_>, k: usize, centre: [f64; 3], r_out: f64) -> Vec
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -655,7 +655,7 @@ mod tests {
         assert!((slice_sigma(0.1, 0.9, 1.2, (0.42, 0.1), 0.3) - 0.42).abs() < 1e-12);
     }
 
-    fn rendered_lead(
+    pub(crate) fn rendered_lead(
         lm: &LeadModel<'_>,
         frame: &LeadFrame,
         shift_mm: f64,

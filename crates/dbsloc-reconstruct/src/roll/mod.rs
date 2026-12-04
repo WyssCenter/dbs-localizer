@@ -3,6 +3,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
+pub mod axis;
 pub mod calib;
 pub mod cues;
 pub mod geom;
@@ -36,6 +37,14 @@ use slice_model::{
 
 pub const METHOD: &str = "roll_fusion_v1";
 pub const METHOD_VERSION: &str = "roll_fusion_v1.3";
+pub const METHOD_V2: &str = "roll_fusion_v2";
+pub const METHOD_VERSION_V2: &str = "roll_fusion_v2.0";
+pub const TILT_NUISANCE_HARMONICS: [usize; 2] = [2, 4];
+pub const TILT_NUISANCE_MIN_POLAR_DEG: f64 = 1.0;
+pub const SYSTEMATIC_SCALE: f64 = 0.5;
+pub const ESTIMATE_MIN_SIGNAL: f64 = 4.0;
+pub const ESTIMATE_VARIANCE_FLOOR_DEG2: f64 = 0.25;
+pub const WIDENING_MIN_DEG: f64 = 0.5;
 pub const P_SAT_MM: f64 = 0.5;
 pub const THETA_GRID_STEP_DEG: f64 = 10.0;
 pub const TEMPERATURE_WINDOW: f64 = 1.0;
@@ -64,6 +73,28 @@ pub const HIGH_POLAR_ANGLE_DEG: f64 = 55.0;
 pub const FLAG_CUE_DISAGREEMENT: &str = "cue_disagreement";
 pub const FLAG_PIECES_INCONSISTENT: &str = "marker_pieces_inconsistent";
 pub const FLAG_CALIBRATION_LIMITED: &str = "calibration_limited";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FusionVersion {
+    V1,
+    V2,
+}
+
+impl FusionVersion {
+    pub fn method(self) -> &'static str {
+        match self {
+            FusionVersion::V1 => METHOD,
+            FusionVersion::V2 => METHOD_V2,
+        }
+    }
+
+    pub fn version(self) -> &'static str {
+        match self {
+            FusionVersion::V1 => METHOD_VERSION,
+            FusionVersion::V2 => METHOD_VERSION_V2,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RollFamily {
@@ -161,6 +192,7 @@ struct SliceRec {
     k: usize,
     s: f64,
     group: Option<usize>,
+    level: Option<usize>,
     observed: Harmonics,
     model: SliceModel,
 }
@@ -405,7 +437,7 @@ fn marginalise_direction(ell: &[f64], sd_deg: f64) -> Vec<f64> {
         return ell.to_vec();
     }
     let step = 360.0 / n as f64;
-    let reach = ((3.0 * sd_deg / step).ceil() as usize).min(n / 2);
+    let reach = ((3.0 * sd_deg / step).ceil() as usize).min((n - 1) / 2);
     let weights: Vec<(isize, f64)> = (-(reach as isize)..=reach as isize)
         .map(|k| (k, -0.5 * (k as f64 * step / sd_deg).powi(2)))
         .collect();
@@ -427,6 +459,136 @@ fn log_sum_exp(values: &[f64]) -> f64 {
         return top;
     }
     top + values.iter().map(|v| (v - top).exp()).sum::<f64>().ln()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectionEstimate {
+    pub name: String,
+    pub period_deg: f64,
+    pub signal: f64,
+    pub offset_deg: f64,
+    pub variance_deg2: f64,
+}
+
+pub fn direction_estimate(
+    name: &str,
+    ell: &[f64],
+    period_deg: f64,
+    centre_deg: f64,
+) -> Option<DirectionEstimate> {
+    let n = ell.len();
+    let top = ell.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let signal = 2.0 * top;
+    if n == 0
+        || signal
+            .partial_cmp(&ESTIMATE_MIN_SIGNAL)
+            .is_none_or(|o| o.is_lt())
+    {
+        return None;
+    }
+    let half = (0.5 * period_deg).round() as i64;
+    let centre = centre_deg.round() as i64;
+    let window: Vec<(f64, f64)> = (-half + 1..=half)
+        .map(|d| (d as f64, ell[(centre + d).rem_euclid(n as i64) as usize]))
+        .collect();
+    let peak = window.iter().map(|w| w.1).fold(f64::NEG_INFINITY, f64::max);
+    let weights: Vec<f64> = window.iter().map(|w| (w.1 - peak).exp()).collect();
+    let total: f64 = weights.iter().sum();
+    let mean = window
+        .iter()
+        .zip(&weights)
+        .map(|(w, p)| w.0 * p)
+        .sum::<f64>()
+        / total;
+    let var = window
+        .iter()
+        .zip(&weights)
+        .map(|(w, p)| (w.0 - mean).powi(2) * p)
+        .sum::<f64>()
+        / total;
+    Some(DirectionEstimate {
+        name: name.to_owned(),
+        period_deg,
+        signal,
+        offset_deg: mean + (centre as f64 - centre_deg),
+        variance_deg2: var.max(ESTIMATE_VARIANCE_FLOOR_DEG2),
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Systematic {
+    pub q: f64,
+    pub sigma_sys_deg: f64,
+    pub widening_deg: f64,
+}
+
+pub fn systematic_of(estimates: &[DirectionEstimate]) -> Systematic {
+    let n = estimates.len();
+    if n < 2 {
+        return Systematic::default();
+    }
+    let w: Vec<f64> = estimates.iter().map(|e| 1.0 / e.variance_deg2).collect();
+    let sw: f64 = w.iter().sum();
+    let sw2: f64 = w.iter().map(|x| x * x).sum();
+    let mean = estimates
+        .iter()
+        .zip(&w)
+        .map(|(e, wi)| wi * e.offset_deg)
+        .sum::<f64>()
+        / sw;
+    let q: f64 = estimates
+        .iter()
+        .zip(&w)
+        .map(|(e, wi)| wi * (e.offset_deg - mean).powi(2))
+        .sum();
+    let denom = sw - sw2 / sw;
+    let s2 = if denom > 0.0 {
+        ((q - (n as f64 - 1.0)) / denom).max(0.0)
+    } else {
+        0.0
+    };
+    let re = 1.0
+        / estimates
+            .iter()
+            .map(|e| 1.0 / (e.variance_deg2 + s2))
+            .sum::<f64>();
+    Systematic {
+        q,
+        sigma_sys_deg: s2.sqrt(),
+        widening_deg: SYSTEMATIC_SCALE * (re - 1.0 / sw).max(0.0).sqrt(),
+    }
+}
+
+fn fold_period(scaled: &[f64], period_deg: usize) -> Vec<f64> {
+    (0..scaled.len())
+        .map(|t| {
+            let alias = scaled[(t + period_deg) % scaled.len()];
+            log_sum_exp(&[scaled[t], alias]) - std::f64::consts::LN_2
+        })
+        .collect()
+}
+
+fn tilt_direction(frame: &LeadFrame, n: [f64; 3]) -> ([f64; 2], bool) {
+    let p = sub3(n, scale3(frame.u, dot3(n, frame.u)));
+    let alpha = norm3(p).min(1.0).asin().to_degrees();
+    if alpha < TILT_NUISANCE_MIN_POLAR_DEG {
+        return ([1.0, 0.0], false);
+    }
+    let omega = dot3(p, frame.b0).atan2(dot3(p, frame.a0));
+    ([omega.cos(), omega.sin()], true)
+}
+
+fn tilt_nuisance(frame: &LeadFrame, n: [f64; 3]) -> (Option<f64>, [Option<C64>; HARMONICS]) {
+    let (direction, oblique) = tilt_direction(frame, n);
+    if !oblique {
+        return (None, [None; HARMONICS]);
+    }
+    let omega_n = direction[1].atan2(direction[0]);
+    let mut q = [None; HARMONICS];
+    for h in TILT_NUISANCE_HARMONICS {
+        q[h - 1] = Some(C64::from_polar(1.0, h as f64 * omega_n));
+    }
+    (Some(omega_n.to_degrees()), q)
 }
 
 fn mass_near(ell: &[f64], centre_deg: f64, period_deg: f64, window_deg: f64) -> f64 {
@@ -479,6 +641,8 @@ fn cue_json(c: &CueLog) -> Value {
     })
 }
 
+type PickedSlice = (usize, f64, Option<(usize, usize)>, LeadFrame);
+
 #[allow(clippy::too_many_lines)]
 pub fn estimate_roll_fusion(
     data: &Array3<f64>,
@@ -487,8 +651,10 @@ pub fn estimate_roll_fusion(
     tail: [f64; 3],
     model: &ElectrodeGeometry,
     meta: &ScanMeta,
+    version: FusionVersion,
 ) -> Result<RollEstimate, RollError> {
     let started = Instant::now();
+    let v2 = version == FusionVersion::V2;
     let axis = sub3(tail, head_in);
     if norm3(axis) < 1e-6 {
         return Err(RollError::DegenerateLead);
@@ -594,6 +760,56 @@ pub fn estimate_roll_fusion(
         sigma_n,
         p_sat: P_SAT_MM,
     };
+    let half_slab = SLAB_HALF_WIDTHS * axial.sigma_a_mm;
+    let s_min = -lm.z_first - 3.0;
+    let s_max = lm.s_of(lm.parts.iter().map(|p| p.z1_mm).fold(0.0, f64::max), 0.0);
+    let cue_range = lm
+        .directional()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |acc, p| {
+            (
+                acc.0.min(lm.s_of(p.z0_mm, axial.shift_mm)),
+                acc.1.max(lm.s_of(p.z1_mm, axial.shift_mm)),
+            )
+        });
+    let axis_offset = if v2 {
+        let z_top = lm.parts.iter().map(|p| p.z1_mm).fold(0.0, f64::max);
+        let steps = ((s_max - s_min) / axis::PLANE_STEP_MM).floor() as usize;
+        let positions: Vec<f64> = (0..=steps)
+            .map(|i| s_min + i as f64 * axis::PLANE_STEP_MM)
+            .filter(|&s| {
+                let z_lo = lm.z_of(s - half_slab, axial.shift_mm);
+                let z_hi = lm.z_of(s + half_slab, axial.shift_mm);
+                z_hi >= 0.0
+                    && z_lo <= z_top
+                    && !lm
+                        .directional()
+                        .any(|p| slab_distance(z_lo, z_hi, (p.z0_mm, p.z1_mm)).is_some())
+            })
+            .collect();
+        let moments: Vec<axis::PlaneMoment> = positions
+            .par_iter()
+            .filter_map(|&s| axis::plane_moment(&ct, &frame, s))
+            .collect();
+        let (tilt_dir, oblique) = tilt_direction(&frame, ct.n);
+        let along: Vec<axis::PlaneMoment> = if oblique {
+            moments
+                .iter()
+                .filter(|m| {
+                    let z_lo = lm.z_of(m.s - half_slab, axial.shift_mm);
+                    let z_hi = lm.z_of(m.s + half_slab, axial.shift_mm);
+                    !lm.parts
+                        .iter()
+                        .any(|p| [p.z0_mm, p.z1_mm].iter().any(|z| *z >= z_lo && *z <= z_hi))
+                })
+                .copied()
+                .collect()
+        } else {
+            moments.clone()
+        };
+        axis::fit_axis_offset(&moments, &along, tilt_dir, cue_range)
+    } else {
+        axis::AxisOffset::none()
+    };
     let calibrated = started.elapsed().as_secs_f64();
 
     let markers = lm.directional_markers();
@@ -618,10 +834,7 @@ pub fn estimate_roll_fusion(
     });
 
     let k_head = ct.slice_coord(frame.h);
-    let s_min = -lm.z_first - 3.0;
-    let s_max = lm.s_of(lm.parts.iter().map(|p| p.z1_mm).fold(0.0, f64::max), 0.0);
-    let half_slab = SLAB_HALF_WIDTHS * axial.sigma_a_mm;
-    let mut picked: Vec<(usize, f64, Option<usize>)> = Vec::new();
+    let mut picked: Vec<PickedSlice> = Vec::new();
     let rho_max = bands
         .near
         .iter()
@@ -631,19 +844,19 @@ pub fn estimate_roll_fusion(
     let needed_mm = ct.needed_margin_mm(rho_max, frame.u);
     let mut short: Option<f64> = None;
     for k in 0..data.dim().2 {
-        let s = (k as f64 - k_head) / rate;
+        let (local, s) = axis_offset.slice_frame(&frame, ct.n, (k as f64 - k_head) / rate);
         if s < s_min || s > s_max {
             continue;
         }
-        let available_mm = ct.border_margin_mm(frame.axis_point(s));
+        let available_mm = ct.border_margin_mm(local.axis_point(s));
         let z_lo = lm.z_of(s - half_slab, axial.shift_mm);
         let z_hi = lm.z_of(s + half_slab, axial.shift_mm);
-        let mut best: Option<(usize, f64)> = None;
+        let mut best: Option<(usize, usize, f64)> = None;
         for (g, group) in groups.iter().enumerate() {
-            for range in &group.ranges {
+            for (r, range) in group.ranges.iter().enumerate() {
                 if let Some(d) = slab_distance(z_lo, z_hi, *range) {
-                    if best.is_none_or(|(_, bd)| d < bd) {
-                        best = Some((g, d));
+                    if best.is_none_or(|(_, _, bd)| d < bd) {
+                        best = Some((g, r, d));
                     }
                 }
             }
@@ -654,7 +867,7 @@ pub fn estimate_roll_fusion(
             }
             continue;
         }
-        picked.push((k, s, best.map(|(g, _)| g)));
+        picked.push((k, s, best.map(|(g, r, _)| (g, r)), local));
     }
     if let Some(available_mm) = short {
         return Err(RollError::Border {
@@ -662,12 +875,12 @@ pub fn estimate_roll_fusion(
             available_mm: available_mm.max(0.0),
         });
     }
-    if !picked.iter().any(|(_, _, g)| g.is_some()) {
+    if !picked.iter().any(|(_, _, g, _)| g.is_some()) {
         return Err(RollError::NoSlice);
     }
     let foreign: Vec<Vec<[f64; 2]>> = picked
         .iter()
-        .map(|(k, s, _)| calib::foreign_metal(&ct, *k, frame.axis_point(*s), lm.r_out))
+        .map(|(k, s, _, local)| calib::foreign_metal(&ct, *k, local.axis_point(*s), lm.r_out))
         .collect();
     let foreign_reach = foreign
         .iter()
@@ -679,12 +892,13 @@ pub fn estimate_roll_fusion(
     let slices: Vec<SliceRec> = picked
         .par_iter()
         .zip(foreign.par_iter())
-        .map(|((k, s, group), f)| SliceRec {
+        .map(|((k, s, group, local), f)| SliceRec {
             k: *k,
             s: *s,
-            group: *group,
-            observed: slice_model::observed_harmonics(&ct, &frame, *s, &bands).0,
-            model: SliceModel::new(&ct, &frame, &lm, *s, f, &bands, &params, &kernel),
+            group: group.map(|g| g.0),
+            level: group.map(|g| g.1),
+            observed: slice_model::observed_harmonics(&ct, local, *s, &bands).0,
+            model: SliceModel::new(&ct, local, &lm, *s, f, &bands, &params, &kernel),
         })
         .collect();
 
@@ -778,6 +992,11 @@ pub fn estimate_roll_fusion(
             still,
         }
     };
+    let (omega_n_deg, nuisance) = if v2 {
+        tilt_nuisance(&frame, ct.n)
+    } else {
+        (None, [None; HARMONICS])
+    };
     let observed_of = |i: usize| -> Harmonics {
         let e = env.at(slices[i].s);
         let mut z = slices[i].observed;
@@ -797,17 +1016,23 @@ pub fn estimate_roll_fusion(
         let observed: Vec<Harmonics> = idx.iter().map(|&i| observed_of(i)).collect();
         let templates: Vec<SliceTemplates> = idx.iter().map(|&i| templates_of(i, sh)).collect();
         (
-            cues::profile_cue(
-                &observed,
-                &templates,
-                if group == segment_group {
-                    &env.var_metal
-                } else {
-                    &env.var
-                },
-            ),
+            if group == segment_group {
+                cues::profile_cue_with(&observed, &templates, &env.var_metal, &nuisance)
+            } else {
+                cues::profile_cue(&observed, &templates, &env.var)
+            },
             idx.len(),
         )
+    };
+    let level_cue = |level: usize| -> CueResult {
+        let idx: Vec<usize> = cue_idx
+            .iter()
+            .copied()
+            .filter(|&i| slices[i].group == Some(segment_group) && slices[i].level == Some(level))
+            .collect();
+        let observed: Vec<Harmonics> = idx.iter().map(|&i| observed_of(i)).collect();
+        let templates: Vec<SliceTemplates> = idx.iter().map(|&i| templates_of(i, 0)).collect();
+        cues::profile_cue_with(&observed, &templates, &env.var_metal, &nuisance)
     };
     let profile_over_shifts = |group: usize, n_shift: usize| -> (Vec<CueResult>, usize) {
         let mut results: Vec<(CueResult, usize)> = (0..n_shift)
@@ -845,7 +1070,9 @@ pub fn estimate_roll_fusion(
                 lm.s_of(p.z1_mm, axial.shift_mm),
             )
         })
-        .filter_map(|s| cues::observed_offset(&ct, &frame, s, &settings))
+        .filter_map(|s| {
+            cues::observed_offset(&ct, &axis_offset.plane_frame(&frame, s), s, &settings)
+        })
         .collect();
     let (v_ref, sigma_v) = if reference.len() >= 2 {
         let (mean, sd) = stats(&reference);
@@ -862,7 +1089,7 @@ pub fn estimate_roll_fusion(
         let seen: Vec<(f64, [f64; 2])> = planes
             .iter()
             .filter_map(|&s| {
-                cues::observed_offset(&ct, &frame, s, &settings)
+                cues::observed_offset(&ct, &axis_offset.plane_frame(&frame, s), s, &settings)
                     .map(|v| (s, [v[0] - v_ref[0], v[1] - v_ref[1]]))
             })
             .collect();
@@ -895,6 +1122,7 @@ pub fn estimate_roll_fusion(
     let r_hat = block_dependence(
         &ct,
         &frame,
+        &axis_offset,
         &slices,
         &groups,
         &env,
@@ -914,12 +1142,7 @@ pub fn estimate_roll_fusion(
         let scaled = segment.scaled();
         match family {
             RollFamily::Window => scaled,
-            RollFamily::SenSight => (0..scaled.len())
-                .map(|t| {
-                    let alias = scaled[(t + 60) % scaled.len()];
-                    log_sum_exp(&[scaled[t], alias]) - std::f64::consts::LN_2
-                })
-                .collect(),
+            RollFamily::SenSight => fold_period(&scaled, 60),
         }
     };
     let mut per_shift: Vec<Vec<f64>> = vec![segment_scaled.clone(); shifts.len()];
@@ -1009,7 +1232,44 @@ pub fn estimate_roll_fusion(
             }
         }
     }
-    let post: Posterior = posterior::analyse(&log_likelihood, 0.0);
+    let fused: Posterior = posterior::analyse(&log_likelihood, 0.0);
+    let mut estimates: Vec<DirectionEstimate> = Vec::new();
+    let mut systematic = Systematic::default();
+    let mut widened = log_likelihood.clone();
+    if v2 {
+        let marker_groups = groups.iter().filter(|g| g.marker.is_some());
+        for ((profile, com, dependence), group) in marker_cues.iter().zip(marker_groups) {
+            let mut block = cues::fuse_block(&profile[best_shift], &com[best_shift], *dependence);
+            if family == RollFamily::SenSight {
+                block = marginalise_direction(&block, piece_sd);
+            }
+            estimates.extend(direction_estimate(
+                group.name,
+                &block,
+                360.0,
+                fused.best_deg,
+            ));
+        }
+        for level in 0..groups[segment_group].ranges.len() {
+            let scaled = level_cue(level).scaled();
+            let (ell, period) = match family {
+                RollFamily::Window => (scaled, 120.0),
+                RollFamily::SenSight => (fold_period(&scaled, 60), 60.0),
+            };
+            estimates.extend(direction_estimate(
+                &format!("segment_level_{}", level + 1),
+                &ell,
+                period,
+                fused.best_deg,
+            ));
+        }
+        systematic = systematic_of(&estimates);
+        if systematic.widening_deg >= WIDENING_MIN_DEG {
+            widened = marginalise_direction(&log_likelihood, systematic.widening_deg);
+        }
+    }
+    let mut post: Posterior = posterior::analyse(&widened, 0.0);
+    post.signal = fused.signal;
 
     let mut slot = 0;
     let mut piece_best: Vec<Option<f64>> = Vec::new();
@@ -1055,9 +1315,9 @@ pub fn estimate_roll_fusion(
     let finished = started.elapsed().as_secs_f64();
 
     let roll_free = slices.iter().filter(|r| r.group.is_none()).count();
-    let log = json!({
-        "method": METHOD,
-        "method_version": METHOD_VERSION,
+    let mut log = json!({
+        "method": version.method(),
+        "method_version": version.version(),
         "family": match family { RollFamily::Window => "window_marker", RollFamily::SenSight => "sensight" },
         "constants": {
             "lambda_min": posterior::LAMBDA_MIN,
@@ -1136,7 +1396,7 @@ pub fn estimate_roll_fusion(
         "axial_shift_mm": shifts[best_shift],
         "posterior": {
             "theta_deg": (0..THETA_STEPS).collect::<Vec<_>>(),
-            "log_likelihood": log_likelihood,
+            "log_likelihood": widened,
         },
         "candidates_theta_deg": post.candidates.iter().map(|m| m.best_deg).collect::<Vec<_>>(),
         "candidate_mass": post.candidates.iter().map(|m| m.mass).collect::<Vec<_>>(),
@@ -1145,6 +1405,71 @@ pub fn estimate_roll_fusion(
         "flags": flags,
         "timings_s": {"calibration": calibrated, "total": finished},
     });
+    if let (true, Some(obj)) = (v2, log.as_object_mut()) {
+        obj.insert(
+            "axis_offset".into(),
+            json!({
+                "components": axis_offset.directions.iter().zip(&axis_offset.components).zip(["tilt", "across"]).map(|((d, c), name)| json!({
+                    "name": name,
+                    "direction_a0_b0": d,
+                    "degree": c.degree,
+                    "coefficients_mm": c.coeffs,
+                    "s_mean_mm": c.s_mean,
+                    "s_scale_mm": c.s_scale,
+                    "planes": c.planes,
+                    "planes_used": c.used,
+                    "runs": c.runs,
+                    "residual_rms_mm": c.rms_mm,
+                })).collect::<Vec<_>>(),
+                "max_offset_mm": axis_offset.max_mm,
+                "applied": axis_offset.applied,
+                "cue_range_mm": [cue_range.0, cue_range.1],
+                "plane_step_mm": axis::PLANE_STEP_MM,
+                "grid_step_mm": axis::GRID_STEP_MM,
+                "disk_mm": axis::DISK_MM,
+                "background_mm": axis::BACKGROUND_MM,
+                "recentre_rounds": axis::RECENTRE_ROUNDS,
+                "min_snr": axis::MIN_SNR,
+                "run_gap_mm": axis::RUN_GAP_MM,
+                "min_planes_per_term": axis::MIN_PLANES_PER_TERM,
+                "reject_scales": axis::REJECT_SCALES,
+                "max_degree": axis::MAX_DEGREE,
+                "max_applied_offset_mm": axis::MAX_OFFSET_MM,
+            }),
+        );
+        obj.insert(
+            "tilt_nuisance".into(),
+            json!({
+                "applied": omega_n_deg.is_some(),
+                "omega_n_deg": omega_n_deg,
+                "harmonics": TILT_NUISANCE_HARMONICS,
+                "min_polar_angle_deg": TILT_NUISANCE_MIN_POLAR_DEG,
+                "cue": "segment_profile",
+            }),
+        );
+        obj.insert(
+            "systematic".into(),
+            json!({
+                "estimates": estimates.iter().map(|e| json!({
+                    "name": e.name,
+                    "period_deg": e.period_deg,
+                    "signal": e.signal,
+                    "offset_deg": e.offset_deg,
+                    "sd_deg": e.variance_deg2.sqrt(),
+                })).collect::<Vec<_>>(),
+                "q": systematic.q,
+                "sigma_sys_deg": systematic.sigma_sys_deg,
+                "widening_deg": systematic.widening_deg,
+                "applied": systematic.widening_deg >= WIDENING_MIN_DEG,
+                "scale": SYSTEMATIC_SCALE,
+                "estimate_min_signal": ESTIMATE_MIN_SIGNAL,
+                "estimate_variance_floor_deg2": ESTIMATE_VARIANCE_FLOOR_DEG2,
+                "widening_min_deg": WIDENING_MIN_DEG,
+                "fused_best_theta_deg": fused.best_deg,
+                "log_likelihood_unwidened": log_likelihood,
+            }),
+        );
+    }
 
     Ok(RollEstimate {
         status,
@@ -1154,7 +1479,7 @@ pub fn estimate_roll_fusion(
         axial_shift_mm: shifts[best_shift],
         polar_angle_deg,
         flags,
-        log_likelihood,
+        log_likelihood: widened,
         log,
         frame,
         axis: u0,
@@ -1165,6 +1490,7 @@ pub fn estimate_roll_fusion(
 fn block_dependence(
     ct: &Ct<'_>,
     frame: &LeadFrame,
+    axis_offset: &axis::AxisOffset,
     slices: &[SliceRec],
     groups: &[Group<'_>],
     env: &Environment,
@@ -1226,7 +1552,9 @@ fn block_dependence(
                 let s_hi = slices[block[block.len() - 1]].s;
                 let offsets: Vec<[f64; 2]> = cues::plane_positions(s_lo, s_hi)
                     .into_iter()
-                    .filter_map(|s| cues::observed_offset(ct, frame, s, settings))
+                    .filter_map(|s| {
+                        cues::observed_offset(ct, &axis_offset.plane_frame(frame, s), s, settings)
+                    })
                     .collect();
                 if offsets.is_empty() {
                     continue;
@@ -1294,6 +1622,128 @@ mod tests {
             env.var_metal[0][0]
         );
         assert!(env.var_metal[1][3] > env.var[1][3]);
+    }
+
+    #[test]
+    fn a_direction_estimate_is_the_local_mean_and_spread_of_its_cue() {
+        let ell: Vec<f64> = (0..360)
+            .map(|i| {
+                let d = geom::wrap180(i as f64 - 100.0);
+                (20.0 - 0.5 * (d / 5.0).powi(2)).max(0.0)
+            })
+            .collect();
+        let e = direction_estimate("piece", &ell, 360.0, 95.4).unwrap();
+        assert!((e.offset_deg - 4.6).abs() < 0.05, "{}", e.offset_deg);
+        assert!((e.variance_deg2 - 25.0).abs() < 1.5, "{}", e.variance_deg2);
+        assert_eq!(e.signal, 40.0);
+        let periodic: Vec<f64> = (0..360)
+            .map(|i| {
+                let d = (i as f64 - 100.0).rem_euclid(60.0);
+                let d = if d > 30.0 { d - 60.0 } else { d };
+                (20.0 - 0.5 * (d / 5.0).powi(2)).max(0.0)
+            })
+            .collect();
+        let folded = direction_estimate("segment", &periodic, 60.0, 157.0).unwrap();
+        assert!(
+            (folded.offset_deg - 3.0).abs() < 0.05,
+            "{}",
+            folded.offset_deg
+        );
+        assert!(
+            (folded.variance_deg2 - 25.0).abs() < 1.5,
+            "{}",
+            folded.variance_deg2
+        );
+        let weak: Vec<f64> = ell.iter().map(|v| v * 0.05).collect();
+        assert!(direction_estimate("weak", &weak, 360.0, 100.0).is_none());
+    }
+
+    #[test]
+    fn v2_fits_the_axis_and_the_tilt_nuisance_on_a_tilted_rendered_lead() {
+        let Some(model) = crate::electrode_catalog::by_name("Medtronic B33005") else {
+            panic!("catalogue model missing");
+        };
+        let Some(lm) = LeadModel::new(model) else {
+            panic!("no metal parts");
+        };
+        let tilt = 20f64.to_radians();
+        let u = [0.0, tilt.sin(), tilt.cos()];
+        let frame = LeadFrame::new([0.0, -2.0, 0.0], u);
+        let (data, aff) =
+            calib::tests::rendered_lead(&lm, &frame, 0.0, 0.5, 0.5, 6000.0, f64::INFINITY);
+        let tail = crate::math::add3(frame.h, scale3(u, 10.0));
+        let meta = ScanMeta {
+            slice_thickness_mm: Some(0.5),
+        };
+        let v1 = estimate_roll_fusion(&data, &aff, frame.h, tail, model, &meta, FusionVersion::V1);
+        let v2 = estimate_roll_fusion(&data, &aff, frame.h, tail, model, &meta, FusionVersion::V2);
+        let (Ok(v1), Ok(v2)) = (v1, v2) else {
+            panic!("estimation failed");
+        };
+        assert!(v1.log.get("axis_offset").is_none());
+        assert_eq!(v1.log["method"], METHOD);
+        assert_eq!(v2.log["method"], METHOD_V2);
+        let offset = &v2.log["axis_offset"];
+        assert_eq!(offset["applied"], true, "{offset}");
+        let fitted = |s: f64| -> [f64; 2] {
+            let mut out = [0.0; 2];
+            for c in offset["components"].as_array().into_iter().flatten() {
+                let t = (s - c["s_mean_mm"].as_f64().unwrap_or(0.0))
+                    / c["s_scale_mm"].as_f64().unwrap_or(1.0);
+                let v: f64 = c["coefficients_mm"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(k, x)| x.as_f64().unwrap_or(0.0) * t.powi(k as i32))
+                    .sum();
+                let d = &c["direction_a0_b0"];
+                out[0] += v * d[0].as_f64().unwrap_or(0.0);
+                out[1] += v * d[1].as_f64().unwrap_or(0.0);
+            }
+            out
+        };
+        for s in [2.0, 8.0, 14.0] {
+            let d = sub3(frame.h, v2.frame.axis_point(s));
+            let off = sub3(d, scale3(u, dot3(d, u)));
+            let truth = [dot3(off, v2.frame.a0), dot3(off, v2.frame.b0)];
+            let e = fitted(s);
+            assert!(
+                (e[0] - truth[0]).hypot(e[1] - truth[1]) < 0.05,
+                "s {s}: fitted {e:?}, true axis {truth:?}"
+            );
+        }
+        assert_eq!(v2.log["tilt_nuisance"]["applied"], true);
+        let systematic = &v2.log["systematic"];
+        assert!(
+            systematic["estimates"].as_array().map_or(0, Vec::len) >= 2,
+            "{systematic}"
+        );
+        assert_eq!(v2.status, RollStatus::Resolved);
+        assert!(
+            geom::wrap180(v2.theta_deg - 90.0).abs() < 5.0,
+            "{}",
+            v2.theta_deg
+        );
+    }
+
+    #[test]
+    fn the_systematic_term_widens_only_for_excess_scatter() {
+        let est = |offset_deg: f64, sd: f64| DirectionEstimate {
+            name: "x".into(),
+            period_deg: 360.0,
+            signal: 50.0,
+            offset_deg,
+            variance_deg2: sd * sd,
+        };
+        let agree = systematic_of(&[est(1.0, 2.0), est(-1.0, 2.0)]);
+        assert_eq!(agree.sigma_sys_deg, 0.0);
+        assert_eq!(agree.widening_deg, 0.0);
+        let apart = systematic_of(&[est(10.0, 2.0), est(-10.0, 2.0)]);
+        assert!((apart.q - 50.0).abs() < 1e-9);
+        assert!((apart.sigma_sys_deg - 14.0).abs() < 1e-9);
+        assert!((apart.widening_deg - 98f64.sqrt() * SYSTEMATIC_SCALE).abs() < 1e-9);
+        assert_eq!(systematic_of(&[est(30.0, 1.0)]), Systematic::default());
     }
 
     #[test]

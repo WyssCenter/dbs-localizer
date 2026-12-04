@@ -335,7 +335,7 @@ fn plan_for(reco: &Value, key: &str, opts: &RunOptions, request: MethodRequest) 
     };
     let explicit = matches!(request, MethodRequest::Method(_));
     let refuse = |text: String| (Plan::Unsupported(explicit.then_some((method, text))), true);
-    if method == OrientationMethod::RollFusionV1 && model.metal_parts().is_empty() {
+    if method.fusion_version().is_some() && model.metal_parts().is_empty() {
         return refuse(format!(
             "electrode model {:?} has no metal-part geometry (specs/20 §5)",
             model.elmodel
@@ -529,7 +529,8 @@ fn run_side_fusion(
     let u_anchor = unit3(sub3(tail, head));
     let head_ct = anchor_to_ct_point(&ct.to_ct, head);
     let tail_ct = anchor_to_ct_point(&ct.to_ct, tail);
-    let est = roll::estimate_roll_fusion(&ct.data, &ct.aff, head_ct, tail_ct, model, meta)
+    let version = method.fusion_version().unwrap_or(roll::FusionVersion::V1);
+    let est = roll::estimate_roll_fusion(&ct.data, &ct.aff, head_ct, tail_ct, model, meta, version)
         .map_err(|e| e.to_string())?;
     let direction = |theta: f64| {
         orthonormal_y(
@@ -557,7 +558,7 @@ fn run_side_fusion(
 
     let mut m = Map::new();
     m.insert("status".into(), json!(est.status.as_str()));
-    m.insert("method".into(), json!(roll::METHOD));
+    m.insert("method".into(), json!(method.as_str()));
     m.insert(
         "roll_deg".into(),
         if low { Value::Null } else { json!(best_roll) },
@@ -623,13 +624,13 @@ fn run_side_fusion(
     let line = if low {
         format!(
             "[orientation] {label}: low_signal ({}; roll not determined, best guess {best_roll:.1}°)",
-            roll::METHOD
+            method.as_str()
         )
     } else {
         format!(
             "[orientation] {label}: {} ({}, roll {best_roll:.1}°, 95 % interval {width:.0}°)",
             est.status.as_str(),
-            roll::METHOD
+            method.as_str()
         )
     };
     let update = (!low).then(|| {
@@ -1026,7 +1027,7 @@ pub fn run_orientation(
                 let failed = |why: &str| {
                     let mut v = entry("failed", None, None, None, Some(why));
                     if let Some(m) = v.as_object_mut() {
-                        m.insert("method".into(), json!(roll::METHOD));
+                        m.insert("method".into(), json!(method.as_str()));
                     }
                     stamp(&mut v, *method);
                     v
@@ -2410,6 +2411,11 @@ mod tests {
             planned(BOSTON, "roll_fusion_v1"),
             format!("unsupported:method roll_fusion_v1 does not support {BOSTON}")
         );
+        assert_eq!(planned(SENSIGHT, "roll_fusion_v2"), "fusion:roll_fusion_v2");
+        assert_eq!(
+            planned(BOSTON, "roll_fusion_v2"),
+            format!("unsupported:method roll_fusion_v2 does not support {BOSTON}")
+        );
         assert_eq!(
             planned(SENSIGHT, "diode_marker_v1"),
             "unsupported:method diode_marker_v1 does not support Medtronic B33005"
@@ -2453,7 +2459,7 @@ mod tests {
         let err = run_orientation(&fx.sub, &opts, None, None).unwrap_err();
         assert!(
             err.to_string().contains(
-                "orientation_method: expected auto, diode_marker_v1, roll_fusion_v1 or roll_model_v1, got 'diode'"
+                "orientation_method: expected auto, diode_marker_v1, roll_fusion_v1, roll_fusion_v2 or roll_model_v1, got 'diode'"
             ),
             "{err}"
         );
@@ -2555,6 +2561,35 @@ mod tests {
         assert!(approved_outputs_match(&fx.sub, &opts).is_ok());
         let other = with_method(&fx, "auto");
         assert!(approved_outputs_match(&fx.sub, &other).is_ok());
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[test]
+    fn roll_fusion_v2_runs_on_the_rod_and_logs_its_additions() {
+        let fx = rod_fixture("rod_v2");
+        let opts = with_method(&fx, "roll_fusion_v2");
+        assert_eq!(
+            token(run_orientation(&fx.sub, &opts, None, None)),
+            "ok:orientation:0/1"
+        );
+        let after = reload(&fx);
+        let entry = &after["meta"]["orientation"]["1"];
+        assert_eq!(entry["status"], "low_signal");
+        assert_eq!(entry["method"], "roll_fusion_v2");
+        assert_eq!(entry["method_requested"], "roll_fusion_v2");
+        assert_eq!(entry["method_version"], roll::METHOD_VERSION_V2);
+        assert_eq!(after["native"], fx.before["native"]);
+        let log_path = crate::derivatives::orientation_method_log(&fx.sub);
+        let log: Value =
+            serde_json::from_str(&std::fs::read_to_string(&log_path).unwrap()).unwrap();
+        let side = &log["sides"]["1"];
+        assert_eq!(side["method"], "roll_fusion_v2");
+        for key in ["axis_offset", "tilt_nuisance", "systematic"] {
+            assert!(side[key].is_object(), "{key}");
+        }
+        assert!(side["systematic"]["log_likelihood_unwidened"].is_array());
+        assert!(approved_outputs_match(&fx.sub, &opts).is_ok());
+        assert!(approved_outputs_match(&fx.sub, &with_method(&fx, "roll_fusion_v1")).is_err());
         let _ = std::fs::remove_dir_all(&fx.root);
     }
 
