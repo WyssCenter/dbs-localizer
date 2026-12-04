@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use dbsloc_ctsim::case::border_margin_mm;
 use dbsloc_ctsim::geometry::{GeometryOverrides, LeadGeometry, PerturbScale, Perturbation};
 use dbsloc_ctsim::nifti::{decode_i16, NiftiI16};
 use dbsloc_ctsim::vec3::{axpy, wrap_deg};
@@ -35,7 +36,6 @@ fn simulate_and_check(name: &str, cases: &[CaseSpec]) {
     for spec in cases {
         let out = simulate_case(spec, &dir).unwrap();
         let ct = decode_i16(&std::fs::read(&out.ct).unwrap()).unwrap();
-        assert_eq!(ct.dims[0], 89);
         check_leads(&spec.id, &ct, &out.truth);
         for f in [
             out.reconstruction.clone(),
@@ -204,6 +204,24 @@ fn check_leads(id: &str, ct: &NiftiI16, truth: &Truth) {
                 lead.side
             );
         }
+        let normal = slice_normal(&ct.affine);
+        let need = border_margin_mm(lead.axis, normal);
+        let spacing = [0, 1].map(|c| {
+            (ct.affine[0][c].powi(2) + ct.affine[1][c].powi(2) + ct.affine[2][c].powi(2)).sqrt()
+        });
+        for f in 0..=20 {
+            let s = f64::from(f) / 20.0;
+            let p = [0, 1, 2].map(|r| lead.apex[r] * (1.0 - s) + lead.top[r] * s);
+            let v = apply(&inv, p);
+            for a in 0..2 {
+                let room = v[a].min(ct.dims[a] as f64 - 1.0 - v[a]) * spacing[a];
+                assert!(
+                    room >= need - 1e-6,
+                    "{id}: {} lead {room:.1} mm from the border, needs {need:.1} mm",
+                    lead.side
+                );
+            }
+        }
         let v = apply(&inv, lead.top);
         assert!(
             v.iter().all(|x| *x > -0.5)
@@ -214,6 +232,17 @@ fn check_leads(id: &str, ct: &NiftiI16, truth: &Truth) {
             lead.side
         );
     }
+}
+
+fn slice_normal(a: &[[f64; 4]; 3]) -> [f64; 3] {
+    let (c0, c1) = ([a[0][0], a[1][0], a[2][0]], [a[0][1], a[1][1], a[2][1]]);
+    let n = [
+        c0[1] * c1[2] - c0[2] * c1[1],
+        c0[2] * c1[0] - c0[0] * c1[2],
+        c0[0] * c1[1] - c0[1] * c1[0],
+    ];
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    n.map(|x| x / l)
 }
 
 fn invert(a: &[[f64; 4]; 3]) -> [[f64; 4]; 3] {

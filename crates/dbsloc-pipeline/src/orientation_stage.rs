@@ -10,11 +10,14 @@ use ndarray::Array3;
 use serde_json::{json, Map, Value};
 
 use dbsloc_reconstruct::orientation::{
-    estimate_marker_orientation, roll_azimuth_deg, roll_from_anterior_deg, support,
-    template_marker_directions, Estimate, MarkerSpec, Support, AXIS_REFIT_SPAN_MM,
-    FLAG_VERTICAL_MARKER, METHOD,
+    estimate_marker_orientation, roll_azimuth_deg, roll_from_anterior_deg,
+    template_marker_directions, Estimate, MarkerSpec, MethodRequest, OrientationMethod,
+    AXIS_REFIT_SPAN_MM, FLAG_VERTICAL_MARKER, METHOD,
 };
-use dbsloc_reconstruct::{add3, cross3, electrode_by_name, norm3, scale3, sub3, unit3};
+use dbsloc_reconstruct::roll::{self, posterior::RollStatus, ScanMeta};
+use dbsloc_reconstruct::{
+    add3, cross3, electrode_by_name, norm3, scale3, sub3, unit3, ElectrodeGeometry,
+};
 use fastwarp_core::{apply_rowmajor, dot3, invert_rowmajor, Mat4};
 use fastwarp_reg::transform::{read_transform_file, AffineTransform, TransformElem};
 
@@ -35,6 +38,13 @@ const HU_FLOOR: f64 = -1024.0;
 const SLICE_MARGIN_MM: f64 = 1.0;
 const CROP_RADIUS_MM: f64 = 10.0;
 const CROP_PAD_VOXELS: f64 = 2.0;
+const FUSION_CROP_RADIUS_MM: f64 = 41.0;
+const FUSION_SPAN_MARGIN_MM: f64 = 3.0;
+pub const FLAG_MAR_SUSPECTED: &str = "mar_suspected";
+pub const FLAG_REFORMATTED_SERIES: &str = "reformatted_series";
+const MAR_TOKENS: [&str; 5] = ["mar", "imar", "omar", "semar", "smartmar"];
+const REFORMAT_TOKENS: [&str; 3] = ["derived", "mpr", "reformatted"];
+const TILT_MISMATCH_DEG: f64 = 1.0;
 
 fn flip(p: [f64; 3]) -> [f64; 3] {
     [-p[0], -p[1], p[2]]
@@ -112,12 +122,148 @@ fn entry(
     Value::Object(m)
 }
 
+enum Runner {
+    Diode(MarkerSpec),
+    Fusion(&'static ElectrodeGeometry),
+}
+
 enum Plan {
-    Run(MarkerSpec),
+    Run(Runner, OrientationMethod),
     Kept,
     NotDirected,
-    Unsupported,
+    Unsupported(Option<(OrientationMethod, String)>),
     Failed(String),
+}
+
+fn stamp(value: &mut Value, method: OrientationMethod) {
+    if let Some(m) = value.as_object_mut() {
+        m.insert("method_requested".into(), json!(method.as_str()));
+        m.insert("method_version".into(), json!(method.version()));
+    }
+}
+
+fn unsupported_entry(why: &Option<(OrientationMethod, String)>) -> Value {
+    let mut value = entry("unsupported_model", None, None, None, None);
+    match why {
+        Some((method, text)) => {
+            if let Some(m) = value.as_object_mut() {
+                m.insert("method".into(), json!(method.as_str()));
+                m.insert("message".into(), json!(text));
+            }
+            stamp(&mut value, *method);
+        }
+        None => {
+            if let Some(m) = value.as_object_mut() {
+                m.remove("method");
+            }
+        }
+    }
+    value
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ScanFacts {
+    pub(crate) slice_thickness_mm: Option<f64>,
+    pub(crate) spacing_between_slices_mm: Option<f64>,
+    pub(crate) convolution_kernel: Option<String>,
+    pub(crate) manufacturer: Option<String>,
+    pub(crate) model_name: Option<String>,
+    pub(crate) series_description: Option<String>,
+    pub(crate) image_type: Option<String>,
+    pub(crate) gantry_tilt_deg: Option<f64>,
+}
+
+fn tokens(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+impl ScanFacts {
+    pub(crate) fn from_json(v: &Value) -> ScanFacts {
+        let text = |key: &str| -> Option<String> {
+            match v.get(key)? {
+                Value::String(s) => Some(s.clone()),
+                Value::Array(items) => Some(
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                _ => None,
+            }
+        };
+        let number = |key: &str| v.get(key).and_then(Value::as_f64).filter(|x| x.is_finite());
+        ScanFacts {
+            slice_thickness_mm: number("SliceThickness").filter(|t| *t > 0.0),
+            spacing_between_slices_mm: number("SpacingBetweenSlices"),
+            convolution_kernel: text("ConvolutionKernel"),
+            manufacturer: text("Manufacturer"),
+            model_name: text("ManufacturersModelName"),
+            series_description: text("SeriesDescription"),
+            image_type: text("ImageType"),
+            gantry_tilt_deg: number("GantryDetectorTilt"),
+        }
+    }
+
+    pub(crate) fn mar_suspected(&self) -> bool {
+        [
+            &self.convolution_kernel,
+            &self.series_description,
+            &self.image_type,
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|t| tokens(t))
+        .any(|t| MAR_TOKENS.contains(&t.as_str()))
+    }
+
+    pub(crate) fn reformatted(&self) -> bool {
+        self.image_type
+            .as_deref()
+            .map(tokens)
+            .unwrap_or_default()
+            .iter()
+            .any(|t| REFORMAT_TOKENS.contains(&t.as_str()))
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "SliceThickness": self.slice_thickness_mm,
+            "SpacingBetweenSlices": self.spacing_between_slices_mm,
+            "ConvolutionKernel": self.convolution_kernel,
+            "Manufacturer": self.manufacturer,
+            "ManufacturersModelName": self.model_name,
+            "SeriesDescription": self.series_description,
+            "ImageType": self.image_type,
+            "GantryDetectorTilt": self.gantry_tilt_deg,
+        })
+    }
+}
+
+pub(crate) fn sidecar_path(ct: &Path) -> std::path::PathBuf {
+    let name = ct.file_name().unwrap_or_default().to_string_lossy();
+    let stem = name
+        .strip_suffix(".nii.gz")
+        .or_else(|| name.strip_suffix(".nii"))
+        .unwrap_or(&name);
+    ct.with_file_name(format!("{stem}.json"))
+}
+
+pub(crate) fn read_sidecar(ct: &Path) -> Result<Option<ScanFacts>, String> {
+    let path = sidecar_path(ct);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    if !value.is_object() {
+        return Err("the file holds no JSON object".to_owned());
+    }
+    Ok(Some(ScanFacts::from_json(&value)))
 }
 
 fn side_model<'a>(reco: &'a Value, key: &str, opts: &'a RunOptions) -> Option<&'a str> {
@@ -165,7 +311,7 @@ fn skip_detail(reco: &Value, opts: &RunOptions, sides: &[(&'static str, Plan, bo
         .join("; ")
 }
 
-fn plan_for(reco: &Value, key: &str, opts: &RunOptions) -> (Plan, bool) {
+fn plan_for(reco: &Value, key: &str, opts: &RunOptions, request: MethodRequest) -> (Plan, bool) {
     let name = side_model(reco, key, opts);
     let Some(name) = name else {
         return (
@@ -181,14 +327,77 @@ fn plan_for(reco: &Value, key: &str, opts: &RunOptions) -> (Plan, bool) {
             false,
         );
     };
-    match support(model) {
-        Support::NotDirected => (Plan::NotDirected, false),
-        Support::UnsupportedModel => (Plan::Unsupported, true),
-        Support::Supported => match MarkerSpec::from_model(model) {
-            Some(spec) => (Plan::Run(spec), true),
-            None => (Plan::Unsupported, true),
-        },
+    if !model.is_directed {
+        return (Plan::NotDirected, false);
     }
+    let Some(method) = request.resolve(model) else {
+        return (Plan::Unsupported(None), true);
+    };
+    let explicit = matches!(request, MethodRequest::Method(_));
+    let refuse = |text: String| (Plan::Unsupported(explicit.then_some((method, text))), true);
+    if method == OrientationMethod::RollFusionV1 && model.metal_parts().is_empty() {
+        return refuse(format!(
+            "electrode model {:?} has no metal-part geometry (specs/20 §5)",
+            model.elmodel
+        ));
+    }
+    if !method.supports(model) {
+        return refuse(format!(
+            "method {} does not support {}",
+            method.as_str(),
+            model.elmodel
+        ));
+    }
+    match method {
+        OrientationMethod::DiodeMarkerV1 => match MarkerSpec::from_model(model) {
+            Some(spec) => (Plan::Run(Runner::Diode(spec), method), true),
+            None => (Plan::Unsupported(None), true),
+        },
+        _ => (Plan::Run(Runner::Fusion(model), method), true),
+    }
+}
+
+pub fn approved_outputs_match(sub: &Subject, opts: &RunOptions) -> Result<(), String> {
+    let Ok(request) = MethodRequest::parse(&opts.orientation_method) else {
+        return Ok(());
+    };
+    let Ok(text) = std::fs::read_to_string(sub.reconstruction_json()) else {
+        return Ok(());
+    };
+    let Ok(reco) = serde_json::from_str::<Value>(&text) else {
+        return Ok(());
+    };
+    let prefs = opts_with_prefs_model(sub, opts, None);
+    let opts = prefs.as_ref().unwrap_or(opts);
+    for key in SIDE_KEYS {
+        if reco["native"].get(key).is_none() || roll_review(&reco, key).is_some() {
+            continue;
+        }
+        let (Plan::Run(_, method), _) = plan_for(&reco, key, opts, request) else {
+            continue;
+        };
+        let record = &reco["meta"]["orientation"][key];
+        if !record.is_object() {
+            continue;
+        }
+        let made = record["method_requested"]
+            .as_str()
+            .or_else(|| record["method"].as_str());
+        let version = record["method_version"].as_str();
+        let same = made.is_some_and(|m| m == method.as_str())
+            && version.is_none_or(|v| v == method.version());
+        if !same {
+            return Err(format!(
+                "the roll of the {} lead was estimated with {} ({}), this run asks for {} ({})",
+                side_name(key),
+                made.unwrap_or("an unrecorded method"),
+                version.unwrap_or("no version"),
+                method.as_str(),
+                method.version()
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) struct SideUpdate {
@@ -279,6 +488,168 @@ struct SideResult {
     y_dir: [f64; 3],
 }
 
+struct FusionSide {
+    value: Value,
+    update: Option<([f64; 3], [f64; 3], [f64; 3])>,
+    log: Value,
+    line: String,
+}
+
+fn wrap_deg(d: f64) -> f64 {
+    let w = (d + 180.0).rem_euclid(360.0) - 180.0;
+    if w <= -180.0 {
+        w + 360.0
+    } else {
+        w
+    }
+}
+
+fn native_roll(markers: &Value) -> Option<f64> {
+    let head = markers.get("head").and_then(as_xyz)?;
+    let tail = markers.get("tail").and_then(as_xyz)?;
+    let y = markers.get("y").and_then(as_xyz)?;
+    let u = unit3(sub3(tail, head));
+    let roll = roll_of(u, orthonormal_y(sub3(y, head), u));
+    roll.is_finite().then_some(roll)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_side_fusion(
+    ct: &CtInput,
+    model: &ElectrodeGeometry,
+    method: OrientationMethod,
+    head: [f64; 3],
+    tail: [f64; 3],
+    meta: &ScanMeta,
+    scan_flags: &[&'static str],
+    markers: &Value,
+    previous: &Value,
+    label: &str,
+) -> Result<FusionSide, String> {
+    let u_anchor = unit3(sub3(tail, head));
+    let head_ct = anchor_to_ct_point(&ct.to_ct, head);
+    let tail_ct = anchor_to_ct_point(&ct.to_ct, tail);
+    let est = roll::estimate_roll_fusion(&ct.data, &ct.aff, head_ct, tail_ct, model, meta)
+        .map_err(|e| e.to_string())?;
+    let direction = |theta: f64| {
+        orthonormal_y(
+            ct_to_anchor_direction(&ct.to_anchor, est.direction(theta)),
+            u_anchor,
+        )
+    };
+    let roll_at = |theta: f64| roll_of(u_anchor, direction(theta));
+    let rising = wrap_deg(roll_at(est.theta_deg + 1.0) - roll_at(est.theta_deg)) >= 0.0;
+    let interval = |iv: [f64; 2]| {
+        if rising {
+            [roll_at(iv[0]), roll_at(iv[1])]
+        } else {
+            [roll_at(iv[1]), roll_at(iv[0])]
+        }
+    };
+    let best_roll = roll_at(est.theta_deg);
+    let candidates: Vec<f64> = est.candidates.iter().map(|m| roll_at(m.best_deg)).collect();
+    let masses: Vec<f64> = est.candidates.iter().map(|m| m.mass).collect();
+    let widths: Vec<f64> = est.candidates.iter().map(|m| m.width95).collect();
+    let top = est.candidates.first();
+    let low = est.status == RollStatus::LowSignal;
+    let mut flags: Vec<&str> = est.flags.clone();
+    flags.extend(scan_flags.iter().copied());
+
+    let mut m = Map::new();
+    m.insert("status".into(), json!(est.status.as_str()));
+    m.insert("method".into(), json!(roll::METHOD));
+    m.insert(
+        "roll_deg".into(),
+        if low { Value::Null } else { json!(best_roll) },
+    );
+    m.insert("candidates_deg".into(), json!(candidates));
+    m.insert("candidate_mass".into(), json!(masses));
+    m.insert("candidate_width95_deg".into(), json!(widths));
+    m.insert(
+        "interval68_deg".into(),
+        json!(top.map(|t| interval(t.interval68))),
+    );
+    m.insert(
+        "interval95_deg".into(),
+        json!(top.map(|t| interval(t.interval95))),
+    );
+    m.insert("signal".into(), json!(est.signal));
+    m.insert("axial_shift_mm".into(), json!(est.axial_shift_mm));
+    m.insert("polar_angle_deg".into(), json!(est.polar_angle_deg));
+    m.insert("flags".into(), json!(flags));
+    if low {
+        m.insert("best_guess_deg".into(), json!(best_roll));
+        m.insert("kept_markers_roll_deg".into(), json!(native_roll(markers)));
+        let field = |name: &str| {
+            previous
+                .as_object()
+                .and_then(|p| p.get(name))
+                .and_then(Value::as_str)
+        };
+        let source = match field("status") {
+            Some("low_signal") => field("kept_markers_source"),
+            Some("resolved" | "ambiguous" | "manual") => field("method"),
+            _ => None,
+        }
+        .unwrap_or("reconstruct");
+        m.insert("kept_markers_source".into(), json!(source));
+    }
+    let mut value = Value::Object(m);
+    stamp(&mut value, method);
+
+    let mut log = est.log.clone();
+    if let Some(obj) = log.as_object_mut() {
+        let curve: Vec<f64> = (0..est.log_likelihood.len())
+            .map(|i| roll_at(i as f64))
+            .collect();
+        if let Some(post) = obj.get_mut("posterior").and_then(Value::as_object_mut) {
+            post.insert("roll_deg".into(), json!(curve));
+        }
+        for key in [
+            "roll_deg",
+            "candidates_deg",
+            "candidate_width95_deg",
+            "interval68_deg",
+            "interval95_deg",
+            "best_guess_deg",
+        ] {
+            if let Some(v) = value.get(key) {
+                obj.insert(key.into(), v.clone());
+            }
+        }
+        obj.insert("flags".into(), json!(flags));
+    }
+    let width = top.map(|t| t.width95).unwrap_or(f64::NAN);
+    let line = if low {
+        format!(
+            "[orientation] {label}: low_signal ({}; roll not determined, best guess {best_roll:.1}°)",
+            roll::METHOD
+        )
+    } else {
+        format!(
+            "[orientation] {label}: {} ({}, roll {best_roll:.1}°, 95 % interval {width:.0}°)",
+            est.status.as_str(),
+            roll::METHOD
+        )
+    };
+    let update = (!low).then(|| {
+        let y_anchor = direction(est.theta_deg);
+        let x_anchor = cross3(y_anchor, u_anchor);
+        let r = 0.5 * model.lead_diameter_mm;
+        (
+            add3(head, scale3(x_anchor, r)),
+            add3(head, scale3(y_anchor, r)),
+            y_anchor,
+        )
+    });
+    Ok(FusionSide {
+        value,
+        update,
+        log,
+        line,
+    })
+}
+
 fn run_side(
     ct: &CtInput,
     spec: &MarkerSpec,
@@ -314,13 +685,52 @@ fn run_side(
     })
 }
 
-struct LeadSpan<'a> {
+struct LeadSpan {
     head: [f64; 3],
     tail: [f64; 3],
-    spec: &'a MarkerSpec,
+    s_lo: f64,
+    s_hi: f64,
+    radius_mm: f64,
 }
 
-fn ct_region(grid: &NiftiGrid, segments: &[([f64; 3], [f64; 3])]) -> [Range<usize>; 3] {
+impl LeadSpan {
+    fn of(runner: &Runner, head: [f64; 3], tail: [f64; 3]) -> LeadSpan {
+        match runner {
+            Runner::Diode(spec) => {
+                let reach = 0.5 * spec.marker_len_mm + SLICE_MARGIN_MM;
+                LeadSpan {
+                    head,
+                    tail,
+                    s_lo: spec.marker_offset_mm - reach,
+                    s_hi: spec.marker_offset_mm + reach,
+                    radius_mm: CROP_RADIUS_MM,
+                }
+            }
+            Runner::Fusion(model) => {
+                let first = model.apex_to_first_level_mm();
+                let end = model
+                    .metal_parts()
+                    .iter()
+                    .filter(|p| p.material == dbsloc_reconstruct::MetalMaterial::Ptir)
+                    .map(|p| p.z1_mm)
+                    .fold(0.0, f64::max);
+                LeadSpan {
+                    head,
+                    tail,
+                    s_lo: -first - FUSION_SPAN_MARGIN_MM,
+                    s_hi: end - first + FUSION_SPAN_MARGIN_MM,
+                    radius_mm: FUSION_CROP_RADIUS_MM,
+                }
+            }
+        }
+    }
+}
+
+fn ct_region(
+    grid: &NiftiGrid,
+    segments: &[([f64; 3], [f64; 3])],
+    radius_mm: f64,
+) -> [Range<usize>; 3] {
     let whole = [0..grid.dims[0], 0..grid.dims[1], 0..grid.dims[2]];
     let Some(inv) = invert_rowmajor(&grid.affine) else {
         return whole;
@@ -333,7 +743,7 @@ fn ct_region(grid: &NiftiGrid, segments: &[([f64; 3], [f64; 3])]) -> [Range<usiz
         .map(|(r, c)| inv[r][c] * inv[r][c])
         .sum::<f64>()
         .sqrt();
-    let pad = CROP_RADIUS_MM * frobenius + CROP_PAD_VOXELS;
+    let pad = radius_mm * frobenius + CROP_PAD_VOXELS;
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     for (a, b) in segments {
@@ -359,7 +769,7 @@ fn ct_region(grid: &NiftiGrid, segments: &[([f64; 3], [f64; 3])]) -> [Range<usiz
     out
 }
 
-fn load_ct(path: &Path, transform: &Path, leads: &[LeadSpan<'_>]) -> PipelineResult<CtInput> {
+fn load_ct(path: &Path, transform: &Path, leads: &[LeadSpan]) -> PipelineResult<CtInput> {
     let chain = read_transform_file(transform).map_err(|e| {
         message(format!(
             "orientation: cannot read the coreg transform {}: {e}",
@@ -388,16 +798,17 @@ fn load_ct(path: &Path, transform: &Path, leads: &[LeadSpan<'_>]) -> PipelineRes
             let tail = anchor_to_ct_point(&to_ct, l.tail);
             let shaft = sub3(tail, head);
             let u = unit3(shaft);
-            let reach = 0.5 * l.spec.marker_len_mm + SLICE_MARGIN_MM;
-            let s_lo = (l.spec.marker_offset_mm - reach).min(0.0);
-            let s_hi = (l.spec.marker_offset_mm + reach)
-                .max(norm3(shaft))
-                .max(AXIS_REFIT_SPAN_MM);
+            let s_lo = l.s_lo.min(0.0);
+            let s_hi = l.s_hi.max(norm3(shaft)).max(AXIS_REFIT_SPAN_MM);
             (add3(head, scale3(u, s_lo)), add3(head, scale3(u, s_hi)))
         })
         .collect();
-    let (mut data, grid, offset) = load_volume_region_f64(path, |grid| ct_region(grid, &segments))
-        .map_err(|e| {
+    let radius = leads
+        .iter()
+        .map(|l| l.radius_mm)
+        .fold(CROP_RADIUS_MM, f64::max);
+    let (mut data, grid, offset) =
+        load_volume_region_f64(path, |grid| ct_region(grid, &segments, radius)).map_err(|e| {
             message(format!(
                 "orientation: cannot read the raw CT {}: {e}",
                 path.display()
@@ -435,6 +846,7 @@ pub fn run_orientation(
             "orientation: post-op MRI not supported (specs/06)",
         ));
     }
+    let request = MethodRequest::parse(&opts.orientation_method).map_err(message)?;
     let prefs = opts_with_prefs_model(sub, opts, tx);
     let opts = prefs.as_ref().unwrap_or(opts);
     let reco_path = sub.reconstruction_json();
@@ -467,7 +879,7 @@ pub fn run_orientation(
         .iter()
         .filter(|k| native.contains_key(**k))
         .map(|k| {
-            let (plan, directed) = plan_for(&reco, k, opts);
+            let (plan, directed) = plan_for(&reco, k, opts, request);
             let reviewed = directed && roll_review(&reco, k).is_some();
             if reviewed && opts.overwrite_approved {
                 cleared.push(*k);
@@ -487,7 +899,7 @@ pub fn run_orientation(
         )));
     }
     let any_kept = sides.iter().any(|(_, p, _)| matches!(p, Plan::Kept));
-    let any_run = sides.iter().any(|(_, p, _)| matches!(p, Plan::Run(_)));
+    let any_run = sides.iter().any(|(_, p, _)| matches!(p, Plan::Run(..)));
     if any_kept && !any_run {
         return Ok(StageOutcome::skipped(
             "orientation: the roll of every directional lead was set or accepted in a manual correction (specs/05 §9a)",
@@ -527,19 +939,66 @@ pub fn run_orientation(
             transform.file_name().unwrap_or_default().to_string_lossy()
         ),
     );
-    let leads: Vec<LeadSpan<'_>> = sides
+    let fusion_planned = sides
+        .iter()
+        .any(|(_, plan, _)| matches!(plan, Plan::Run(Runner::Fusion(_), _)));
+    let leads: Vec<LeadSpan> = sides
         .iter()
         .filter_map(|(key, plan, _)| {
-            let Plan::Run(spec) = plan else {
-                return None;
-            };
             let m = &native[*key]["markers"];
             let head = m.get("head").and_then(as_xyz)?;
             let tail = m.get("tail").and_then(as_xyz)?;
-            Some(LeadSpan { head, tail, spec })
+            match plan {
+                Plan::Run(runner, _) => Some(LeadSpan::of(runner, head, tail)),
+                _ if fusion_planned => Some(LeadSpan {
+                    head,
+                    tail,
+                    s_lo: -FUSION_SPAN_MARGIN_MM,
+                    s_hi: 0.0,
+                    radius_mm: CROP_RADIUS_MM,
+                }),
+                _ => None,
+            }
         })
         .collect();
     let ct = load_ct(&ct_path, &transform, &leads)?;
+    let any_fusion = sides
+        .iter()
+        .any(|(_, p, _)| matches!(p, Plan::Run(Runner::Fusion(_), _)));
+    let mut scan_flags: Vec<&'static str> = Vec::new();
+    let mut scan_notes: Vec<&'static str> = Vec::new();
+    let mut scan_meta = ScanMeta::default();
+    let mut scan_record = json!("none");
+    if any_fusion {
+        match read_sidecar(&ct_path) {
+            Ok(Some(facts)) => {
+                scan_meta.slice_thickness_mm = facts.slice_thickness_mm;
+                if facts.mar_suspected() {
+                    scan_flags.push(FLAG_MAR_SUSPECTED);
+                }
+                if facts.reformatted() {
+                    scan_flags.push(FLAG_REFORMATTED_SERIES);
+                }
+                let tilt = dbsloc_reconstruct::roll::geom::Ct::new(&ct.data, &ct.aff)
+                    .map(|c| c.tilt_deg);
+                if let (Some(stated), Some(measured)) = (facts.gantry_tilt_deg, tilt) {
+                    if (stated.abs() - measured).abs() > TILT_MISMATCH_DEG {
+                        scan_notes.push("tilt_mismatch");
+                    }
+                }
+                scan_record = facts.to_json();
+            }
+            Ok(None) => {}
+            Err(e) => log(
+                tx,
+                format!(
+                    "dbsloc: warning: orientation: cannot read the CT sidecar {}: {e}; scan metadata not used",
+                    sidecar_path(&ct_path).display()
+                ),
+            ),
+        }
+    }
+    let mut method_sides = Map::new();
 
     let mut report = Map::new();
     let mut updates: Vec<SideUpdate> = Vec::new();
@@ -549,15 +1008,63 @@ pub fn run_orientation(
             return Err(PipelineError::Cancelled);
         }
         let label = side_name(key);
+        let mut fusion_line: Option<String> = None;
         let mut value = match plan {
             Plan::Kept => {
                 n_ok += 1;
                 kept_entry(&reco, &native, key)
             }
             Plan::NotDirected => entry("not_directed", None, None, None, None),
-            Plan::Unsupported => entry("unsupported_model", None, None, None, None),
+            Plan::Unsupported(why) => unsupported_entry(why),
             Plan::Failed(why) => entry("failed", None, None, None, Some(why)),
-            Plan::Run(spec) => {
+            Plan::Run(Runner::Fusion(model), method) => {
+                let markers = &native[*key]["markers"];
+                let ht = markers
+                    .get("head")
+                    .and_then(as_xyz)
+                    .zip(markers.get("tail").and_then(as_xyz));
+                let failed = |why: &str| {
+                    let mut v = entry("failed", None, None, None, Some(why));
+                    if let Some(m) = v.as_object_mut() {
+                        m.insert("method".into(), json!(roll::METHOD));
+                    }
+                    stamp(&mut v, *method);
+                    v
+                };
+                match ht {
+                    None => failed("no native head / tail markers"),
+                    Some((head, tail)) => match run_side_fusion(
+                        &ct,
+                        model,
+                        *method,
+                        head,
+                        tail,
+                        &scan_meta,
+                        &scan_flags,
+                        markers,
+                        &reco["meta"]["orientation"][*key],
+                        label,
+                    ) {
+                        Ok(side) => {
+                            if let Some((x, y, y_dir)) = side.update {
+                                n_ok += 1;
+                                updates.push(SideUpdate {
+                                    key,
+                                    x,
+                                    y,
+                                    y_dir,
+                                    radius_mm: 0.5 * model.lead_diameter_mm,
+                                });
+                            }
+                            method_sides.insert((*key).to_owned(), side.log);
+                            fusion_line = Some(side.line);
+                            side.value
+                        }
+                        Err(why) => failed(&why),
+                    },
+                }
+            }
+            Plan::Run(Runner::Diode(spec), method) => {
                 let markers = &native[*key]["markers"];
                 let ht = markers
                     .get("head")
@@ -572,7 +1079,7 @@ pub fn run_orientation(
                         Some("no native head / tail markers"),
                     ),
                     Some((head, tail)) => match run_side(&ct, spec, head, tail) {
-                        Ok(side) => {
+                        Ok(mut side) => {
                             n_ok += 1;
                             updates.push(SideUpdate {
                                 key,
@@ -581,9 +1088,14 @@ pub fn run_orientation(
                                 y_dir: side.y_dir,
                                 radius_mm: spec.lead_radius_mm,
                             });
+                            stamp(&mut side.value, *method);
                             side.value
                         }
-                        Err(why) => entry("failed", None, None, None, Some(&why)),
+                        Err(why) => {
+                            let mut v = entry("failed", None, None, None, Some(&why));
+                            stamp(&mut v, *method);
+                            v
+                        }
                     },
                 }
             }
@@ -595,10 +1107,12 @@ pub fn run_orientation(
         }
         log(
             tx,
-            format!(
-                "[orientation] {label}: {}",
-                value["status"].as_str().unwrap_or("")
-            ),
+            fusion_line.unwrap_or_else(|| {
+                format!(
+                    "[orientation] {label}: {}",
+                    value["status"].as_str().unwrap_or("")
+                )
+            }),
         );
         report.insert((*key).to_owned(), value);
     }
@@ -746,6 +1260,30 @@ pub fn run_orientation(
         ),
     );
     crate::reco_mat::export_beside_json(&reco_path, &out, &mut |line| log(tx, line));
+    if !method_sides.is_empty() {
+        let path = crate::derivatives::orientation_method_log(sub);
+        let record = json!({
+            "software": crate::version::software_brief(),
+            "ct": ct_path.file_name().unwrap_or_default().to_string_lossy(),
+            "scan_metadata": scan_record,
+            "notes": scan_notes,
+            "sides": Value::Object(method_sides),
+        });
+        let written = serde_json::to_string_pretty(&record)
+            .map_err(|e| e.to_string())
+            .and_then(|text| {
+                write_replacing(&path, (text + "\n").as_bytes()).map_err(|e| e.to_string())
+            });
+        if let Err(e) = written {
+            log(
+                tx,
+                format!(
+                    "dbsloc: warning: orientation: cannot write the method log {}: {e}",
+                    path.display()
+                ),
+            );
+        }
+    }
     Ok(StageOutcome::done(format!(
         "ok:orientation:{n_ok}/{n_directed}"
     )))
@@ -1139,11 +1677,7 @@ mod tests {
         let cropped = load_ct(
             &ct_path,
             &transform,
-            &[LeadSpan {
-                head,
-                tail,
-                spec: &spec,
-            }],
+            &[LeadSpan::of(&Runner::Diode(spec), head, tail)],
         )
         .unwrap();
         let (full, aff) = crate::nifti_io::load_volume_f64(&ct_path).unwrap();
@@ -1732,5 +2266,325 @@ mod tests {
             mirror_run(rotation, 40.0, -40.0);
             mirror_run(rotation, 40.0, -110.0);
         }
+    }
+
+    const SENSIGHT: &str = "Medtronic B33005";
+
+    fn rod() -> Array3<f64> {
+        Array3::from_shape_fn(DIMS, |(i, j, k)| {
+            let p = [
+                ORIGIN[0] + i as f64 * SPACING[0],
+                ORIGIN[1] + j as f64 * SPACING[1],
+                ORIGIN[2] + k as f64 * SPACING[2],
+            ];
+            let q = sub3(p, CT_HEAD);
+            let rho = (q[0] * q[0] + q[1] * q[1]).sqrt();
+            let inside = ((0.9 - rho) / 0.5).clamp(0.0, 1.0);
+            if (-3.0..=25.0).contains(&q[2]) {
+                30.0 + inside * 3041.0
+            } else {
+                30.0
+            }
+        })
+    }
+
+    fn rod_fixture(name: &str) -> Fixture {
+        let aff: Mat4 = [
+            [SPACING[0], 0.0, 0.0, ORIGIN[0]],
+            [0.0, SPACING[1], 0.0, ORIGIN[1]],
+            [0.0, 0.0, SPACING[2], ORIGIN[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let h = anchor_head();
+        let ring_xy = (add3(h, [0.3, 0.0, 0.0]), add3(h, [0.0, 0.3, 0.0]));
+        let lead = |shift: [f64; 3]| side_block(h, shift, ring_xy.0, ring_xy.1);
+        fixture_custom(
+            name,
+            [SENSIGHT, "Medtronic 3387"],
+            Some((rod(), aff)),
+            [lead([0.0; 3]), lead([0.0; 3])],
+            [lead(MNI_SHIFT), lead(MNI_SHIFT)],
+            true,
+        )
+    }
+
+    fn with_method(fx: &Fixture, method: &str) -> RunOptions {
+        let mut opts = RunOptions::new(&fx.root, "1");
+        opts.orientation_method = method.to_owned();
+        opts
+    }
+
+    #[test]
+    fn sidecar_facts_are_parsed_and_flag_metal_artefact_reduction() {
+        let facts = ScanFacts::from_json(&json!({
+            "SliceThickness": 0.625,
+            "SpacingBetweenSlices": 0.5,
+            "ConvolutionKernel": "H30s",
+            "Manufacturer": "Siemens",
+            "ManufacturersModelName": "Scanner",
+            "SeriesDescription": "Head iMAR 0.6",
+            "ImageType": ["ORIGINAL", "PRIMARY", "AXIAL"],
+            "GantryDetectorTilt": -12.5,
+        }));
+        assert_eq!(facts.slice_thickness_mm, Some(0.625));
+        assert_eq!(facts.spacing_between_slices_mm, Some(0.5));
+        assert_eq!(facts.convolution_kernel.as_deref(), Some("H30s"));
+        assert_eq!(facts.image_type.as_deref(), Some("ORIGINAL PRIMARY AXIAL"));
+        assert_eq!(facts.gantry_tilt_deg, Some(-12.5));
+        assert!(facts.mar_suspected());
+        assert!(!facts.reformatted());
+
+        let plain = ScanFacts::from_json(&json!({
+            "SliceThickness": "thin",
+            "SeriesDescription": "Marked head primary",
+            "ImageType": ["DERIVED", "SECONDARY", "MPR"],
+        }));
+        assert_eq!(plain.slice_thickness_mm, None);
+        assert!(!plain.mar_suspected());
+        assert!(plain.reformatted());
+        for kernel in ["Br40 SEMAR", "smartMAR", "O-MAR std"] {
+            let f = ScanFacts::from_json(&json!({ "ConvolutionKernel": kernel }));
+            assert!(f.mar_suspected(), "{kernel}");
+        }
+        assert_eq!(ScanFacts::from_json(&json!({})), ScanFacts::default());
+        assert_eq!(
+            ScanFacts::from_json(&json!({"SliceThickness": 0.0})).slice_thickness_mm,
+            None
+        );
+    }
+
+    #[test]
+    fn sidecar_is_read_beside_the_ct_and_a_broken_one_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("dbsloc_sidecar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ct = dir.join("sub-1_ses-postop_CT.nii.gz");
+        let json_path = dir.join("sub-1_ses-postop_CT.json");
+        assert_eq!(sidecar_path(&ct), json_path);
+        assert_eq!(
+            sidecar_path(&dir.join("sub-1_ses-postop_CT.nii")),
+            json_path
+        );
+        assert_eq!(read_sidecar(&ct), Ok(None));
+        std::fs::write(&json_path, "{").unwrap();
+        assert!(read_sidecar(&ct).is_err());
+        std::fs::write(&json_path, "[1, 2]").unwrap();
+        assert!(read_sidecar(&ct).is_err());
+        std::fs::write(&json_path, r#"{"SliceThickness": 1.25}"#).unwrap();
+        let facts = read_sidecar(&ct).unwrap().unwrap();
+        assert_eq!(facts.slice_thickness_mm, Some(1.25));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn planned(model: &str, method: &str) -> String {
+        let reco = json!({"props": {"1": {"elmodel": model}}});
+        let opts = RunOptions::new(Path::new("."), "1");
+        let request = MethodRequest::parse(method).unwrap();
+        match plan_for(&reco, "1", &opts, request).0 {
+            Plan::Run(Runner::Diode(_), m) => format!("diode:{}", m.as_str()),
+            Plan::Run(Runner::Fusion(_), m) => format!("fusion:{}", m.as_str()),
+            Plan::Kept => "kept".to_owned(),
+            Plan::NotDirected => "not_directed".to_owned(),
+            Plan::Unsupported(None) => "unsupported".to_owned(),
+            Plan::Unsupported(Some((_, text))) => format!("unsupported:{text}"),
+            Plan::Failed(why) => format!("failed:{why}"),
+        }
+    }
+
+    #[test]
+    fn the_auto_table_and_explicit_methods_choose_the_runner() {
+        assert_eq!(planned(BOSTON, "auto"), "diode:diode_marker_v1");
+        assert_eq!(
+            planned("Abbott Directed 6172 (short)", "auto"),
+            "diode:diode_marker_v1"
+        );
+        assert_eq!(planned(SENSIGHT, "auto"), "unsupported");
+        assert_eq!(planned("Medtronic B33015", "auto"), "unsupported");
+        assert_eq!(planned("Medtronic 3387", "roll_fusion_v1"), "not_directed");
+        assert_eq!(planned(SENSIGHT, "roll_fusion_v1"), "fusion:roll_fusion_v1");
+        assert_eq!(
+            planned("Medtronic B33015", "roll_fusion_v1"),
+            "fusion:roll_fusion_v1"
+        );
+        assert_eq!(
+            planned(BOSTON, "roll_fusion_v1"),
+            format!("unsupported:method roll_fusion_v1 does not support {BOSTON}")
+        );
+        assert_eq!(
+            planned(SENSIGHT, "diode_marker_v1"),
+            "unsupported:method diode_marker_v1 does not support Medtronic B33005"
+        );
+        assert_eq!(
+            planned(BOSTON, "roll_model_v1"),
+            format!("unsupported:method roll_model_v1 does not support {BOSTON}")
+        );
+    }
+
+    #[test]
+    fn an_explicit_method_on_an_unsupported_family_is_recorded_with_its_message() {
+        let fx = fixture(
+            "explicit_unsupported",
+            [SENSIGHT, "Medtronic 3387"],
+            true,
+            true,
+        );
+        let opts = with_method(&fx, "diode_marker_v1");
+        assert_eq!(
+            token(run_orientation(&fx.sub, &opts, None, None)),
+            "ok:orientation:0/1"
+        );
+        let after = reload(&fx);
+        let entry = &after["meta"]["orientation"]["1"];
+        assert_eq!(entry["status"], "unsupported_model");
+        assert_eq!(entry["method"], "diode_marker_v1");
+        assert_eq!(entry["method_requested"], "diode_marker_v1");
+        assert_eq!(
+            entry["message"],
+            "method diode_marker_v1 does not support Medtronic B33005"
+        );
+        assert_eq!(after["native"], fx.before["native"]);
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[test]
+    fn an_unknown_method_name_fails_the_stage() {
+        let fx = fixture("bad_method", [BOSTON, "Medtronic 3387"], true, true);
+        let opts = with_method(&fx, "diode");
+        let err = run_orientation(&fx.sub, &opts, None, None).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "orientation_method: expected auto, diode_marker_v1, roll_fusion_v1 or roll_model_v1, got 'diode'"
+            ),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[test]
+    fn a_rod_without_roll_information_is_low_signal_and_keeps_its_markers() {
+        let fx = rod_fixture("rod_low_signal");
+        let ct = fx.sub.postop_ct_raw.clone().unwrap();
+        std::fs::write(
+            sidecar_path(&ct),
+            r#"{"SliceThickness": 1.0, "SeriesDescription": "Head iMAR", "ImageType": ["DERIVED", "SECONDARY"]}"#,
+        )
+        .unwrap();
+        let opts = with_method(&fx, "roll_fusion_v1");
+        let (tx, rx) = mpsc::channel();
+        let out = run_orientation(&fx.sub, &opts, None, Some(&tx));
+        drop(tx);
+        assert_eq!(token(out), "ok:orientation:0/1");
+        let lines: Vec<String> = rx
+            .iter()
+            .filter_map(|e| match e {
+                RunEvent::LogLine { line } => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            lines.iter().any(|l| l.starts_with(
+                "[orientation] right: low_signal (roll_fusion_v1; roll not determined, best guess "
+            )),
+            "{lines:?}"
+        );
+        let after = reload(&fx);
+        let entry = &after["meta"]["orientation"]["1"];
+        assert_eq!(entry["status"], "low_signal");
+        assert_eq!(entry["method"], "roll_fusion_v1");
+        assert_eq!(entry["method_requested"], "roll_fusion_v1");
+        assert_eq!(entry["method_version"], roll::METHOD_VERSION);
+        assert!(entry["roll_deg"].is_null());
+        assert!(entry["best_guess_deg"].is_number());
+        assert_eq!(entry["kept_markers_source"], "reconstruct");
+        let kept = entry["kept_markers_roll_deg"].as_f64().unwrap();
+        assert!(kept.abs() < 1e-6, "{kept}");
+        assert!(entry["signal"].as_f64().unwrap() < 25.0);
+        let n = entry["candidates_deg"].as_array().unwrap().len();
+        assert_eq!(entry["candidate_mass"].as_array().unwrap().len(), n);
+        assert_eq!(entry["candidate_width95_deg"].as_array().unwrap().len(), n);
+        let flags: Vec<&str> = entry["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(flags.contains(&FLAG_MAR_SUSPECTED) && flags.contains(&FLAG_REFORMATTED_SERIES));
+        assert_eq!(after["native"], fx.before["native"]);
+        assert_eq!(after["mni"], fx.before["mni"]);
+        assert_eq!(after["meta"]["orientation"]["2"]["status"], "not_directed");
+
+        let log_path = crate::derivatives::orientation_method_log(&fx.sub);
+        let log: Value =
+            serde_json::from_str(&std::fs::read_to_string(&log_path).unwrap()).unwrap();
+        assert_eq!(log["scan_metadata"]["SliceThickness"], 1.0);
+        assert_eq!(log["ct"], "sub-1_ses-postop_CT.nii.gz");
+        let side = &log["sides"]["1"];
+        assert!(log["sides"].get("2").is_none());
+        for key in [
+            "method",
+            "method_version",
+            "constants",
+            "calibration",
+            "cues",
+            "posterior",
+            "candidate_mass",
+            "signal",
+            "status",
+            "flags",
+            "timings_s",
+        ] {
+            assert!(side.get(key).is_some(), "{key}");
+        }
+        for key in ["theta_deg", "roll_deg", "log_likelihood"] {
+            assert_eq!(
+                side["posterior"][key].as_array().unwrap().len(),
+                360,
+                "{key}"
+            );
+        }
+        for key in [
+            "sigma_xy_mm",
+            "sigma_n_mm",
+            "sigma_a_mm",
+            "axial_shift_mm",
+            "noise_variance",
+        ] {
+            assert!(side["calibration"].get(key).is_some(), "{key}");
+        }
+
+        assert!(approved_outputs_match(&fx.sub, &opts).is_ok());
+        let other = with_method(&fx, "auto");
+        assert!(approved_outputs_match(&fx.sub, &other).is_ok());
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[test]
+    fn a_changed_method_or_version_asks_for_a_new_estimate() {
+        let fx = fixture("lock_rule", [BOSTON, "Medtronic 3387"], true, true);
+        assert_eq!(token(run(&fx)), "ok:orientation:1/1");
+        let auto = RunOptions::new(&fx.root, "1");
+        assert!(approved_outputs_match(&fx.sub, &auto).is_ok());
+        assert!(approved_outputs_match(&fx.sub, &with_method(&fx, "diode_marker_v1")).is_ok());
+        assert!(approved_outputs_match(&fx.sub, &with_method(&fx, "roll_fusion_v1")).is_ok());
+
+        let mut doc = reload(&fx);
+        assert_eq!(
+            doc["meta"]["orientation"]["1"]["method_requested"],
+            "diode_marker_v1"
+        );
+        doc["meta"]["orientation"]["1"]["method_version"] = json!("diode_marker_v0.9");
+        std::fs::write(fx.sub.reconstruction_json(), doc.to_string()).unwrap();
+        assert!(approved_outputs_match(&fx.sub, &auto).is_err());
+
+        let entry = doc["meta"]["orientation"]["1"].as_object_mut().unwrap();
+        entry.remove("method_version");
+        entry.remove("method_requested");
+        entry.insert("method".into(), json!("roll_fusion_v1"));
+        std::fs::write(fx.sub.reconstruction_json(), doc.to_string()).unwrap();
+        assert!(approved_outputs_match(&fx.sub, &auto).is_err());
+        doc["meta"]["orientation"]["1"]["method"] = json!("diode_marker_v1");
+        std::fs::write(fx.sub.reconstruction_json(), doc.to_string()).unwrap();
+        assert!(approved_outputs_match(&fx.sub, &auto).is_ok());
+        let _ = std::fs::remove_dir_all(&fx.root);
     }
 }

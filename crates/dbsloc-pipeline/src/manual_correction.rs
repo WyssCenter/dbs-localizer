@@ -70,7 +70,9 @@ pub struct ContextSide {
     pub x: Option<[f64; 3]>,
     pub y: Option<[f64; 3]>,
     pub roll_deg: Option<f64>,
-    pub candidates_deg: Option<[f64; 2]>,
+    pub candidates_deg: Option<Vec<f64>>,
+    #[serde(default)]
+    pub interval95_deg: Option<[f64; 2]>,
     pub orientation_status: Option<String>,
     pub manually_corrected: bool,
     #[serde(default)]
@@ -246,12 +248,16 @@ fn model_name(reco: &Value, key: &str, opts: &RunOptions) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn candidates_of(v: &Value) -> Option<[f64; 2]> {
-    let a = v.as_array()?;
-    if a.len() != 2 {
-        return None;
+fn candidates_of(v: &Value) -> Option<Vec<f64>> {
+    let all: Option<Vec<f64>> = v.as_array()?.iter().map(Value::as_f64).collect();
+    all.filter(|a| !a.is_empty() && a.iter().all(|c| c.is_finite()))
+}
+
+fn interval_of(v: &Value) -> Option<[f64; 2]> {
+    match v.as_array()?.as_slice() {
+        [lo, hi] => Some([lo.as_f64()?, hi.as_f64()?]),
+        _ => None,
     }
-    Some([a[0].as_f64()?, a[1].as_f64()?])
 }
 
 pub fn prepare_manual_correction(
@@ -328,6 +334,7 @@ fn context(
             y: as_xyz(&markers["y"]),
             roll_deg,
             candidates_deg,
+            interval95_deg: orientation.and_then(|o| interval_of(&o["interval95_deg"])),
             orientation_status: orientation.and_then(|o| o["status"].as_str().map(str::to_owned)),
             manually_corrected: reco["props"][key]["manually_corrected"]
                 .as_bool()
@@ -2824,7 +2831,7 @@ mod tests {
         let from_markers = azimuth_of(&fx.before, "1", "native");
         assert!((ctx.sides[0].roll_deg.unwrap() - from_markers).abs() < 1e-12);
         assert!((from_markers - 12.5).abs() > 0.01);
-        assert_eq!(ctx.sides[0].candidates_deg, Some([12.5, -167.5]));
+        assert_eq!(ctx.sides[0].candidates_deg, Some(vec![12.5, -167.5]));
         assert_eq!(ctx.sides[0].orientation_status.as_deref(), Some("resolved"));
         assert!(ctx.sides[1].roll_deg.is_none());
         assert!(!ctx.sides[1].manually_corrected);

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::bids::PostopModality;
 use crate::reg_backend::RegBackend;
 use crate::stages::Stage;
+use dbsloc_reconstruct::orientation::MethodRequest;
 
 pub use dbsloc_protocol::{NormGrid, DEFAULT_NORM_ISOTROPIC_MM};
 
@@ -217,6 +218,13 @@ pub struct RunOptions {
     /// Atlas set of the `vat` overlap statistics; `None` = the default atlas set.
     #[serde(default)]
     pub vat_stats_atlas: Option<String>,
+    /// Roll estimator of the `orientation` stage (`specs/20` §12): `auto`, `diode_marker_v1`,
+    /// `roll_fusion_v1` or `roll_model_v1`. A missing JSON field means `auto`.
+    #[serde(
+        default = "default_orientation_method",
+        deserialize_with = "orientation_method_field"
+    )]
+    pub orientation_method: String,
 }
 
 impl RunOptions {
@@ -256,6 +264,7 @@ impl RunOptions {
             vat_backend: VatBackend::Auto,
             vat_labels: Vec::new(),
             vat_stats_atlas: None,
+            orientation_method: default_orientation_method(),
         }
     }
 
@@ -421,6 +430,12 @@ impl RunOptions {
                 self.vat_stats_atlas = Some(raw.to_owned());
             }
         }
+        if let Some((name, raw)) = var("orientation_method") {
+            if !raw.trim().is_empty() {
+                MethodRequest::parse(&raw).map_err(|e| format!("{name}: {e}"))?;
+                self.orientation_method = raw.trim().to_owned();
+            }
+        }
         if !explicit("stop_on_error") {
             self.stop_on_error = var("stop_on_error")
                 .and_then(|(_, raw)| env_flag(&raw, &ENV_ON))
@@ -446,7 +461,7 @@ impl RunOptions {
     }
 }
 
-pub const RUN_OPTION_ENV: [(&str, &str); 19] = [
+pub const RUN_OPTION_ENV: [(&str, &str); 20] = [
     ("DBSLOC_HEADLESS", "headless"),
     ("DBSLOC_OPEN_CHECKREG", "checkreg"),
     ("DBSLOC_OPEN_SCENE3D", "no_scene3d"),
@@ -469,6 +484,7 @@ pub const RUN_OPTION_ENV: [(&str, &str); 19] = [
     ("DBSLOC_VAT_BACKEND", "vat_backend"),
     ("DBSLOC_VAT_LABELS", "vat_labels"),
     ("DBSLOC_VAT_STATS_ATLAS", "vat_stats_atlas"),
+    ("DBSLOC_ORIENTATION_METHOD", "orientation_method"),
 ];
 
 const ENV_ON: [&str; 4] = ["1", "true", "yes", "on"];
@@ -525,6 +541,16 @@ fn default_recon_method() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_orientation_method() -> String {
+    "auto".to_owned()
+}
+
+fn orientation_method_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let raw = String::deserialize(d)?;
+    MethodRequest::parse(&raw).map_err(serde::de::Error::custom)?;
+    Ok(raw.trim().to_owned())
 }
 
 #[cfg(test)]
@@ -1057,6 +1083,49 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.starts_with("DBSLOC_VAT_BACKEND"), "{e}");
+    }
+
+    #[test]
+    fn orientation_method_defaults_to_auto_and_rejects_unknown_names() {
+        assert_eq!(parse("").orientation_method, "auto");
+        assert_eq!(
+            parse(r#", "orientation_method": "roll_fusion_v1""#).orientation_method,
+            "roll_fusion_v1"
+        );
+        let e = serde_json::from_str::<RunOptions>(
+            r#"{"bids_dir": "/data", "subject": "01", "orientation_method": "fast"}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("orientation_method: expected auto, diode_marker_v1, roll_fusion_v1 or roll_model_v1, got 'fast'"),
+            "{e}"
+        );
+        let mut o = RunOptions::new("/data", "01");
+        o.apply_env(
+            &nothing_explicit,
+            &env_of(&[("DBSLOC_ORIENTATION_METHOD", " roll_fusion_v1 ")]),
+        )
+        .unwrap();
+        assert_eq!(o.orientation_method, "roll_fusion_v1");
+        let e = o
+            .apply_env(
+                &nothing_explicit,
+                &env_of(&[("DBSLOC_ORIENTATION_METHOD", "best")]),
+            )
+            .unwrap_err();
+        assert!(
+            e.starts_with("DBSLOC_ORIENTATION_METHOD: orientation_method: expected"),
+            "{e}"
+        );
+        o.apply_env(
+            &|field| field == "orientation_method",
+            &env_of(&[("DBSLOC_ORIENTATION_METHOD", "diode_marker_v1")]),
+        )
+        .unwrap();
+        assert_eq!(o.orientation_method, "roll_fusion_v1");
+        let round: RunOptions = serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
+        assert_eq!(round.orientation_method, "roll_fusion_v1");
     }
 
     #[test]

@@ -2408,8 +2408,10 @@ impl RefinePanel {
                 EditSpace::Mni => ("template space", "normalized post-op MR"),
             };
             let mut hover = format!("Edit space: {space} ({space_long}).");
-            if let Some(st) = &s.orientation_status {
-                hover.push_str(&format!(" Orientation estimate: {st}."));
+            match s.orientation_status.as_deref() {
+                Some("low_signal") => hover.push_str(" Roll not determined from the image."),
+                Some(st) => hover.push_str(&format!(" Orientation estimate: {st}.")),
+                None => {}
             }
             match s.review_text() {
                 Some("corrected") => hover.push_str(" Already manually corrected."),

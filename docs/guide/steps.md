@@ -119,7 +119,22 @@ included, are reported as not supported, and leads without segments are left alo
 post-operative CT; for a subject with a post-operative MRI the step is skipped. The result is
 written into the reconstruction file. You can set or accept the roll by hand in *Refine
 localization*.
-Specification: [`specs/06_orientation.md`](../../specs/06_orientation.md).
+
+A second method, `roll_fusion_v1`, is being built for all directional leads; today it covers
+Medtronic SenSight B33005 / B33015 and is **experimental**: it has been checked on simulated CTs
+only, so it is not chosen automatically. To try it, set the run option `orientation_method` to
+`roll_fusion_v1` (or the environment variable `DBSLOC_ORIENTATION_METHOD=roll_fusion_v1`). It
+needs no training data: it compares the CT slices across the lead with slices computed from the
+metal parts of the lead model, at every roll angle. Each lead gets one of these results:
+
+- **resolved**: one roll, with a 95 % interval;
+- **ambiguous**: two or more rolls fit the image; the best one is written and the others are
+  listed as candidates, so check the lead in *Refine localization*;
+- **low_signal**: the roll cannot be determined from this image (for example thick slices or a
+  lead tilted strongly against the slices); the markers are left as they were.
+
+Specification: [`specs/06_orientation.md`](../../specs/06_orientation.md) and
+[`specs/20_rotation_detection.md`](../../specs/20_rotation_detection.md).
 
 ## Volume of activated tissue
 

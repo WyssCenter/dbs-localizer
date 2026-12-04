@@ -108,7 +108,9 @@ Run the pipeline ([above](#running-the-pipeline)).
 
 ### `dbsloc reco`
 
-- `show`: print the markers, roll, correction state and edit space of each lead as JSON.
+- `show`: print the markers, roll, orientation status (with the 95 % roll interval and the
+  candidate rolls when the detector wrote them), correction state and edit space of each lead
+  as JSON.
 - `correct`: move one lead (head and tail, optional roll) and rewrite the reconstruction
   ([Checking and correcting the electrodes](guide/correction.md#on-the-command-line)).
 

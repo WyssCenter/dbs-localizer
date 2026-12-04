@@ -977,6 +977,59 @@ fn orientation_counts_only_sides_estimated_in_this_run() {
 }
 
 #[test]
+fn orientation_of_the_model_methods_names_the_fit_and_the_undetermined_side() {
+    let reco = json!({
+        "props": {"1": {"elmodel": "Medtronic B33005"}, "2": {"elmodel": "Medtronic B33005"}},
+        "meta": {"orientation": {
+            "1": {"status": "resolved", "method": "roll_fusion_v1"},
+            "2": {"status": "low_signal", "method": "roll_fusion_v1"},
+        }},
+    });
+    let (p, refs) = orientation(&reco).unwrap();
+    assert!(
+        p.starts_with("The rotation (roll) angle of the directional contact segments was estimated for the right lead by fitting a geometric and physical model of the lead's metal parts to the native post-operative CT image, calibrated on the rotation-independent parts of the same lead and without training data; the result was reported with a 95 % credible interval."),
+        "{p}"
+    );
+    assert!(
+        p.ends_with("For the left lead the image did not determine the roll."),
+        "{p}"
+    );
+    assert_eq!(
+        refs,
+        vec![REF_HELLERBACH, REF_DEMBEK_2021, REF_HUNSCHE_2024]
+    );
+
+    let boston = json!({
+        "props": {"1": {"elmodel": "Boston Scientific Vercise Directed"}},
+        "meta": {"orientation": {
+            "1": {"status": "ambiguous", "method": "roll_model_v1"},
+            "2": {"status": "resolved", "method": "diode_marker_v1"},
+        }},
+    });
+    let (p, refs) = orientation(&boston).unwrap();
+    assert!(
+        p.contains("DiODe") && p.contains("estimated for the left lead from"),
+        "{p}"
+    );
+    assert!(p.contains("estimated for the right lead by fitting"), "{p}");
+    assert_eq!(refs, vec![REF_HELLERBACH, REF_DEMBEK_2021, REF_KURTEV]);
+
+    let only_low = json!({"meta": {"orientation": {
+        "1": {"status": "low_signal", "method": "roll_fusion_v1"},
+    }}});
+    let (p, _) = orientation(&only_low).unwrap();
+    assert_eq!(
+        p,
+        "For the right lead the image did not determine the roll."
+    );
+    let failed = json!({"meta": {"orientation": {
+        "1": {"status": "failed", "method": "roll_fusion_v1"},
+        "2": {"status": "unsupported_model", "method": "roll_fusion_v1"},
+    }}});
+    assert!(orientation(&failed).is_none());
+}
+
+#[test]
 fn vat_names_models_engine_and_a_rounded_threshold() {
     let sidecars = vec![
         json!({"model": "simbio", "threshold_v_per_m": 70.00000000000001, "engine": {"backend": "wgpu"}}),
