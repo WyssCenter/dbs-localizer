@@ -694,6 +694,29 @@ fn normalize_with_the_leaddbs_syn_preset_names_it_and_cites_lead_dbs() {
 }
 
 #[test]
+fn normalize_with_the_linear_check_says_which_result_was_used() {
+    let base = json!({"method": "ants_syn", "reg_backend": "wgpu", "channels": ["T1w"]});
+    let (plain, _) = normalize(&base, None).unwrap();
+    assert!(!plain.contains("brain mask"), "{plain}");
+    for (used, want) in [
+        (json!(true), "the masked result was used"),
+        (json!(false), "the first result was kept"),
+    ] {
+        let mut rec = base.clone();
+        rec["linear_check_mask"] = json!(true);
+        rec["linear_check_used_mask"] = used;
+        let (p, _) = normalize(&rec, None).unwrap();
+        assert!(p.contains("template brain mask"), "{p}");
+        assert!(p.contains("more than 10 mm apart"), "{p}");
+        assert!(p.contains(want), "{p}");
+    }
+    let mut rec = base.clone();
+    rec["linear_check_mask"] = json!(false);
+    let (p, _) = normalize(&rec, None).unwrap();
+    assert!(!p.contains("brain mask"), "{p}");
+}
+
+#[test]
 fn brainshift_reports_only_what_the_record_backs() {
     assert!(brainshift(&json!({})).is_none());
     let rec = json!({"method": "scrf", "engine": "ants", "warp": "w", "affine": "a"});

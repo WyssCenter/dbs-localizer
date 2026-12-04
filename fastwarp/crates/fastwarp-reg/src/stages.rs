@@ -52,6 +52,7 @@ use crate::linear::{
     run_linear_stage_cached_async, with_center, LinearEngine, LinearKind, LinearRecipe,
     LinearStageResult, SmoothCache,
 };
+use crate::mask::MaskVolume;
 use crate::recipe::SynRecipe;
 use crate::register::{
     check_winsorize, prepare_channels_owned, prepare_channels_with, LinearPlan, PreparedChannels,
@@ -88,6 +89,127 @@ pub enum InitialTransform {
     Affine(AffineTransform),
 }
 
+/// The default [`LinearCheck::threshold_mm`]: the checked linear stages replace the plain ones
+/// when the two results place the points of the mask more than 10 mm apart on average.
+pub const LINEAR_CHECK_MM: f64 = 10.0;
+
+/// A check of the linear stages against a wrong match (not part of ANTs). After the linear stages
+/// of the plan, the same stages run again from the same start with `stages`, which sample only
+/// inside a fixed-image mask (for example the brain of a template); when the two results place
+/// the inside voxels of `mask` more than `threshold_mm` apart on average, the masked result
+/// replaces the plain one. Mutual information over a whole head can prefer a wrong match, for
+/// example a template that is too small and too high when the moving image reaches far below the
+/// brain; the masked fit does not, and the threshold keeps the plain result where the two agree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearCheck {
+    /// The linear stages of the second run, one per stage of the plan and of the same kinds,
+    /// usually those of the plan with `mask` as their fixed-image mask.
+    pub stages: Vec<LinearRecipe>,
+    /// The fixed-image mask whose inside voxels measure how far apart the two results are.
+    pub mask: MaskVolume,
+    /// Mean distance in millimetres above which the masked result is used.
+    pub threshold_mm: f64,
+}
+
+impl LinearCheck {
+    /// The check of `stages` with `mask` on every stage and the default threshold
+    /// [`LINEAR_CHECK_MM`].
+    pub fn new(stages: &[LinearRecipe], mask: MaskVolume) -> Self {
+        Self {
+            stages: stages
+                .iter()
+                .map(|s| s.clone().with_mask(mask.clone()))
+                .collect(),
+            mask,
+            threshold_mm: LINEAR_CHECK_MM,
+        }
+    }
+
+    fn validate(&self, linear: &[LinearRecipe]) -> Result<()> {
+        let what = "linear check";
+        if linear.is_empty() {
+            return Err(invalid(what, "the plan has no linear stage to check"));
+        }
+        if self.stages.len() != linear.len() {
+            return Err(invalid(
+                what,
+                "the checked stages must be as many as the linear stages of the plan",
+            ));
+        }
+        if self
+            .stages
+            .iter()
+            .zip(linear)
+            .any(|(a, b)| a.kind != b.kind)
+        {
+            return Err(invalid(
+                what,
+                "the checked stages must be the linear stages of the plan, of the same kinds",
+            ));
+        }
+        for stage in &self.stages {
+            stage.validate()?;
+        }
+        if !(self.threshold_mm.is_finite() && self.threshold_mm >= 0.0) {
+            return Err(invalid(
+                what,
+                "the threshold must be finite and not negative",
+            ));
+        }
+        if !self.mask.has_inside() {
+            return Err(invalid(what, "the mask has no voxel inside"));
+        }
+        Ok(())
+    }
+}
+
+/// What a [`LinearCheck`] found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinearCheckReport {
+    /// Mean distance in millimetres between the inside voxels of the mask mapped by the plain and
+    /// by the masked result.
+    pub distance_mm: f64,
+    /// Whether the masked result replaced the plain one (`distance_mm` above the threshold).
+    pub used_mask: bool,
+}
+
+/// The mean distance in millimetres between the points of the inside voxels of `mask` mapped by
+/// `a` and by `b` (0 for a mask with no voxel inside).
+pub fn mean_distance_mm(a: &AffineTransform, b: &AffineTransform, mask: &MaskVolume) -> f64 {
+    let g = mask.grid();
+    let [nx, ny, nz] = g.size();
+    let slices: Vec<(f64, usize)> = (0..nz)
+        .into_par_iter()
+        .map(|k| {
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            for j in 0..ny {
+                for i in 0..nx {
+                    if mask.data()[g.linear_index(i, j, k)] == 0.0 {
+                        continue;
+                    }
+                    let p = g.index_to_point([i as f64, j as f64, k as f64]);
+                    let (pa, pb) = (a.apply(p), b.apply(p));
+                    sum += ((pa[0] - pb[0]).powi(2)
+                        + (pa[1] - pb[1]).powi(2)
+                        + (pa[2] - pb[2]).powi(2))
+                    .sqrt();
+                    count += 1;
+                }
+            }
+            (sum, count)
+        })
+        .collect();
+    let (sum, count) = slices
+        .into_iter()
+        .fold((0.0, 0), |x, y| (x.0 + y.0, x.1 + y.1));
+    if count == 0 {
+        0.0
+    } else {
+        sum / count as f64
+    }
+}
+
 /// What runs: the start, the linear stages in order, the SyN stages after them, and the
 /// intensity preprocessing of every metric image.
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +225,9 @@ pub struct StagePlan {
     /// `Some((lower, upper))`: `--winsorize-image-intensities [lower,upper]`; `None`: ANTs'
     /// default rescale to `[0, 1]` with the quantile window `(0, 1)`.
     pub winsorize: Option<(f32, f32)>,
+    /// A check of the linear stages with a fixed-image mask ([`LinearCheck`]); `None` runs the
+    /// linear stages once, as ANTs does.
+    pub linear_check: Option<LinearCheck>,
 }
 
 impl StagePlan {
@@ -114,6 +239,7 @@ impl StagePlan {
             linear: vec![plan.rigid.clone(), plan.affine.clone()],
             syn: vec![syn.clone()],
             winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
+            linear_check: None,
         }
     }
 
@@ -154,6 +280,9 @@ impl StagePlan {
             }
             a.inverse()
                 .map_err(|_| invalid("stage plan", "the initial transform is singular"))?;
+        }
+        if let Some(check) = &self.linear_check {
+            check.validate(&self.linear)?;
         }
         check_winsorize(self.winsorize)
     }
@@ -244,8 +373,11 @@ pub struct StagesOutput {
     pub grid: Grid,
     /// The start of the chain.
     pub initial: AffineTransform,
-    /// One result per linear stage, in order.
+    /// One result per linear stage, in order (those of the masked run when a [`LinearCheck`]
+    /// chose it).
     pub linear: Vec<LinearStageResult>,
+    /// What the [`LinearCheck`] of the plan found; `None` without one.
+    pub linear_check: Option<LinearCheckReport>,
     /// The start and every linear stage collapsed into one affine (`0GenericAffine.mat`).
     pub total: AffineTransform,
     /// Per-level traces of each SyN stage, in order; empty without one.
@@ -383,7 +515,7 @@ async fn run_prepared_stages<B: Backend, E: LinearEngine>(
         None => return Err(invalid("register", "no moving channel")),
     };
     let mut cache = SmoothCache::default();
-    let (linear, total) = run_linear_stages_async(
+    let (mut linear, mut total) = run_linear_stages_async(
         engine,
         initial,
         &plan.linear,
@@ -393,6 +525,29 @@ async fn run_prepared_stages<B: Backend, E: LinearEngine>(
         options.cancel,
     )
     .await?;
+    let mut linear_check = None;
+    if let Some(check) = &plan.linear_check {
+        let (masked, masked_total) = run_linear_stages_async(
+            engine,
+            initial,
+            &check.stages,
+            &channels[0].fixed,
+            &channels[0].moving,
+            &mut cache,
+            options.cancel,
+        )
+        .await?;
+        let distance_mm = mean_distance_mm(&total, &masked_total, &check.mask);
+        let used_mask = distance_mm > check.threshold_mm;
+        if used_mask {
+            linear = masked;
+            total = masked_total;
+        }
+        linear_check = Some(LinearCheckReport {
+            distance_mm,
+            used_mask,
+        });
+    }
     timings.linear_s = t.elapsed().as_secs_f64();
     let t = Stopwatch::start();
     let mut prior: Option<PriorWarp> = None;
@@ -467,6 +622,7 @@ async fn run_prepared_stages<B: Backend, E: LinearEngine>(
         grid,
         initial,
         linear,
+        linear_check,
         total,
         syn_levels,
         deformable: plan.is_deformable(),
@@ -857,6 +1013,7 @@ mod tests {
             linear: Vec::new(),
             syn,
             winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
+            linear_check: None,
         };
         register_stages(
             &CpuBackend,
@@ -1060,6 +1217,7 @@ mod tests {
             linear: Vec::new(),
             syn: vec![small_syn(), coarse_end],
             winsorize: None,
+            linear_check: None,
         };
         let err = register_stages(
             &CpuBackend,
@@ -1086,6 +1244,7 @@ mod tests {
             ],
             syn: Vec::new(),
             winsorize: None,
+            linear_check: None,
         };
         let out = register_stages(
             &CpuBackend,
@@ -1143,6 +1302,7 @@ mod tests {
             linear: Vec::new(),
             syn: vec![small_syn()],
             winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
+            linear_check: None,
         };
         let out = register_stages(
             &CpuBackend,
@@ -1197,6 +1357,163 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    fn ball_mask(radius: f64) -> MaskVolume {
+        let g = Grid::new([24, 24, 24], [2.0; 3], [0.0; 3], IDENTITY3).unwrap();
+        let data = (0..g.num_voxels())
+            .map(|lin| {
+                let [i, j, k] = g.ijk(lin);
+                let p = g.index_to_point([i as f64, j as f64, k as f64]);
+                let d =
+                    ((p[0] - 23.0).powi(2) + (p[1] - 23.0).powi(2) + (p[2] - 23.0).powi(2)).sqrt();
+                if d < radius {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        MaskVolume::new(g, data).unwrap()
+    }
+
+    fn checked_plan(threshold_mm: f64) -> StagePlan {
+        let linear = vec![
+            small(LinearRecipe::cohort_rigid()),
+            small(LinearRecipe::cohort_affine()),
+        ];
+        let mut check = LinearCheck::new(&linear, ball_mask(12.0));
+        check.threshold_mm = threshold_mm;
+        StagePlan {
+            initial: InitialTransform::CentreOfMass,
+            linear,
+            syn: Vec::new(),
+            winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
+            linear_check: Some(check),
+        }
+    }
+
+    fn run_linear_plan(plan: &StagePlan) -> StagesOutput {
+        let (fx, mv) = pair();
+        register_stages(
+            &CpuBackend,
+            &CpuLinearEngine,
+            plan,
+            &fx,
+            &mv,
+            None,
+            &SynOptions::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_linear_check_keeps_the_plain_result_below_its_threshold_and_the_masked_one_above() {
+        let plain_plan = StagePlan {
+            linear_check: None,
+            ..checked_plan(0.0)
+        };
+        let plain = run_linear_plan(&plain_plan);
+        assert!(plain.linear_check.is_none());
+        let masked_plan = StagePlan {
+            linear: checked_plan(0.0).linear_check.unwrap().stages,
+            linear_check: None,
+            ..checked_plan(0.0)
+        };
+        let masked = run_linear_plan(&masked_plan);
+        assert_ne!(plain.total, masked.total);
+        let expected = mean_distance_mm(&plain.total, &masked.total, &ball_mask(12.0));
+        assert!(expected > 0.0);
+
+        let kept = run_linear_plan(&checked_plan(1e6));
+        assert_eq!(kept.total, plain.total);
+        assert_eq!(kept.linear.len(), 2);
+        let report = kept.linear_check.unwrap();
+        assert!(!report.used_mask);
+        assert_eq!(report.distance_mm, expected);
+
+        let swapped = run_linear_plan(&checked_plan(0.0));
+        assert_eq!(swapped.total, masked.total);
+        assert_eq!(swapped.linear[1].affine, masked.linear[1].affine);
+        let report = swapped.linear_check.unwrap();
+        assert!(report.used_mask);
+        assert_eq!(report.distance_mm, expected);
+    }
+
+    #[test]
+    fn the_syn_stages_start_from_the_result_the_linear_check_chose() {
+        let checked = StagePlan {
+            syn: vec![small_syn()],
+            ..checked_plan(0.0)
+        };
+        let swapped = run_linear_plan(&checked);
+        assert!(swapped.linear_check.unwrap().used_mask);
+        let masked = run_linear_plan(&StagePlan {
+            linear: checked_plan(0.0).linear_check.unwrap().stages,
+            linear_check: None,
+            ..checked.clone()
+        });
+        let plain = run_linear_plan(&StagePlan {
+            linear_check: None,
+            ..checked.clone()
+        });
+        assert_eq!(swapped.total, masked.total);
+        let probe = [20.0, 21.0, 25.0];
+        assert_eq!(
+            swapped.pair.forward.apply(probe),
+            masked.pair.forward.apply(probe)
+        );
+        assert_ne!(
+            swapped.pair.forward.apply(probe),
+            plain.pair.forward.apply(probe)
+        );
+    }
+
+    #[test]
+    fn the_mean_distance_of_two_affines_over_a_mask() {
+        let mask = ball_mask(8.0);
+        let a = AffineTransform::identity();
+        let b = AffineTransform::new(IDENTITY3, [3.0, 4.0, 0.0], [0.0; 3]);
+        assert!((mean_distance_mm(&a, &b, &mask) - 5.0).abs() < 1e-12);
+        assert_eq!(mean_distance_mm(&a, &a, &mask), 0.0);
+        let scaled = AffineTransform::new(
+            [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+            [0.0; 3],
+            [23.0; 3],
+        );
+        let d = mean_distance_mm(&a, &scaled, &mask);
+        assert!(d > 0.0 && d < 8.0, "{d}");
+        assert_eq!(mean_distance_mm(&a, &b, &ball_mask(0.0)), 0.0);
+    }
+
+    #[test]
+    fn a_linear_check_that_does_not_match_the_plan_is_refused() {
+        let ok = checked_plan(10.0);
+        ok.validate().unwrap();
+        let refused = |plan: StagePlan, what: &str| {
+            let err = plan.validate().unwrap_err().to_string();
+            assert!(err.contains(what), "{err}");
+        };
+        let mut no_linear = checked_plan(10.0);
+        no_linear.linear.clear();
+        no_linear.syn = vec![small_syn()];
+        refused(no_linear, "no linear stage");
+        let mut kinds = checked_plan(10.0);
+        kinds.linear.reverse();
+        refused(kinds, "same kinds");
+        let mut fewer = checked_plan(10.0);
+        if let Some(c) = fewer.linear_check.as_mut() {
+            c.stages.pop();
+        }
+        refused(fewer, "as many as");
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            refused(checked_plan(bad), "threshold");
+        }
+        let mut empty = checked_plan(10.0);
+        if let Some(c) = empty.linear_check.as_mut() {
+            c.mask = ball_mask(0.0);
+        }
+        refused(empty, "no voxel inside");
+    }
+
     #[test]
     fn a_given_affine_starts_the_chain_and_centres_the_first_stage() {
         let (fx, mv) = pair();
@@ -1206,6 +1523,7 @@ mod tests {
             linear: vec![small(LinearRecipe::cohort_affine())],
             syn: Vec::new(),
             winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
+            linear_check: None,
         };
         let out = register_stages(
             &CpuBackend,
@@ -1270,6 +1588,7 @@ mod tests {
             linear: Vec::new(),
             syn: vec![syn],
             winsorize: None,
+            linear_check: None,
         };
         let err = register_stages(
             &CpuBackend,
@@ -1287,6 +1606,7 @@ mod tests {
             linear: vec![small(LinearRecipe::cohort_rigid())],
             syn: Vec::new(),
             winsorize: None,
+            linear_check: None,
         };
         let fx2 = vec![fx[0].clone(), fx[0].clone()];
         let mv2 = vec![mv[0].clone(), mv[0].clone()];
@@ -1309,6 +1629,7 @@ mod tests {
             linear: vec![small(LinearRecipe::cohort_rigid())],
             syn: Vec::new(),
             winsorize: None,
+            linear_check: None,
         };
         assert!(singular.validate().is_err());
     }

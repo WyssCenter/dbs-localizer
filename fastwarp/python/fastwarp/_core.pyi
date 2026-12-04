@@ -102,6 +102,7 @@ def register_syn(
     fixed_mask: _Image | None = None,
     moving_mask: _Image | None = None,
     engine: str | None = None,
+    linear_check_mask: _Image | None = None,
 ) -> dict[str, Any]: ...
 def release_idle_gpus() -> None:
     """Free the GPU devices that finished registrations keep for the next one.

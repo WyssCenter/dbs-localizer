@@ -763,6 +763,13 @@ impl RegEngine for CpuReferenceEngine {
     ) -> fastwarp_reg::Result<StagesOutput> {
         let plan = StagePlan {
             linear: plan.linear.iter().map(shortened).collect(),
+            linear_check: plan
+                .linear_check
+                .as_ref()
+                .map(|c| fastwarp_reg::stages::LinearCheck {
+                    stages: c.stages.iter().map(shortened).collect(),
+                    ..c.clone()
+                }),
             syn: plan
                 .syn
                 .iter()

@@ -137,6 +137,13 @@ pub struct RunOptions {
     /// control.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syn_preset: Option<SynPreset>,
+    /// Linear check of the native (wgpu) normalization (`specs/04` §5.2c): the linear stages run
+    /// again inside the template brain mask and that result is used only when it maps the mask
+    /// more than 10 mm from the plain one. `None` (not requested) runs without it and keeps an
+    /// approved normalization whatever its record says; `Some` is compared with the approved
+    /// record. A developer option: no CLI flag, no GUI control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_check_mask: Option<bool>,
     /// Normalization method (e.g. `"ants_syn"`, `"synthmorph"`).
     #[serde(default = "default_norm_method")]
     pub norm_method: String,
@@ -238,6 +245,7 @@ impl RunOptions {
             norm_multispectral: true,
             ants_scrf: None,
             syn_preset: None,
+            linear_check_mask: None,
             norm_method: default_norm_method(),
             reg_backend: RegBackend::Auto,
             reg_backend_preprocess: None,
@@ -286,6 +294,11 @@ impl RunOptions {
     /// Whether this run asks for the subcortical refine `ants_scrf` (`specs/04` §5.2a).
     pub fn scrf_on(&self) -> bool {
         self.ants_scrf == Some(true)
+    }
+
+    /// Whether this run asks for the linear check `linear_check_mask` (`specs/04` §5.2c).
+    pub fn linear_check_mask_on(&self) -> bool {
+        self.linear_check_mask == Some(true)
     }
 
     /// The whole-brain SyN preset this run uses (`specs/04` §5.2b): the requested one, else ours.
@@ -376,6 +389,9 @@ impl RunOptions {
         if let Some(v) = var("ants_scrf").and_then(|(_, raw)| env_flag(&raw, &ENV_ON)) {
             self.ants_scrf = Some(v);
         }
+        if let Some(v) = var("linear_check_mask").and_then(|(_, raw)| env_flag(&raw, &ENV_ON)) {
+            self.linear_check_mask = Some(v);
+        }
         if let Some((name, raw)) = var("syn_preset") {
             if !raw.trim().is_empty() {
                 self.syn_preset = Some(SynPreset::parse(&raw).map_err(|e| format!("{name}: {e}"))?);
@@ -461,7 +477,7 @@ impl RunOptions {
     }
 }
 
-pub const RUN_OPTION_ENV: [(&str, &str); 20] = [
+pub const RUN_OPTION_ENV: [(&str, &str); 21] = [
     ("DBSLOC_HEADLESS", "headless"),
     ("DBSLOC_OPEN_CHECKREG", "checkreg"),
     ("DBSLOC_OPEN_SCENE3D", "no_scene3d"),
@@ -474,6 +490,7 @@ pub const RUN_OPTION_ENV: [(&str, &str); 20] = [
     ("DBSLOC_NORM_METHOD", "norm_method"),
     ("DBSLOC_ANTS_SCRF", "ants_scrf"),
     ("DBSLOC_SYN_PRESET", "syn_preset"),
+    ("DBSLOC_LINEAR_CHECK_MASK", "linear_check_mask"),
     ("DBSLOC_ANTS_MAX_THREADS", "ants_max_threads"),
     (crate::paths::OUTPUT_DIR_ENV, "output_dir"),
     ("DBSLOC_POSTOP_MODALITY", "postop_modality"),
@@ -735,6 +752,7 @@ mod tests {
         o.norm_isotropic_mm = NormGrid::Full;
         o.ants_scrf = Some(false);
         o.syn_preset = Some(SynPreset::Ours);
+        o.linear_check_mask = Some(false);
         let v = serde_json::to_value(&o).unwrap_or_default();
         for (name, field) in RUN_OPTION_ENV {
             assert!(name.starts_with("DBSLOC_"), "{name}");
@@ -812,6 +830,57 @@ mod tests {
         o.ants_scrf = Some(false);
         let text = serde_json::to_string(&o).unwrap();
         assert!(text.contains("\"ants_scrf\":false"), "{text}");
+    }
+
+    #[test]
+    fn the_linear_check_is_unrequested_unless_json_or_variable_set_it() {
+        let mut o = RunOptions::new("/data", "01");
+        assert_eq!(o.linear_check_mask, None);
+        assert!(!o.linear_check_mask_on());
+        o.apply_env(
+            &nothing_explicit,
+            &env_of(&[("DBSLOC_LINEAR_CHECK_MASK", "maybe")]),
+        )
+        .unwrap();
+        assert_eq!(o.linear_check_mask, None);
+        o.apply_env(
+            &nothing_explicit,
+            &env_of(&[("DBSLOC_LINEAR_CHECK_MASK", " Yes ")]),
+        )
+        .unwrap();
+        assert_eq!(o.linear_check_mask, Some(true));
+        assert!(o.linear_check_mask_on());
+        o.apply_env(
+            &nothing_explicit,
+            &env_of(&[("DBSLOC_LINEAR_CHECK_MASK", "0")]),
+        )
+        .unwrap();
+        assert_eq!(o.linear_check_mask, Some(false));
+        assert!(!o.linear_check_mask_on());
+        let o = RunOptions::from_runner_json(
+            r#"{"bids_dir": "/data", "subject": "01", "linear_check_mask": false}"#,
+            &env_of(&[("DBSLOC_LINEAR_CHECK_MASK", "1")]),
+        )
+        .unwrap();
+        assert_eq!(o.linear_check_mask, Some(false));
+        let o = RunOptions::from_runner_json(
+            r#"{"bids_dir": "/data", "subject": "01"}"#,
+            &env_of(&[("DBSLOC_LINEAR_CHECK_MASK", "1")]),
+        )
+        .unwrap();
+        assert_eq!(o.linear_check_mask, Some(true));
+        let o = RunOptions::from_runner_json(
+            r#"{"bids_dir": "/data", "subject": "01", "linear_check_mask": null}"#,
+            &env_of(&[("DBSLOC_LINEAR_CHECK_MASK", "1")]),
+        )
+        .unwrap();
+        assert_eq!(o.linear_check_mask, None);
+        let text = serde_json::to_string(&RunOptions::new("/data", "01")).unwrap();
+        assert!(!text.contains("linear_check_mask"), "{text}");
+        let mut o = RunOptions::new("/data", "01");
+        o.linear_check_mask = Some(true);
+        let text = serde_json::to_string(&o).unwrap();
+        assert!(text.contains("\"linear_check_mask\":true"), "{text}");
     }
 
     #[test]

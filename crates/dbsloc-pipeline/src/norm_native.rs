@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use fastwarp_reg::apply::{apply_chain, apply_nifti, Interpolation};
 use fastwarp_reg::linear::{LinearRecipe, LinearStageResult};
 use fastwarp_reg::register::{write_linear_output, write_outputs, LinearPlan};
-use fastwarp_reg::stages::{StagePlan, StagesOutput};
+use fastwarp_reg::stages::{LinearCheck, StagePlan, StagesOutput};
 use fastwarp_reg::syn::SynLevelTrace;
 use fastwarp_reg::transform::itk_mat::write_mat_file;
 use fastwarp_reg::transform::{
@@ -55,6 +55,8 @@ pub(crate) struct NativeNormalize<'a> {
     /// The whole-brain SyN preset and the registration voxel size in mm its millimetre schedules
     /// are expressed on (`norm_grid::registration_voxel_mm`, `specs/04` §5.2b).
     pub syn: SynSchedule,
+    /// The template brain mask of the linear check (`specs/04` §5.2c); `None` = no check.
+    pub linear_check: Option<&'a Path>,
 }
 
 fn cancelled(cancel: Option<&AtomicBool>) -> PipelineResult<()> {
@@ -250,6 +252,8 @@ pub(crate) struct PairJob<'a> {
     pub scrf: Option<&'a Path>,
     /// The SyN stages' preset and registration voxel size (`specs/04` §5.2b).
     pub syn: SynSchedule,
+    /// The template brain mask of the linear check (`specs/04` §5.2c).
+    pub linear_check: Option<&'a Path>,
 }
 
 fn record_timings(timings: &mut Map<String, Value>, tm: &fastwarp_reg::register::RegisterTimings) {
@@ -301,9 +305,19 @@ pub(crate) fn scrf_stage_plan(
     Ok(plan)
 }
 
+pub(crate) fn linear_check_plan(
+    plan: &mut StagePlan,
+    mask: &Path,
+    stage: &str,
+) -> PipelineResult<()> {
+    let mask = crate::subcortical_mask::load_mask(mask)
+        .map_err(|e| PipelineError::Message(format!("{stage}: E_LINEAR_CHECK_mask: {e}")))?;
+    plan.linear_check = Some(LinearCheck::new(&plan.linear, mask));
+    Ok(())
+}
+
 fn register_stages_and_write(
     job: &PairJob<'_>,
-    mask: &Path,
     fixed: Vec<Volume<f64>>,
     moving: Vec<Volume<f64>>,
     tx: Option<&mpsc::Sender<RunEvent>>,
@@ -312,15 +326,30 @@ fn register_stages_and_write(
 ) -> PipelineResult<StagesOutput> {
     let engine = job.engine;
     let stage = job.stage;
-    let plan = scrf_stage_plan(job.syn, fixed.len(), mask, stage)?;
+    let mut plan = match job.scrf {
+        Some(mask) => {
+            log(
+                tx,
+                format!(
+                    "[{stage}] subcortical refine: one more SyN stage inside the mask {}",
+                    mask.display()
+                ),
+            );
+            scrf_stage_plan(job.syn, fixed.len(), mask, stage)?
+        }
+        None => StagePlan::cohort(&LinearPlan::cohort(), &job.syn.main(fixed.len())),
+    };
+    if let Some(mask) = job.linear_check {
+        linear_check_plan(&mut plan, mask, stage)?;
+        log(
+            tx,
+            format!(
+                "[{stage}] linear check: the linear stages run again inside the mask {}",
+                mask.display()
+            ),
+        );
+    }
     cancelled(job.cancel)?;
-    log(
-        tx,
-        format!(
-            "[{stage}] subcortical refine: one more SyN stage inside the mask {}",
-            mask.display()
-        ),
-    );
     let t = Instant::now();
     let out = engine
         .register_stages_cancellable(&plan, &fixed, &moving, job.iso_mm, job.cancel)
@@ -338,17 +367,37 @@ fn register_stages_and_write(
     );
     drop((fixed, moving));
     record_timings(timings, &tm);
-    match out.syn_levels.as_slice() {
-        [main, refine] => {
+    match (job.scrf.is_some(), out.syn_levels.as_slice()) {
+        (false, [main]) => {
+            extra.insert("reg_syn_levels".into(), syn_levels(main));
+        }
+        (true, [main, refine]) => {
             extra.insert("reg_syn_levels".into(), syn_levels(main));
             extra.insert("reg_scrf_levels".into(), syn_levels(refine));
         }
-        _ => {
+        (scrf, levels) => {
             return Err(PipelineError::Message(format!(
-                "{stage}: the registration ran {} SyN stages, expected 2",
-                out.syn_levels.len()
+                "{stage}: the registration ran {} SyN stages, expected {}",
+                levels.len(),
+                1 + usize::from(scrf)
             )))
         }
+    }
+    if let Some(report) = &out.linear_check {
+        log(
+            tx,
+            format!(
+                "[{stage}] linear check: the two results place the mask {:.2} mm apart on average, {}",
+                report.distance_mm,
+                if report.used_mask {
+                    "the masked result is used"
+                } else {
+                    "the first result is kept"
+                }
+            ),
+        );
+        extra.insert("linear_check_distance_mm".into(), json!(report.distance_mm));
+        extra.insert("linear_check_used_mask".into(), json!(report.used_mask));
     }
     match out.linear.as_slice() {
         [rigid, affine] => record_linear(tx, stage, rigid, affine, &out.total, extra),
@@ -370,8 +419,8 @@ fn register_and_write(
     extra: &mut Map<String, Value>,
     timings: &mut Map<String, Value>,
 ) -> PipelineResult<CompositePair> {
-    if let Some(mask) = job.scrf {
-        let out = register_stages_and_write(job, mask, fixed, moving, tx, extra, timings)?;
+    if job.scrf.is_some() || job.linear_check.is_some() {
+        let out = register_stages_and_write(job, fixed, moving, tx, extra, timings)?;
         let t = Instant::now();
         fastwarp_reg::transform::write_composite_pair(job.tmp_prefix, &out.pair)
             .and_then(|()| {
@@ -622,6 +671,7 @@ fn run_inner(
             cancel: job.cancel,
             scrf: job.scrf,
             syn: job.syn,
+            linear_check: job.linear_check,
         },
         fixed,
         moving,

@@ -78,6 +78,7 @@ EXIT_CASES = [
     (["register", "f.nii", "m.nii", "-o", "x_", "--channel", "a.nii"], 2),
     (["register", "a.mha", "b.nii", "-o", "x_"], 2),
     (["register", "f.nii", "m.nii", "-o", "x_", "--moving-mask", "a.mha"], 2),
+    (["register", "f.nii", "m.nii", "-o", "x_", "--linear-check-mask", "a.mha"], 2),
     (["register", "f.nii", "m.nii", "-o", "x_", "--mask", "a.mha"], 2),
     (["apply", "-r", "missing.nii", "-i", "m.nii", "-o", "o.nii", "-t", "t.mat"], 3),
     (["fits", "missing.nii.gz"], 3),
@@ -502,6 +503,38 @@ def test_register_masks_match_the_python_api(ants, registered):
     p = run(*common[:5], "-o", d / "lin_", "--recipe", linear, "--moving-mask", masks["moving"])
     assert p.returncode == 2
     assert "needs a SyN stage" in p.stderr
+
+
+@needs_gpu
+def test_register_linear_check_mask_matches_the_python_api(ants, registered):
+    d, files, _, _ = registered
+    fixed = ants.image_read(str(files["fixed"]))
+    moving = ants.image_read(str(files["moving"]))
+    brain = d / "linear_check_mask.nii.gz"
+    ants.image_write(ants.threshold_image(fixed, 0.5, 1e9), str(brain))
+    common = ("register", files["fixed"], files["moving"], "--iso-mm", str(SPACING))
+    prefix = d / "checked" / "sub_"
+    recipe = ("--recipe", d / "recipe.json", "--outputs", "split")
+    p = ok(*common, "-o", f"{prefix}", *recipe, "--linear-check-mask", brain, "--json")
+    check = json.loads(p.stdout)["linear_check"]
+    api = g.register_syn(
+        fixed,
+        moving,
+        d / "checked_api" / "sub_",
+        iso_mm=SPACING,
+        recipe=SMALL_RECIPE,
+        outputs="split",
+        linear_check_mask=ants.image_read(str(brain)),
+    )
+    assert check == api["linear_check"]
+    assert check["used_mask"] is False
+    mat = "sub_0GenericAffine.mat"
+    assert (d / "checked" / mat).read_bytes() == (d / "checked_api" / mat).read_bytes()
+    syn_only = d / "syn_only.json"
+    syn_only.write_text(json.dumps({"stages": [{"transform": "syn"}]}))
+    p = run(*common, "-o", d / "so_", "--recipe", syn_only, "--linear-check-mask", brain)
+    assert p.returncode == 2
+    assert "needs a rigid or affine stage" in p.stderr
 
 
 @needs_gpu

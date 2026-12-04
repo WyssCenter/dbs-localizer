@@ -72,6 +72,15 @@ measure and the rigid and affine stages stay the program's. As with the refine, 
 normalization is redone only when the variable is set and the approved one was made with the other
 preset.
 
+Also for testing, `DBSLOC_LINEAR_CHECK_MASK=1` guards the rigid and affine stages against a wrong
+match (for example a template that ends up too small and too high when the scan reaches far below
+the brain): they run a second time with the similarity measure restricted to the brain mask that
+lies beside the template (`brainmask.nii.gz`), and that result is used only when it places the
+brain more than 10 mm from the first one on average. The record says whether it was used. The
+option needs the GPU registration backend; with `--reg-backend ants` the step stops with
+`E_LINEAR_CHECK_backend`. With the variable unset an approved normalization is kept; with `1` or
+`0` it is redone when it was made otherwise. Off by default.
+
 For a template in another space than MNI152NLin2009bAsym, the step also builds (once, and keeps)
 a registration from the bundled template to it, so that the reconstruction can also be reported
 in MNI152NLin2009bAsym space and the atlases can be shown on the chosen template.

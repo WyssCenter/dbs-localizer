@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- New: `linear_check_mask` on `register_syn` and `--linear-check-mask` on `fastwarp register`
+  check the rigid and affine stages against a wrong match. When the moving scans reach far below
+  the brain (neck, shoulders), the mutual information of the whole head can prefer a template that
+  is too small and too high, with the brain off by 2 cm or more; `antsRegistration` with the same
+  stages finds the same match. With the check, the linear stages run as usual and then again
+  sampling only inside the mask (usually the template's brain mask), and the masked result is used
+  when the two place the voxels of the mask more than 10 mm apart on average. The check is not part
+  of ANTs and is off by default. Results report `linear_check` (`distance_mm` and `used_mask`). On
+  40 subjects of the open LHSCPD dataset it corrected the 4 wrong matches of the default run (mean
+  landmark error 23 to 28 mm before, 2.6 to 6.4 mm after), improved 2 more, and left the other 34
+  unchanged; it kept every plain result on the first 20 subjects of SNSX. The linear stages take about twice
+  as long. For Rust callers, `StagePlan` has a new field `linear_check` (`LinearCheck`) and
+  `StagesOutput` one with what it found (`LinearCheckReport`).
+
 - Changed: the browser demo needs less memory. A 1 mm registration of the sample now peaks at
   435 MiB of WebAssembly memory while the GPU works (747 MiB before) and at 836 MiB in all
   (1145 MiB before); the results are the same. The demo no longer keeps the decoded input images

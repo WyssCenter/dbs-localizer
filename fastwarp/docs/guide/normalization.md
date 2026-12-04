@@ -18,6 +18,7 @@ another start and other stages, for example only the linear ones. All parameters
 | `outputs` | `"composite"` | Which transform files to write: `"composite"`, `"split"` or `"both"`, one of {data}`~fastwarp.OUTPUT_LAYOUTS`. See [Output files](outputs.md). |
 | `fixed_mask` | `None` | A mask in the fixed image's space; every stage uses only the voxels inside it (see [Masks](#masks)). |
 | `moving_mask` | `None` | A mask in the moving image's space; the SyN stage uses only the voxels inside it (see [Masks](#masks)). |
+| `linear_check_mask` | `None` | A mask in the fixed image's space, usually the template's brain, that checks the rigid and affine stages against a wrong match (see [Scans that reach below the brain](#scans-that-reach-below-the-brain)). Not part of ANTs. |
 
 ## What happens in a run
 
@@ -220,6 +221,59 @@ The file names are placeholders for your own images. A mask can be an `ANTsImage
 The command line takes the same masks as `fastwarp register --mask FIXED_MASK --moving-mask
 MOVING_MASK`, and [`fastwarp.ants.registration`](ants.md) takes ANTsPy's `mask` and
 `moving_mask`.
+
+### Scans that reach below the brain
+
+The rigid and affine stages compare the whole images with {term}`Mattes mutual information`. When
+the moving scan shows much more than the template does, for example the neck and the shoulders,
+the best match of the whole images can be a wrong one: a template that is too small and sits too
+high, with the brain off by 2 cm or more. `antsRegistration` with the same stages finds the same
+wrong match, and the SyN stage does not repair it.
+
+`linear_check_mask` checks the linear stages with a mask of the template, usually its brain mask.
+This check is not part of ANTs and is off by default:
+
+1. The rigid and affine stages run as usual, as in `antsRegistration`.
+2. They run again from the same start, sampling only inside the mask (in place of `fixed_mask`; a
+   stage of a [stage-list recipe](recipes.md#mask-switches) that switches `"fixed_mask"` off runs
+   without a mask).
+3. The voxels inside the mask are mapped by both results. When they land more than 10 mm apart on
+   average, the masked result is used; otherwise the result of step 1 is kept, so a run where both
+   agree gives the same files as a run without the check.
+
+The SyN stages then start from the chosen affine; the check does not change them. The result's
+`linear_check` reports `distance_mm` (the mean distance of step 3) and `used_mask`.
+
+```python
+import ants
+import fastwarp
+
+template = ants.image_read("tpl-MNI152NLin2009cAsym_res-01_T1w.nii.gz")
+brain = ants.image_read("tpl-MNI152NLin2009cAsym_res-01_desc-brain_mask.nii.gz")
+subject = ants.image_read("sub-01_T1w.nii.gz")
+info = fastwarp.register_syn(template, subject, "out/sub-01_", linear_check_mask=brain)
+print(info["linear_check"])
+```
+
+The file names are placeholders for your own images. On the command line this is
+`fastwarp register template.nii.gz sub-01_T1w.nii.gz -o out/sub-01_ --linear-check-mask brain.nii.gz`.
+
+On the T1-weighted scans of the open LHSCPD dataset of the [accuracy benchmark](../benchmarks.md)
+(40 subjects with anatomical fiducials,
+registered to MNI152NLin2009cAsym with the default recipe and the template's brain mask as
+`linear_check_mask`), the check chose the masked result for 6 subjects. For 4 of them the default
+run had found the wrong match, with a mean landmark error of 23 to 28 mm; with the check the error
+was 2.6 to 6.4 mm. The other 2 improved from 6.4 and 6.5 mm to 2.7 and 3.9 mm, and the remaining
+34 gave the same result as without the check. On the first 20 of the 32 subjects of the SNSX dataset
+(7 T) the check kept
+every plain result (the two results were at most 5.3 mm apart).
+
+The check costs a second run of the linear stages: on an integrated laptop GPU they took 6.1
+instead of 3.5 seconds, the whole registration 11.8 instead of 8.9 seconds. Use the brain mask of
+the template, not a tight mask of a small region: the masked run needs enough of the image to find
+the affine, and like a `fixed_mask`, a mask that keeps no voxel inside at a coarse level makes the
+run fail. To use a mask in the linear stages always, give it as `fixed_mask` and switch it off
+for the SyN stages ([Mask switches](recipes.md#mask-switches)).
 
 ## Cancelling a run
 

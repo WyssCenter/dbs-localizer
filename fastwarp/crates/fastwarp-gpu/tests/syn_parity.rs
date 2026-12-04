@@ -915,6 +915,7 @@ fn the_capacity_plan_bounds_the_pool_peak_of_two_syn_stages() {
                 linear: Vec::new(),
                 syn,
                 winsorize: None,
+                linear_check: None,
             };
             register_stages(
                 &gpu,

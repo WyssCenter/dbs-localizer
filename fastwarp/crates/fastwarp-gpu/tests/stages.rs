@@ -94,6 +94,7 @@ fn the_linear_capacity_plan_bounds_the_pool_peak_of_a_linear_only_chain() {
         linear: stages.clone(),
         syn: Vec::new(),
         winsorize: None,
+        linear_check: None,
     };
     let Some(gpu) = backend() else { return };
     let out = register_stages(
@@ -147,6 +148,7 @@ fn a_linear_then_syn_chain_peaks_no_higher_than_its_linear_plan_or_the_syn_stage
         linear: stages.clone(),
         syn: vec![small_recipe(&[(2, 1.0, 3), (1, 0.0, 2)], 2)],
         winsorize: None,
+        linear_check: None,
     };
     let Some(gpu) = backend() else { return };
     register_stages(
@@ -209,6 +211,7 @@ fn a_syn_only_plan_from_the_identity_runs_on_the_gpu() {
         linear: Vec::new(),
         syn: vec![small_recipe(&[(2, 1.0, 6), (1, 0.0, 4)], 2)],
         winsorize: None,
+        linear_check: None,
     };
     let Some(gpu) = backend() else { return };
     let out = register_stages(

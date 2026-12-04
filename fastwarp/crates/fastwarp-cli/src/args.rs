@@ -123,6 +123,12 @@ pub struct RegisterArgs {
     /// stage ("moving_mask": false). The linear stages do not use it.
     #[arg(long, value_name = "MASK")]
     pub moving_mask: Option<PathBuf>,
+    /// Fixed-image mask (NIfTI, any grid) that checks the rigid and affine stages, for example
+    /// the brain mask of a template when MOVING reaches far below the brain: the linear stages run
+    /// again sampling only inside it, and that result is used when it places the mask more than
+    /// 10 mm away from the plain one. Not part of ANTs; off by default.
+    #[arg(long, value_name = "MASK")]
+    pub linear_check_mask: Option<PathBuf>,
     /// Also write <PREFIX>_Warped.nii.gz, MOVING on the registration grid.
     #[arg(long)]
     pub write_warped: bool,

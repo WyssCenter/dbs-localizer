@@ -422,6 +422,7 @@ fn build_in(
                 tmp_prefix: &prefix,
                 cancel,
                 scrf: None,
+                linear_check: None,
                 syn: crate::ants_argv::SynSchedule::OURS,
             },
             &fixed,

@@ -109,6 +109,7 @@ def register_syn(
     fixed_mask: Any | None = None,
     moving_mask: Any | None = None,
     engine: str | None = None,
+    linear_check_mask: Any | None = None,
 ) -> dict[str, Any]:
     """Register ``moving`` onto ``fixed`` and write ANTs transform files.
 
@@ -181,6 +182,15 @@ def register_syn(
         the GPU, or the CPU engine with a ``UserWarning`` when there is no usable GPU. By default
         the ``FASTWARP_ENGINE`` environment variable applies, if set, and otherwise ``"gpu"``. See
         :doc:`/guide/cpu`.
+    linear_check_mask : ANTsImage or tuple, optional
+        A mask in the space of the fixed image, on any grid, usually the template's brain mask,
+        that checks the rigid and affine stages (not part of ANTs). The linear stages run as
+        usual, then again from the same start sampling only inside this mask (in place of
+        ``fixed_mask``; a stage that switches ``"fixed_mask"`` off runs without a mask). When the
+        two results place the voxels of the mask more than 10 mm apart on average, the masked
+        result is used. Give it when the moving scans reach far below the brain (neck, shoulders):
+        the mutual information of the whole head can then prefer a template that is too small and
+        too high. See :doc:`/guide/normalization`.
 
     Returns
     -------
@@ -193,7 +203,10 @@ def register_syn(
         the other; empty without SyN), the same tuples grouped by SyN stage (``syn_stages``: one
         list per SyN stage), the combined affine
         (``affine_parameters``, ``affine_center``), the start (``initial_parameters``,
-        ``initial_center``), one dict per linear stage (``linear_stages``), whether a SyN stage ran
+        ``initial_center``), one dict per linear stage (``linear_stages``), what the check of
+        ``linear_check_mask`` found (``linear_check``: ``distance_mm`` between the plain and the
+        masked result, and ``used_mask``, whether the masked result was used; ``None`` without
+        that mask), whether a SyN stage ran
         (``deformable``), the paths written (``files``), ``peak_gpu_bytes``,
         ``memory_budget_bytes`` (both ``None`` on the CPU engine), the full ``recipe`` that ran,
         and ``warnings``: one message per
@@ -205,7 +218,8 @@ def register_syn(
     ValueError
         An argument or the recipe is invalid, a mask is not a 3D image or has no voxel inside,
         or a mask is given that no stage would use (a moving mask for a recipe without a SyN
-        stage, or a mask that every stage switches off). Checked before the GPU is opened.
+        stage, a linear-check mask for a recipe without a rigid or affine stage, or a mask that
+        every stage switches off). Checked before the GPU is opened.
     GpuUnavailableError
         No usable GPU. Raised before any work, so the caller can run ANTs instead.
     AdapterNotFoundError
@@ -250,6 +264,7 @@ def register_syn(
         fixed_mask=None if fixed_mask is None else _image_args(fixed_mask),
         moving_mask=None if moving_mask is None else _image_args(moving_mask),
         engine=engine,
+        linear_check_mask=None if linear_check_mask is None else _image_args(linear_check_mask),
     )
     return _warn_skipped(result)
 

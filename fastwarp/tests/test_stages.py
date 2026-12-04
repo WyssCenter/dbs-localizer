@@ -357,3 +357,55 @@ def test_a_mask_no_stage_uses_is_refused_before_any_work(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match=match):
             g.fits_gpu(phantom(), iso_mm=SPACING, recipe=off, **kw)
     assert not list(tmp_path.iterdir())
+
+
+@needs_gpu
+def test_a_linear_check_mask_keeps_the_plain_result_where_both_runs_agree(tmp_path):
+    fixed, moving = phantom(), phantom(SHIFT_MM)
+    centre = [SPACING * (n - 1) / 2 for n in fixed[0].shape]
+    brain = _ball(centre, 30.0)
+    recipe = {
+        "initial": "com",
+        "stages": [
+            {"transform": "rigid", **LINEAR},
+            {"transform": "affine", **LINEAR},
+            {"transform": "syn", **SYN},
+        ],
+    }
+
+    def reg(name, **kw):
+        return g.register_syn(fixed, moving, tmp_path / name, iso_mm=SPACING, recipe=recipe, **kw)
+
+    plain = reg("p_")
+    assert plain["linear_check"] is None
+    checked = reg("c_", linear_check_mask=brain)
+    check = checked["linear_check"]
+    assert set(check) == {"distance_mm", "used_mask"}
+    assert 0.0 < check["distance_mm"] < 10.0
+    assert check["used_mask"] is False
+    assert _digest(tmp_path / "c_") == _digest(tmp_path / "p_")
+    assert checked["affine_parameters"] == plain["affine_parameters"]
+
+
+def test_a_linear_check_mask_no_stage_uses_is_refused_before_any_work(tmp_path, monkeypatch):
+    monkeypatch.setenv("FASTWARP_GPU_ADAPTER", "no such adapter")
+    syn_only = {"stages": [{"transform": "syn", **SYN}]}
+    linear_off = {
+        "stages": [{"transform": "rigid", "fixed_mask": False}, {"transform": "syn", **SYN}]
+    }
+    empty = (np.zeros(phantom()[0].shape), *phantom()[1:])
+    for recipe, mask, match in (
+        (syn_only, phantom(), "needs a rigid or affine stage"),
+        (linear_off, phantom(), "every linear stage of the recipe switches"),
+        (None, empty, "linear-check mask has no voxel inside"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            g.register_syn(
+                phantom(),
+                phantom(),
+                tmp_path / "x_",
+                iso_mm=SPACING,
+                recipe=recipe,
+                linear_check_mask=mask,
+            )
+    assert not list(tmp_path.iterdir())

@@ -303,6 +303,7 @@ it does not exist.
 ```bash
 fastwarp register FIXED MOVING -o PREFIX [--channel FIXED MOVING]... [--iso-mm MM]
                   [--recipe FILE] [--mask MASK] [--moving-mask MASK]
+                  [--linear-check-mask MASK]
                   [--outputs composite|split|both] [--write-warped] [--engine ENGINE]
                   [--adapter NAME] [--json]
 ```
@@ -359,6 +360,14 @@ names. This is {func}`fastwarp.register_syn`; see [Normalization](guide/normaliz
   cavity. The linear stages do not use it, and a recipe without a SyN stage, or one that switches
   it off in every SyN stage, refuses it (exit status 2). This is
   `register_syn(moving_mask=...)`.
+- `--linear-check-mask MASK`: a fixed-image mask (NIfTI, any grid), usually the template's brain
+  mask, that checks the rigid and affine stages: they run again sampling only inside it, and that
+  result is used when it places the mask more than 10 mm away from the plain one, for example
+  when MOVING reaches far below the brain (see
+  [Scans that reach below the brain](guide/normalization.md#scans-that-reach-below-the-brain)).
+  Not part of ANTs. A recipe without a linear stage, or one that switches the fixed mask off in
+  every linear stage, refuses it (exit status 2). With `--json`, `linear_check` reports what the
+  check found. This is `register_syn(linear_check_mask=...)`.
 - `--write-warped`: also writes `<PREFIX>_Warped.nii.gz`, MOVING on the registration grid.
 - `--engine ENGINE`: `gpu`, `cpu` or `auto`; the default is `FASTWARP_ENGINE`, else `gpu`.
   `cpu` runs the [CPU engine](guide/cpu.md): much slower than the GPU, with results that agree
