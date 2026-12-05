@@ -1149,6 +1149,50 @@ fn a_new_normalization_remaps_the_reconstruction_through_the_reapplied_refinemen
     assert!(crate::reco_remap::stale_state_warning(&c.sub, &after, "vat").is_none());
 }
 
+fn stamp_stale(c: &Case, field: &str) -> Value {
+    let t_head = [1.0, -1.0, -2.0];
+    write_reco(c, None, side_value(&lead_geometry(t_head)));
+    shift_record(c, t_head);
+    save(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let mut reco = read_reco_file(c);
+    reco["meta"]["normalization_refinement"][field] = json!("0");
+    std::fs::write(
+        c.sub.reconstruction_json(),
+        serde_json::to_string_pretty(&reco).unwrap() + "\n",
+    )
+    .unwrap();
+    reco
+}
+
+#[test]
+fn a_stamp_with_another_forward_composite_is_stale_and_not_moved() {
+    let c = case("remap_stale_fwd");
+    let reco = stamp_stale(&c, "forward_sha256");
+    assert!(crate::reco_remap::stale_state_warning(&c.sub, &reco, "vat").is_some());
+    let report = revert(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    assert_eq!(report.reconstruction, Some("invalidated"));
+    assert_eq!(read_reco_file(&c), reco);
+}
+
+#[test]
+fn a_failed_remap_after_normalize_invalidates_reconstruct() {
+    let c = case("remap_reapply_stale");
+    let reco = stamp_stale(&c, "record_sha256");
+    approve_locks(&c);
+    let (out, _) = normalize_again(&c, &rotation(-6.0, [3.0, -1.0, 0.5]), None);
+    let out = out.unwrap();
+    let tpl = c.root.join("tpl").join("t1.nii.gz");
+    let inv_path = derivatives::norm_inverse(&c.sub, SPACE);
+    let mut lines = Vec::new();
+    out.remap_after_normalize(&c.sub, &c.opts, &tpl, &inv_path, &mut collect(&mut lines));
+    assert!(lines.iter().any(|l| l == "dbsloc: warning: normalize: the reconstruction could not be remapped (the reconstruction was not made with the normalization in use before the change); run reconstruct again"), "{lines:?}");
+    assert_eq!(read_reco_file(&c), reco);
+    assert_eq!(
+        approval(&c.sub.locks_dir().join("reconstruct.json")),
+        Some(false)
+    );
+}
+
 #[test]
 fn a_template_reconstruction_from_another_normalization_is_not_moved() {
     let c = case("remap_stale");

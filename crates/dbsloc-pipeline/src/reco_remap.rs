@@ -97,14 +97,7 @@ pub(crate) fn capture(sub: &Subject, forward: &Path) -> Result<Option<RemapBefor
         .map_err(|e| format!("cannot read {}: {e}", forward.display()))?;
     let paths = correction_input_paths(sub);
     let mut memo = HashMemo::default();
-    let reconstruct_current = reco["meta"]["reconstruct"]
-        .get("inputs")
-        .is_some_and(|fp| inputs_match(fp, &paths, &mut memo));
-    let reviews_current: Vec<&'static str> = SIDE_KEYS
-        .iter()
-        .copied()
-        .filter(|k| review_current(&reco, k, &paths, &mut memo))
-        .collect();
+    let (reconstruct_current, reviews_current) = current_inputs(&reco, &paths, &mut memo);
     let inputs_current = reconstruct_current || !reviews_current.is_empty();
     if template_path && !(inputs_current && state_matches(sub, &reco, inputs_current)) {
         return Err(
@@ -163,16 +156,34 @@ fn state_matches(sub: &Subject, reco: &Value, inputs_current: bool) -> bool {
         .filter(|v| !v.is_null());
     match (recorded, current_state(sub)) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.get("record_sha256") == b.get("record_sha256"),
+        (Some(a), Some(b)) => ["record_sha256", "forward_sha256"]
+            .iter()
+            .all(|k| a.get(*k) == b.get(*k)),
         (None, Some(_)) => inputs_current,
         (Some(_), None) => false,
     }
 }
 
-fn reconstruct_inputs_current(sub: &Subject, reco: &Value) -> bool {
-    reco["meta"]["reconstruct"]
+fn current_inputs(
+    reco: &Value,
+    paths: &[PathBuf],
+    memo: &mut HashMemo,
+) -> (bool, Vec<&'static str>) {
+    let reconstruct_current = reco["meta"]["reconstruct"]
         .get("inputs")
-        .is_some_and(|fp| inputs_match(fp, &correction_input_paths(sub), &mut HashMemo::default()))
+        .is_some_and(|fp| inputs_match(fp, paths, memo));
+    let reviews_current = SIDE_KEYS
+        .iter()
+        .copied()
+        .filter(|k| review_current(reco, k, paths, memo))
+        .collect();
+    (reconstruct_current, reviews_current)
+}
+
+fn any_inputs_current(sub: &Subject, reco: &Value) -> bool {
+    let (reconstruct_current, reviews_current) =
+        current_inputs(reco, &correction_input_paths(sub), &mut HashMemo::default());
+    reconstruct_current || !reviews_current.is_empty()
 }
 
 pub fn stale_state_warning(sub: &Subject, reco: &Value, reader: &str) -> Option<String> {
@@ -180,8 +191,7 @@ pub fn stale_state_warning(sub: &Subject, reco: &Value, reader: &str) -> Option<
         .get("meta")
         .and_then(|m| m.get(META_KEY))
         .is_none_or(Value::is_null);
-    let inputs_current =
-        unstamped && current_state(sub).is_some() && reconstruct_inputs_current(sub, reco);
+    let inputs_current = unstamped && current_state(sub).is_some() && any_inputs_current(sub, reco);
     (!state_matches(sub, reco, inputs_current)).then(|| {
         format!(
             "dbsloc: warning: {reader}: the reconstruction was made with another refinement of the normalization than the subject has now; run reconstruct again"

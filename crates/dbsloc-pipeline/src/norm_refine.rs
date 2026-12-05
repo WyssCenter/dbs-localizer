@@ -1175,6 +1175,10 @@ impl Reapplied {
         log(format!(
             "dbsloc: warning: normalize: the reconstruction could not be remapped ({why}); run reconstruct again"
         ));
+        let inv = invalidate_from(sub, &[Stage::Reconstruct], Stage::Normalize.cli_name());
+        for w in inv.warnings {
+            log(w);
+        }
     }
 
     pub fn record_methods(&self, sub: &Subject, log: &mut dyn FnMut(String)) {
