@@ -271,14 +271,24 @@ pub struct RenderParams {
 }
 
 pub fn rendered_plane(lm: &LeadModel<'_>, s: f64, shift_mm: f64, p: &RenderParams) -> Vec<f64> {
-    let side = (2 * COM_GRID_HALF + 1) as usize;
+    rendered_plane_cells(lm, s, shift_mm, p, COM_GRID_HALF)
+}
+
+fn rendered_plane_cells(
+    lm: &LeadModel<'_>,
+    s: f64,
+    shift_mm: f64,
+    p: &RenderParams,
+    cells: i32,
+) -> Vec<f64> {
+    let side = (2 * cells + 1) as usize;
     let gh = gauss_hermite();
     let mut occ = vec![0.0; side * side];
     let reach = lm.r_out + COM_GRID_STEP_MM;
     for i in 0..side {
         for j in 0..side {
-            let x = (i as i32 - COM_GRID_HALF) as f64 * COM_GRID_STEP_MM;
-            let y = (j as i32 - COM_GRID_HALF) as f64 * COM_GRID_STEP_MM;
+            let x = (i as i32 - cells) as f64 * COM_GRID_STEP_MM;
+            let y = (j as i32 - cells) as f64 * COM_GRID_STEP_MM;
             let r = x.hypot(y);
             if r > reach {
                 continue;
@@ -342,6 +352,83 @@ pub fn predicted_offset(
         image[i.min(side - 1) * side + j.min(side - 1)]
     })
     .unwrap_or([0.0; 2])
+}
+
+fn disk_moment(pts: &[(f64, f64, f64)]) -> Option<[f64; 2]> {
+    use super::axis::{plane_background, BACKGROUND_MM, DISK_MM, MIN_SNR};
+    let ring: Vec<&(f64, f64, f64)> = pts
+        .iter()
+        .filter(|p| (BACKGROUND_MM[0]..=BACKGROUND_MM[1]).contains(&p.0.hypot(p.1)))
+        .collect();
+    let (coef, sd) = plane_background(&ring)?;
+    let mut m0 = 0.0;
+    let mut m1 = [0.0; 2];
+    let mut r2 = 0.0;
+    for p in pts {
+        if p.0.hypot(p.1) > DISK_MM {
+            continue;
+        }
+        let v = p.2 - (coef[0] + coef[1] * p.0 + coef[2] * p.1);
+        m0 += v;
+        m1[0] += v * p.0;
+        m1[1] += v * p.1;
+        r2 += p.0 * p.0 + p.1 * p.1;
+    }
+    let noise_m0 = sd * (r2 / (DISK_MM * DISK_MM)).max(1.0).sqrt();
+    if m0.partial_cmp(&(MIN_SNR * noise_m0)) != Some(std::cmp::Ordering::Greater) {
+        return None;
+    }
+    let offset = [m1[0] / m0, m1[1] / m0];
+    (offset[0].hypot(offset[1]) <= DISK_MM).then_some(offset)
+}
+
+pub fn moment_offset(ct: &Ct<'_>, frame: &LeadFrame, s: f64) -> Option<[f64; 2]> {
+    use super::axis::{BACKGROUND_MM, GRID_STEP_MM};
+    let centre = frame.axis_point(s);
+    let k = ct.slice_coord(centre);
+    let reach = BACKGROUND_MM[1];
+    if !(k >= 0.0 && k <= ct.data.dim().2 as f64 - 1.0)
+        || !ct.holds_square(centre, frame.a0, frame.b0, reach)
+    {
+        return None;
+    }
+    let half = (reach / GRID_STEP_MM).ceil() as i32;
+    let mut pts: Vec<(f64, f64, f64)> = Vec::new();
+    for i in -half..=half {
+        for j in -half..=half {
+            let (x, y) = (i as f64 * GRID_STEP_MM, j as f64 * GRID_STEP_MM);
+            if x.hypot(y) > reach {
+                continue;
+            }
+            let p = add3(centre, add3(scale3(frame.a0, x), scale3(frame.b0, y)));
+            pts.push((x, y, ct.sample(p)));
+        }
+    }
+    disk_moment(&pts)
+}
+
+pub fn predicted_moment(
+    lm: &LeadModel<'_>,
+    s: f64,
+    shift_mm: f64,
+    render: &RenderParams,
+) -> [f64; 2] {
+    let reach = super::axis::BACKGROUND_MM[1];
+    let cells = (reach / COM_GRID_STEP_MM).ceil() as i32;
+    let image = rendered_plane_cells(lm, s, shift_mm, render, cells);
+    let side = (2 * cells + 1) as usize;
+    let mut pts: Vec<(f64, f64, f64)> = Vec::new();
+    for i in 0..side {
+        for j in 0..side {
+            let x = (i as i32 - cells) as f64 * COM_GRID_STEP_MM;
+            let y = (j as i32 - cells) as f64 * COM_GRID_STEP_MM;
+            if x.hypot(y) > reach {
+                continue;
+            }
+            pts.push((x, y, image[i * side + j]));
+        }
+    }
+    disk_moment(&pts).unwrap_or([0.0; 2])
 }
 
 pub fn rotate2(v: [f64; 2], theta_deg: f64) -> [f64; 2] {
@@ -556,5 +643,50 @@ mod tests {
         .unwrap();
         assert!((c[0] - 0.2).abs() < 1e-3 && (c[1] + 0.1).abs() < 1e-3);
         assert!(soft_centroid(&settings, &|_, _| 100.0).is_none());
+    }
+    #[test]
+    fn the_rendered_moment_points_to_the_marker_for_every_arc_width() {
+        let Some(model) = crate::electrode_catalog::by_name("Boston Scientific Vercise Directed")
+        else {
+            panic!("catalogue model missing");
+        };
+        let Some(lm) = LeadModel::new(model) else {
+            panic!("no metal parts");
+        };
+        let Some(marker) = lm.directional_markers().first().copied() else {
+            panic!("no directional marker");
+        };
+        let render = RenderParams {
+            sigma_xy: 0.5,
+            sigma_a: 0.5,
+            b: 30.0,
+            c: 6000.0,
+            hu_max: f64::INFINITY,
+        };
+        let s = lm.s_of(0.5 * (marker.z0_mm + marker.z1_mm), 0.0);
+        let directions: Vec<f64> = super::super::WINDOW_MARKER_ARCS_DEG
+            .iter()
+            .map(|&width| {
+                let parts: Vec<_> = lm
+                    .parts
+                    .iter()
+                    .map(|p| super::super::with_marker_arc(p, width))
+                    .collect();
+                let variant = LeadModel {
+                    parts: &parts,
+                    ..lm
+                };
+                let m = predicted_moment(&variant, s, 0.0, &render);
+                assert!(m[0].hypot(m[1]) > 0.02, "width {width}: {m:?}");
+                m[1].atan2(m[0]).to_degrees()
+            })
+            .collect();
+        assert!(directions[0].abs() < 2.0, "{directions:?}");
+        for d in &directions {
+            assert!(
+                super::super::geom::wrap180(d - directions[0]).abs() < 1.0,
+                "{directions:?}"
+            );
+        }
     }
 }

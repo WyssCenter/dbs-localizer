@@ -91,7 +91,7 @@ pub fn plane_moment(ct: &Ct<'_>, frame: &LeadFrame, s: f64) -> Option<PlaneMomen
     last
 }
 
-fn plane_background(ring: &[&(f64, f64, f64)]) -> Option<([f64; 3], f64)> {
+pub(crate) fn plane_background(ring: &[&(f64, f64, f64)]) -> Option<([f64; 3], f64)> {
     let mut keep: Vec<bool> = vec![true; ring.len()];
     let mut out = None;
     for _ in 0..2 {
