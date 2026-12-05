@@ -105,3 +105,33 @@ fn lock_for_a_missing_subject_exits_2() {
     assert_eq!(out.code, 2);
     assert!(out.stderr.starts_with("dbsloc:"), "{}", out.stderr);
 }
+
+#[test]
+fn approving_refine_approves_the_normalization_too() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let root = dataset(dir.path(), "2");
+    let sub = root.join("derivatives/leaddbs/sub-2");
+    let log = sub.join("normalization/log/sub-2_desc-normmethod.json");
+    std::fs::create_dir_all(log.parent().unwrap_or(&sub)).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(&log, r#"{"method": "ants_syn", "approval": 0}"#)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let locks = sub.join("locks");
+    std::fs::create_dir_all(&locks).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(
+        locks.join("normalize.json"),
+        r#"{"approval": false, "method": "ants_syn", "invalidated_by": "coreg", "invalidated_at": 1.0}"#,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let out = run_args(&["lock", "approve", &s(&root), "2", "refine", "--no-index"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.json()["stage"], "refine");
+    let read = |p: &std::path::Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap_or_default()).unwrap_or_default()
+    };
+    assert_eq!(read(&locks.join("refine.json"))["approval"], true);
+    let norm = read(&locks.join("normalize.json"));
+    assert_eq!(norm["approval"], true);
+    assert_eq!(norm["method"], "ants_syn");
+    assert!(norm.get("invalidated_by").is_none());
+    assert_eq!(read(&log)["approval"], 1);
+}

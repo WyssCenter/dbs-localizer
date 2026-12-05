@@ -13,6 +13,8 @@ conventions.
 | `coregistration/transformations/` | the transforms between post-op scan and anchor |
 | `normalization/anat/` | scans warped to the template (`…_space-MNI152NLin2009bAsym_desc-preproc_…nii.gz`) |
 | `normalization/transformations/` | the warps between subject and template space (`…_from-anchorNative_to-MNI152NLin2009bAsym_mode-image_xfm.h5` and the reverse) |
+| `normalization/transformations/` (`…_desc-automatic_…`) | while a refinement of the normalization is applied: the automatic warps, kept so that `dbsloc norm refine --revert` can restore them; the plain names then hold the refined warps |
+| `warpdrive/` | `sub-<id>_desc-refinement.json`, the refinement record of Refine normalization: the corrections (landmark pairs in template millimetres, radius, kind), the stiffness, the state (`applied`, `reverted`, `reapply_failed`) and, while applied, the solver, Jacobian and inverse-residual report with timings. The normalization method log adds a `refinement` block |
 | `brainshift/anat/` | with the brain-shift correction on: the box images (anchor, post-op image before and after the correction) and the subcortical masks used |
 | `brainshift/transformations/` | the brain-shift transform with Lead-DBS's names: `…_from-anchorNative_to-anchorNativeBSC_desc-instore.mat` (ITK), `…_desc-converted.mat` (4 × 4 matrix) and `…_desc-scrf.mat`, which exists only while the correction is switched on |
 | `coregistration/anat/`, `normalization/anat/` (`…_rec-brainshift_…`) | post-op scans with the brain-shift correction applied |

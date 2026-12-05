@@ -914,9 +914,48 @@ fn a_virtual_gpu_is_not_named_as_hardware() {
 }
 
 #[test]
+fn the_refinement_paragraph_counts_included_corrections_radii_and_snaps() {
+    let rec = json!({
+        "frame": "template",
+        "stiffness": 0.1,
+        "corrections": [
+            {"name": "a", "radius_mm": 10.0, "include": true, "target": [[0, 0, 0], [1, 0, 0]], "snap": null},
+            {"name": "b", "radius_mm": 20.0, "target": [[0, 0, 0]], "snap": {"mode": "last"}},
+            {"name": "c", "radius_mm": 40.0, "include": false, "target": [[0, 0, 0]]}
+        ]
+    });
+    let (text, refs) = refinement(&rec, RefineEvent::Saved).unwrap();
+    assert_eq!(
+        text,
+        "The normalization was refined manually in template space with 2 corrections (3 landmark pairs; Gaussian radial basis functions with per-correction radii of 10–20 mm and stiffness 0.1), following the WarpDrive method (Oxenford et al. 2024) with the analytic regularisation of Shusharina and Sharp (2012); 1 correction was adjusted by a local SyN registration (Avants et al. 2008)."
+    );
+    assert_eq!(
+        refs,
+        vec![REF_OXENFORD_2024, REF_SHUSHARINA_SHARP_2012, REF_AVANTS]
+    );
+    let one = json!({"stiffness": 0, "corrections": [{"radius_mm": 15, "target": [[0, 0, 0]]}]});
+    let (text, refs) = refinement(&one, RefineEvent::Reapplied).unwrap();
+    assert!(text.contains("with 1 correction (1 landmark pair; Gaussian radial basis functions with per-correction radii of 15 mm and stiffness 0)"), "{text}");
+    assert!(
+        text.ends_with(
+            " The same corrections were applied again to a new automatic normalization."
+        ),
+        "{text}"
+    );
+    assert_eq!(refs.len(), 2);
+    let (text, refs) = refinement(&json!({}), RefineEvent::Reverted).unwrap();
+    assert_eq!(
+        text,
+        "The manual refinement of the normalization was removed."
+    );
+    assert!(refs.is_empty());
+    assert!(refinement(&json!({}), RefineEvent::Saved).is_none());
+}
+
+#[test]
 fn every_citation_is_the_text_of_its_spec_reference_line() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs");
-    let pairs: [(&str, &[&str]); 15] = [
+    let pairs: [(&str, &[&str]); 17] = [
         (REF_N4, &["02_preprocessing.md"]),
         (REF_AVANTS_2011, &["03_coregistration.md"]),
         (REF_AVANTS, &["04_normalization.md"]),
@@ -935,6 +974,8 @@ fn every_citation_is_the_text_of_its_spec_reference_line() {
         (REF_DEMBEK_2017, &["07_vat.md"]),
         (REF_BANIASADI, &["07_vat.md"]),
         (REF_BUTENKO, &["07_vat.md"]),
+        (REF_OXENFORD_2024, &["19_refine_normalization.md"]),
+        (REF_SHUSHARINA_SHARP_2012, &["19_refine_normalization.md"]),
     ];
     for (reference, files) in pairs {
         for file in files {

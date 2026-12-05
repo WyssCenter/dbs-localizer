@@ -812,6 +812,7 @@ fn resolve_inputs(sub: &Subject, opts: &RunOptions) -> PipelineResult<Option<Inp
     let inverse = crate::stage_impl::normalized_inverse_composite(sub, Some(&template))
         .filter(|p| p.is_file())
         .ok_or_else(no_norm)?;
+    let inverse = crate::norm_refine::automatic_composites(sub).map_or(inverse, |(_, i)| i);
     let forward = sub.norm.transform_forward.clone().filter(|p| p.is_file());
     Ok(Some(Inputs {
         postop,

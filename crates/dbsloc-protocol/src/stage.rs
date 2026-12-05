@@ -20,19 +20,21 @@ pub enum Stage {
     Coregister,
     Normalize,
     Brainshift,
+    Refine,
     Reconstruct,
     Orientation,
     Vat,
     Visualize,
 }
 
-const ALL: [Stage; 10] = [
+const ALL: [Stage; 11] = [
     Stage::Bids,
     Stage::Preprocess,
     Stage::Precoreg,
     Stage::Coregister,
     Stage::Normalize,
     Stage::Brainshift,
+    Stage::Refine,
     Stage::Reconstruct,
     Stage::Orientation,
     Stage::Vat,
@@ -66,6 +68,7 @@ impl Stage {
             Stage::Coregister => "coregister",
             Stage::Normalize => "normalize",
             Stage::Brainshift => "brainshift",
+            Stage::Refine => "refine",
             Stage::Reconstruct => "reconstruct",
             Stage::Orientation => "orientation",
             Stage::Vat => "vat",
@@ -85,8 +88,9 @@ impl Stage {
             Stage::Preprocess => &[Stage::Precoreg, Stage::Coregister, Stage::Normalize],
             Stage::Precoreg => &[Stage::Coregister, Stage::Normalize],
             Stage::Coregister => &[Stage::Normalize, Stage::Brainshift, Stage::Reconstruct],
-            Stage::Normalize => &[Stage::Brainshift, Stage::Reconstruct],
+            Stage::Normalize => &[Stage::Brainshift, Stage::Refine, Stage::Reconstruct],
             Stage::Brainshift => &[Stage::Reconstruct],
+            Stage::Refine => &[Stage::Vat, Stage::Visualize],
             Stage::Reconstruct => &[Stage::Orientation, Stage::Vat, Stage::Visualize],
             Stage::Orientation => &[Stage::Vat, Stage::Visualize],
             Stage::Vat => &[Stage::Visualize],
@@ -137,6 +141,22 @@ mod tests {
             vec![
                 Stage::Normalize,
                 Stage::Brainshift,
+                Stage::Refine,
+                Stage::Reconstruct,
+                Stage::Orientation,
+                Stage::Vat,
+                Stage::Visualize
+            ]
+        );
+        assert_eq!(
+            Stage::Refine.invalidated_dependents(),
+            vec![Stage::Vat, Stage::Visualize]
+        );
+        assert_eq!(
+            Stage::Normalize.invalidated_dependents(),
+            vec![
+                Stage::Brainshift,
+                Stage::Refine,
                 Stage::Reconstruct,
                 Stage::Orientation,
                 Stage::Vat,

@@ -353,6 +353,10 @@ fn log_mode(log: &str) -> (bool, bool) {
     }
 }
 
+fn refine_requested(stages_arg: Option<&str>, planned: &[String]) -> bool {
+    stages_arg.is_some_and(|s| !s.trim().is_empty()) && planned.iter().any(|s| s == "refine")
+}
+
 fn brainshift_requested(flag: bool, stages_arg: Option<&str>, planned: &[String]) -> bool {
     flag || (stages_arg.is_some_and(|s| !s.trim().is_empty())
         && planned.iter().any(|s| s == "brainshift"))
@@ -369,6 +373,7 @@ pub fn run(args: &RunArgs, ants: &AntsParsed) -> CmdResult {
     let stages: Vec<Stage> = planned.iter().filter_map(|s| Stage::parse(s)).collect();
     let mut opts = build_options(args, ants, stages, "")?;
     opts.brainshift = brainshift_requested(args.brainshift, args.stages.as_deref(), &planned);
+    opts.refine_normalization = refine_requested(args.stages.as_deref(), &planned);
     let subjects = batch::subject_ids(args, &opts)?;
     opts.subject = subjects.first().cloned().unwrap_or_default();
     let cancel = interrupt_flag();
@@ -458,6 +463,18 @@ mod tests {
             .any(|s| matches!(s.as_str(), "coreg" | "precoreg" | "vat")));
         assert!(p.contains(&"normalize".to_owned()));
         assert!(p.contains(&"brainshift".to_owned()));
+    }
+
+    #[test]
+    fn refine_is_on_only_when_named_in_stages() {
+        let all = planned_stages(None, &none).unwrap_or_default();
+        assert!(all.contains(&"refine".to_owned()));
+        assert!(!refine_requested(None, &all));
+        assert!(!refine_requested(Some(" "), &all));
+        let named = planned_stages(Some("normalize,refine"), &none).unwrap_or_default();
+        assert!(refine_requested(Some("normalize,refine"), &named));
+        let other = planned_stages(Some("normalize"), &none).unwrap_or_default();
+        assert!(!refine_requested(Some("normalize"), &other));
     }
 
     #[test]

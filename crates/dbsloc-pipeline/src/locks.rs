@@ -266,8 +266,13 @@ pub fn default_lock_input_paths(sub: &Subject) -> BTreeMap<String, Vec<PathBuf>>
     let mut coregistered: Vec<PathBuf> = sub.coreg.anat_postop.values().cloned().collect();
     crate::bids::sort_paths(&mut coregistered);
     shift.extend(coregistered);
-    shift.extend(sub.norm.transform_inverse.clone());
-    shift.extend(sub.norm.transform_forward.clone());
+    let (auto_forward, auto_inverse) = crate::norm_refine::automatic_or_plain(sub);
+    shift.extend(auto_inverse);
+    shift.extend(auto_forward);
+    let refine = crate::norm_refine::lock_inputs(sub);
+    if !refine.is_empty() {
+        d.insert("refine".to_owned(), refine);
+    }
     if !shift.is_empty() {
         d.insert("brainshift".to_owned(), dedupe(shift));
     }

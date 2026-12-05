@@ -80,6 +80,7 @@ pub fn run_stage_with_review(
         Stage::Brainshift => {
             crate::brainshift::run_brainshift(&sub, opts, review, cancel, log_lines)?
         }
+        Stage::Refine => return Ok(crate::norm_refine::stage_outcome(opts)),
         Stage::Reconstruct => stage_impl::run_reconstruct(&sub, opts, cancel, log_lines)?,
         Stage::Orientation => {
             crate::orientation_stage::run_orientation(&sub, opts, cancel, log_lines)?
@@ -289,6 +290,7 @@ mod tests {
                 "coreg",
                 "normalize",
                 "brainshift",
+                "refine",
                 "reconstruct",
                 "orientation",
                 "vat",

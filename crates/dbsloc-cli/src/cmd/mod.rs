@@ -15,6 +15,7 @@ pub mod import;
 pub mod leaddbs;
 pub mod lock;
 pub mod methods;
+pub mod norm;
 pub mod reco;
 pub mod report;
 pub mod run;

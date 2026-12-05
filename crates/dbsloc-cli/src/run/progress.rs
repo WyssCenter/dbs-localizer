@@ -27,6 +27,7 @@ pub fn label_for_stage(stage: &str) -> String {
         "coreg" => "Coregistration (post-op CT or MR \u{2192} anchor)",
         "normalize" => "Normalization (anchor \u{2192} template)",
         "brainshift" => "Brain shift",
+        "refine" => "Refine normalization",
         "reconstruct" => "Reconstruction",
         "orientation" => "Orientation",
         "vat" => "VAT (volume of activation)",

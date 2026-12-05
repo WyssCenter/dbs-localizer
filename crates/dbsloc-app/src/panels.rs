@@ -1991,7 +1991,7 @@ pub(crate) fn stage_options(
             );
             atlases_dir_row(ui, state);
         }
-        Stage::Bids | Stage::Precoreg | Stage::Brainshift => {}
+        Stage::Bids | Stage::Precoreg | Stage::Brainshift | Stage::Refine => {}
     }
     browse
 }

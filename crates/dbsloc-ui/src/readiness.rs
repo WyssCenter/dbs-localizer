@@ -215,7 +215,7 @@ impl PipelineReadiness {
             Stage::Orientation => self.has_orientation_json,
             Stage::Vat => !self.stimulation_computed.is_empty(),
             Stage::Visualize => self.has_scene_manifest,
-            Stage::Bids | Stage::Precoreg | Stage::Brainshift => false,
+            Stage::Bids | Stage::Precoreg | Stage::Brainshift | Stage::Refine => false,
         }
     }
 }

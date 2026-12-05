@@ -25,9 +25,10 @@ later steps (`--stages`), or approve the step with `dbsloc lock approve`.
 | --- | --- |
 | `preprocess` | `precoreg`, `coreg`, `normalize` and everything after them |
 | `precoreg` | `coreg`, `normalize` and everything after them |
-| `coreg` | `normalize`, `brainshift`, `reconstruct` and everything after them |
-| `normalize` | `brainshift`, `reconstruct` and everything after them |
+| `coreg` | `normalize`, `brainshift`, `refine`, `reconstruct` and everything after them |
+| `normalize` | `brainshift`, `refine`, `reconstruct` and everything after them |
 | `brainshift` | `reconstruct` and everything after it |
+| `refine` (apply, revert) | `vat`, `visualize`, and `reconstruct` (an existing reconstruction is not yet moved with the correction) |
 | `reconstruct` | `orientation`, `vat`, `visualize` |
 | `orientation` | `vat`, `visualize` |
 | `vat` | `visualize` |

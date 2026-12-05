@@ -3,11 +3,12 @@
 The pipeline runs its steps in a fixed order. On the command line they have these names (for
 `dbsloc run --stages` and `dbsloc lock`):
 
-`bids`, `preprocess`, `precoreg`, `coreg`, `normalize`, `brainshift`, `reconstruct`,
+`bids`, `preprocess`, `precoreg`, `coreg`, `normalize`, `brainshift`, `refine`, `reconstruct`,
 `orientation`, `vat`, `visualize`
 
 `bids` finds the subject's scans in the dataset. `brainshift` (brain-shift correction) is off by
-default ([Brain-shift correction](#brain-shift-correction)). Each step uses the results of the steps before it; when a step is
+default ([Brain-shift correction](#brain-shift-correction)), and `refine` (Refine normalization) is skipped by a
+run ([Refine normalization](#refine-normalization)). Each step uses the results of the steps before it; when a step is
 computed again, the approvals of the steps after it are withdrawn ([Running steps
 again](rerun.md)). The registration steps run on the graphics card or with the bundled ANTs
 programs on the processor ([Engine](pipeline.md#engine)); `--preprocess-backend`,
@@ -122,6 +123,27 @@ still applies, and a run with the step off says so in a note; reject the correct
 or delete that file to stop using it. Selecting this step in the
 application and its review window come in a later version.
 Specification: [`specs/18_brainshift.md`](../../specs/18_brainshift.md).
+
+## Refine normalization
+
+`refine` corrects the automatic normalization by hand where it misses the deep brain structures,
+as Lead-DBS's *WarpDrive* does (Oxenford et al. 2024). Each correction is a set of landmark pairs:
+a point of the template and the point where it should land, with a radius of influence. The
+landmarks are turned into a smooth displacement field (Gaussian radial basis functions) that is
+added to the normalization as one more transform; the automatic warp is kept, so the correction
+can be taken back.
+
+The editor that draws the corrections comes in a later version. For now the step applies a
+saved refinement record, `warpdrive/sub-<id>_desc-refinement.json`, with
+`dbsloc norm refine my-study 01`; `--revert` goes back to the automatic normalization and keeps
+the record. A run skips the step (`skip:refine: off`, or, when `--stages` names it, a note that it
+needs the application). Applying a refinement writes the corrected warps under the normal names,
+keeps the automatic ones as `…_desc-automatic_…`, warps the normalized scans again and writes the
+approval of `refine` as not approved; `dbsloc lock approve my-study 01 refine` approves it and the
+normalization, as Lead-DBS's *Approve Normalization* does. It warns when the correction folds the image. A reconstruction that already
+exists is not moved with the correction yet: the step says so and `reconstruct` must run again.
+When the normalization is computed again, the saved landmarks are applied again to the new warp.
+Specification: [`specs/19_refine_normalization.md`](../../specs/19_refine_normalization.md).
 
 ## Reconstruction
 

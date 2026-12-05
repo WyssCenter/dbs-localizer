@@ -36,6 +36,8 @@ pub const REF_BANIASADI: &str = "Baniasadi M, Proverbio D, Gonçalves J, Hertel 
 pub const REF_BUTENKO: &str = "Butenko K, Bahls C, Schröder M, Köhling R, van Rienen U (2020) OSS-DBS: Open-source simulation platform for deep brain stimulation with a comprehensive automated modeling. PLoS Comput Biol 16(7):e1008023. doi:10.1371/journal.pcbi.1008023.";
 
 const ENGINE_ANTS: &str = "the Advanced Normalization Tools (ANTs) programs";
+pub const REF_OXENFORD_2024: &str = "Oxenford S, Ríos AS, Hollunder B, et al. (2024) WarpDrive: Improving spatial normalization using manual refinements. Med Image Anal 92:103041. doi:10.1016/j.media.2023.103041.";
+pub const REF_SHUSHARINA_SHARP_2012: &str = "Shusharina N, Sharp G (2012) Analytic regularization of landmark-based image registration (Gaussian radial basis functions). Phys Med Biol.";
 pub const REF_HUNSCHE_2024: &str = "Hunsche S, Fedders D, Hellerbach A, Eichner M, et al. (2024) General algorithm applicability in determining DBS lead orientation: adapting 2D and 3D X-ray techniques for SenSight leads. Stereotact Funct Neurosurg 102(2):120–126. doi:10.1159/000535716.";
 const ORIENTATION_METHOD: &str = "diode_marker_v1";
 const ORIENTATION_MODEL_METHODS: [&str; 3] = ["roll_fusion_v1", "roll_fusion_v2", "roll_model_v1"];
@@ -1279,6 +1281,7 @@ fn stage_paragraph(
         Stage::Coregister => coregister(&read_json(&derivatives::coreg_method_log(sub)), anchor),
         Stage::Normalize => normalize(&read_json(&derivatives::norm_method_log(sub)), anchor),
         Stage::Brainshift => brainshift(&read_json(&derivatives::brainshift_method_log(sub))),
+        Stage::Refine => None,
         Stage::Reconstruct => reconstruct(
             &read_json(&derivatives::reconstruction_json(sub)),
             opts.el_model.as_deref(),
@@ -1300,6 +1303,87 @@ pub fn record_stage(
     let entry = format_entry(
         &version::utc_now_rfc3339(),
         stage.cli_name(),
+        &version::version_string(),
+        &paragraph,
+        &references,
+    );
+    append_entry(&derivatives::methods_log(sub), &entry)?;
+    Ok(true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefineEvent {
+    Saved,
+    Reapplied,
+    Reverted,
+}
+
+pub fn refinement(record: &Value, event: RefineEvent) -> Option<Paragraph> {
+    if event == RefineEvent::Reverted {
+        return Some((
+            "The manual refinement of the normalization was removed.".to_owned(),
+            Vec::new(),
+        ));
+    }
+    let corrections: Vec<&Value> = record["corrections"]
+        .as_array()?
+        .iter()
+        .filter(|c| c["include"].as_bool().unwrap_or(true))
+        .collect();
+    let pairs: usize = corrections
+        .iter()
+        .map(|c| c["target"].as_array().map_or(0, Vec::len))
+        .sum();
+    let radii: Vec<f64> = corrections
+        .iter()
+        .filter_map(|c| positive(&c["radius_mm"]))
+        .collect();
+    let lo = radii.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = radii.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let radius_text = if radii.is_empty() {
+        "no radii".to_owned()
+    } else if (hi - lo).abs() < 1e-9 {
+        format!("per-correction radii of {} mm", fmt_decimal(lo))
+    } else {
+        format!(
+            "per-correction radii of {}–{} mm",
+            fmt_decimal(lo),
+            fmt_decimal(hi)
+        )
+    };
+    let stiffness = record["stiffness"].as_f64().unwrap_or(0.0);
+    let frame = text(&record["frame"]).unwrap_or("template");
+    let n = corrections.len();
+    let snapped = corrections.iter().filter(|c| !c["snap"].is_null()).count();
+    let mut paragraph = format!(
+        "The normalization was refined manually in {frame} space with {n} correction{} ({pairs} landmark pair{}; Gaussian radial basis functions with {radius_text} and stiffness {}), following the WarpDrive method (Oxenford et al. 2024) with the analytic regularisation of Shusharina and Sharp (2012)",
+        if n == 1 { "" } else { "s" },
+        if pairs == 1 { "" } else { "s" },
+        fmt_decimal(stiffness)
+    );
+    let mut refs = vec![REF_OXENFORD_2024, REF_SHUSHARINA_SHARP_2012];
+    if snapped > 0 {
+        paragraph.push_str(&format!(
+            "; {snapped} correction{} adjusted by a local SyN registration (Avants et al. 2008)",
+            if snapped == 1 { " was" } else { "s were" }
+        ));
+        refs.push(REF_AVANTS);
+    }
+    paragraph.push('.');
+    if event == RefineEvent::Reapplied {
+        paragraph
+            .push_str(" The same corrections were applied again to a new automatic normalization.");
+    }
+    Some((paragraph, refs))
+}
+
+pub fn record_refinement(sub: &Subject, record: &Value, event: RefineEvent) -> io::Result<bool> {
+    let Some((paragraph, references)) = refinement(record, event) else {
+        return Ok(false);
+    };
+    let entry = format_entry(
+        &version::utc_now_rfc3339(),
+        "refine",
         &version::version_string(),
         &paragraph,
         &references,
