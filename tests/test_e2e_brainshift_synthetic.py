@@ -18,8 +18,8 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 import pytest
-from scipy.io import savemat
 from dbsloc_bin import dbsloc_or_skip
+from scipy.io import savemat
 from synthetic_head import EL_MODEL, _world, write_synthetic_dataset
 
 from dbsloc.bundled_bin import which_ants_binary
@@ -137,7 +137,11 @@ def test_brainshift_correction_on_the_synthetic_head(tmp_path: Path) -> None:
         assert np.isfinite(data).all(), hits[0]
         assert data.any(), hits[0]
     assert next(sub.glob("coregistration/anat/*_rec-brainshift_desc-preproc_CT.nii.gz"))
-    assert next(sub.glob(f"normalization/anat/*_space-{_SPACE}_rec-brainshift_desc-preproc_CT.nii.gz"))
+    assert next(
+        sub.glob(
+            f"normalization/anat/*_space-{_SPACE}_rec-brainshift_desc-preproc_CT.nii.gz"
+        )
+    )
     assert not list(anat.glob(".partial-*"))
     assert not list(bs.glob(".partial-work-*"))
 
@@ -150,7 +154,13 @@ def test_brainshift_correction_on_the_synthetic_head(tmp_path: Path) -> None:
     assert rec["postop_modality"] == "CT"
     assert rec["template_space"] == _SPACE
     assert rec["approval"] == 0
-    for key in ("box", "schedule", "reg_backend", "shift_mm", "matrix_native_to_scrf_4x4"):
+    for key in (
+        "box",
+        "schedule",
+        "reg_backend",
+        "shift_mm",
+        "matrix_native_to_scrf_4x4",
+    ):
         assert key in rec, key
     m = np.asarray(rec["matrix_native_to_scrf_4x4"], dtype=np.float64)
     assert m.shape == (4, 4)
@@ -190,7 +200,9 @@ def test_brainshift_correction_on_the_synthetic_head(tmp_path: Path) -> None:
         a = np.asarray(native["coords_mm"], dtype=np.float64)
         b = np.asarray(moved["scrf"][side]["coords_mm"], dtype=np.float64)
         assert np.allclose(b - a, [2.0, 0.0, 0.0], atol=1e-3), (side, b - a)
-        d = np.linalg.norm(np.asarray(moved["mni"][side]["coords_mm"]) - first_mni[side], axis=1)
+        d = np.linalg.norm(
+            np.asarray(moved["mni"][side]["coords_mm"]) - first_mni[side], axis=1
+        )
         assert 1.2 < d.mean() < 3.0, (side, d)
 
     names["scrf"].unlink()
