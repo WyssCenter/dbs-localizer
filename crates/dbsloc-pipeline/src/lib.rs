@@ -47,6 +47,7 @@ pub mod manual_correction;
 pub mod md5;
 pub mod methods_text;
 pub mod nifti_io;
+pub mod norm_export;
 pub mod norm_grid;
 pub(crate) mod norm_native;
 pub mod norm_refine;

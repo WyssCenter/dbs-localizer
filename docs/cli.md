@@ -16,6 +16,7 @@ dbsloc --version                 # the version, and the git hash when the build 
 | `dbsloc subject show` | show the scans found for one subject |
 | `dbsloc run` | run the pipeline for one or more subjects |
 | `dbsloc norm refine` | apply or take back a saved refinement of the normalization |
+| `dbsloc norm export-leaddbs` | write the normalization and its refinement in the files Lead-DBS reads |
 | `dbsloc reco show` / `correct` | show or correct the reconstructed leads |
 | `dbsloc methods` | print the subject's methods text for a paper; `--last` shows each step once, as it was last run |
 | `dbsloc stim` | stimulation settings |
@@ -121,7 +122,16 @@ Run the pipeline ([above](#running-the-pipeline)).
   landmark pairs, solver, smallest Jacobian, folded voxels, inverse residual) and warnings to standard
   error and a JSON report to standard output; exit `0` done, `1` failed (`dbsloc: error: refine:
   E_REFINE_…`), `2` wrong options, `130` stopped
-  ([Refine normalization](guide/steps.md#refine-normalization)).
+  ([Refine normalization](guide/steps.md#refine-normalization)). Without a record it imports a
+  Lead-DBS *WarpDrive* session from `warpdrive/source.json` and `target.json` first.
+- `export-leaddbs`: `dbsloc norm export-leaddbs <dataset_root> <subject> [--output-dir DIR]`
+  writes the normalization (refined when a refinement is applied) as Lead-DBS's dense warp pair
+  `normalization/transformations/sub-<id>_from-anchorNative_to-<space>_desc-ants.nii.gz` and its
+  reverse, with the refinement's landmarks as `warpdrive/source.json`, `target.json` and
+  `info.json`, and sets the normalization log's `method` to `ANTs (Avants 2008)` (this program's
+  own method kept as `dbsloc_method`). It prints a JSON report (files, how well the two warps
+  invert each other) and notes to standard error; exit `0` done, `1` failed, `2` wrong options.
+  It never replaces warp files it did not write, such as Lead-DBS's own normalization.
 
 ### `dbsloc reco`
 

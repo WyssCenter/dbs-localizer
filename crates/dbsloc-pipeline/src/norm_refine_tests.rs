@@ -1239,3 +1239,501 @@ fn the_normalize_review_note_names_the_corrections_and_the_date() {
     revert(&c.sub, &c.opts, &mut |_| {}).unwrap();
     assert!(review_note(&mlog).is_none());
 }
+
+fn anchor_grid() -> Grid {
+    Grid::new(
+        [13, 14, 12],
+        [2.5, 2.25, 2.375],
+        [-14.0, -15.5, -13.0],
+        IDENTITY3,
+    )
+    .unwrap()
+}
+
+fn export_case(tag: &str) -> Case {
+    let mut c = case(tag);
+    ramp(
+        &anchor_grid(),
+        &c.root
+            .join("rawdata/sub-1/ses-preop/anat/sub-1_ses-preop_T1w.nii.gz"),
+    );
+    c.opts.normalization_template = Some(c.root.join("tpl").join("t1.nii.gz"));
+    c
+}
+
+fn interior_points() -> Vec<[f64; 3]> {
+    let mut out = Vec::new();
+    for a in [-9.3, -2.7, 4.1, 8.6] {
+        for b in [-8.1, 0.9, 6.3] {
+            for z in [-7.7, 1.3, 7.9] {
+                out.push([a, b, z]);
+            }
+        }
+    }
+    out
+}
+
+fn markup_file(path: &Path, points: &[(&str, &str, bool, [f64; 3])]) {
+    let control: Vec<Value> = points
+        .iter()
+        .map(|(label, desc, sel, ras)| {
+            json!({
+                "label": label,
+                "description": desc,
+                "selected": sel,
+                "position": fastwarp_reg::ras_to_lps(*ras),
+            })
+        })
+        .collect();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        json!({"markups": [{"type": "Fiducial", "coordinateSystem": "LPS", "controlPoints": control}]})
+            .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_export_writes_a_dense_pair_that_reproduces_the_refined_composites() {
+    let c = export_case("export_refined");
+    shift_record(&c, [1.0, -1.0, -2.0]);
+    save(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let before_export = crate::stage_impl::approved_outputs_match(&c.sub, &c.opts);
+    let mut lines = Vec::new();
+    let report =
+        crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    assert!(report.refined);
+    assert_eq!(report.corrections, 1);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("dbsloc: note: refine: wrote the Lead-DBS warp pair")),
+        "{lines:?}"
+    );
+    assert!(report
+        .forward
+        .to_string_lossy()
+        .ends_with("sub-1_from-anchorNative_to-TESTSPACE_desc-ants.nii.gz"));
+    assert!(report
+        .inverse
+        .to_string_lossy()
+        .ends_with("sub-1_from-TESTSPACE_to-anchorNative_desc-ants.nii.gz"));
+    let forward = read_chain(&derivatives::norm_forward(&c.sub, SPACE)).unwrap();
+    let inverse = read_chain(&derivatives::norm_inverse(&c.sub, SPACE)).unwrap();
+    let dense_fwd =
+        fastwarp_reg::transform::field_nifti::read_field_nifti(&report.forward).unwrap();
+    let dense_inv =
+        fastwarp_reg::transform::field_nifti::read_field_nifti(&report.inverse).unwrap();
+    assert_eq!(dense_fwd.grid(), &tgrid());
+    assert_eq!(dense_inv.grid(), &anchor_grid());
+    assert_ne!(anchor_grid(), tgrid());
+    let ga = anchor_grid();
+    for (i, j, k) in [(0, 0, 0), (5, 9, 2), (12, 13, 11)] {
+        let x = ga.index_to_point([i as f64, j as f64, k as f64]);
+        let v = dense_inv.get(i, j, k).unwrap();
+        assert!(dist([x[0] + v[0], x[1] + v[1], x[2] + v[2]], inverse.apply(x)) < 1e-4);
+    }
+    for (i, j, k) in [(0, 0, 0), (7, 3, 11), (15, 15, 15)] {
+        let x = tgrid().index_to_point([i as f64, j as f64, k as f64]);
+        let u = dense_fwd.get(i, j, k).unwrap();
+        let want = forward.apply(x);
+        assert!(dist([x[0] + u[0], x[1] + u[1], x[2] + u[2]], want) < 1e-4);
+    }
+    let mut worst = 0.0f64;
+    for p in interior_points() {
+        let u = dense_fwd.displacement_at(p).unwrap();
+        worst = worst.max(dist(
+            [p[0] + u[0], p[1] + u[1], p[2] + u[2]],
+            forward.apply(p),
+        ));
+        let v = dense_inv.displacement_at(p).unwrap();
+        worst = worst.max(dist(
+            [p[0] + v[0], p[1] + v[1], p[2] + v[2]],
+            inverse.apply(p),
+        ));
+    }
+    assert!(
+        worst < 0.05,
+        "dense pair differs from the composites by {worst} mm"
+    );
+    let chain = read_transform_file(&report.forward).unwrap();
+    for p in interior_points() {
+        assert!(dist(chain.apply(p), forward.apply(p)) < 0.05);
+    }
+
+    let log: Value =
+        serde_json::from_slice(&std::fs::read(derivatives::norm_method_log(&c.sub)).unwrap())
+            .unwrap();
+    assert_eq!(log["method"], "ANTs (Avants 2008)");
+    assert_eq!(log["dbsloc_method"], "ants_syn");
+    assert_eq!(log["approval"], 0);
+    assert!(log.get("refinement").is_some());
+    assert_eq!(
+        crate::norm_export::recorded_norm_method(&log),
+        Some("ants_syn")
+    );
+    assert_eq!(
+        crate::stage_impl::approved_outputs_match(&c.sub, &c.opts),
+        before_export
+    );
+
+    let rec: Value =
+        serde_json::from_slice(&std::fs::read(derivatives::refinement_record(&c.sub)).unwrap())
+            .unwrap();
+    let ex = &rec["exported"];
+    assert_eq!(ex["forward_sha256"], rec["applied"]["forward_sha256"]);
+    assert_eq!(ex["refined"], true);
+    assert_eq!(ex["method"], "ANTs (Avants 2008)");
+    assert_eq!(
+        ex["pair_residual_mm"],
+        crate::norm_export::pair_residual(&dense_fwd, &dense_inv)
+    );
+    let g = tgrid();
+    let (mut chain_max, mut pair_max) = (0.0f64, 0.0f64);
+    for idx in 0..ga.num_voxels() {
+        let [i, j, k] = ga.ijk(idx);
+        let x = ga.index_to_point([i as f64, j as f64, k as f64]);
+        let y = inverse.apply(x);
+        let c = g.point_to_index(y);
+        if c.iter().all(|v| (2.0..=13.0).contains(v)) {
+            chain_max = chain_max.max(dist(forward.apply(y), x));
+            let v = dense_inv.get(i, j, k).unwrap();
+            let yd = [x[0] + v[0], x[1] + v[1], x[2] + v[2]];
+            let u = dense_fwd.displacement_at(yd).unwrap();
+            pair_max = pair_max.max(dist([yd[0] + u[0], yd[1] + u[1], yd[2] + u[2]], x));
+        }
+    }
+    assert!(
+        pair_max < chain_max + 0.02,
+        "pair {pair_max} mm, composites {chain_max} mm"
+    );
+    assert!(ex["pair_residual_mm"]["voxels"].as_u64().unwrap() > 0);
+
+    let wd = derivatives::warpdrive_dir(&c.sub);
+    let source: Value =
+        serde_json::from_slice(&std::fs::read(wd.join("source.json")).unwrap()).unwrap();
+    let target: Value =
+        serde_json::from_slice(&std::fs::read(wd.join("target.json")).unwrap()).unwrap();
+    assert_eq!(source, target);
+    let cp = &target["markups"][0]["controlPoints"][0];
+    assert_eq!(target["markups"][0]["coordinateSystem"], "LPS");
+    assert_eq!(cp["label"], "p");
+    assert_eq!(cp["description"], "15.0");
+    assert_eq!(cp["selected"], true);
+    let t = [1.0, -1.0, -2.0];
+    assert_eq!(cp["position"], json!(fastwarp_reg::ras_to_lps(t)));
+    let info: Value =
+        serde_json::from_slice(&std::fs::read(wd.join("info.json")).unwrap()).unwrap();
+    assert_eq!(info["inverseApplied"], false);
+    assert_eq!(
+        info["atlasNames"][0],
+        crate::atlas_catalog::DEFAULT_ATLAS_NAME
+    );
+
+    std::fs::remove_file(derivatives::refinement_record(&c.sub)).unwrap();
+    let mut lines = Vec::new();
+    let r = save(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    assert_eq!(r.action, "none");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("was hardened into Lead-DBS's warp files")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_save_after_an_export_says_the_lead_dbs_files_are_out_of_date() {
+    let c = export_case("export_stale");
+    shift_record(&c, [1.0, -1.0, -2.0]);
+    save(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let mut lines = Vec::new();
+    revert(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("no longer match the normalization")),
+        "{lines:?}"
+    );
+    let rec = read_record(&derivatives::refinement_record(&c.sub))
+        .unwrap()
+        .unwrap();
+    let auto_sha =
+        crate::sha256::file_sha256_hex(&derivatives::norm_forward(&c.sub, SPACE)).unwrap();
+    assert_ne!(rec.exported.unwrap()["forward_sha256"], json!(auto_sha));
+    let wd = derivatives::warpdrive_dir(&c.sub);
+    let again = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    assert!(!again.refined);
+    assert_eq!(again.removed.len(), 3);
+    for n in ["source.json", "target.json", "info.json"] {
+        assert!(!wd.join(n).exists(), "{n}");
+    }
+}
+
+#[test]
+fn the_export_without_a_refinement_writes_the_automatic_pair_only() {
+    let c = export_case("export_auto");
+    let report = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    assert!(!report.refined);
+    assert!(report.warpdrive_files.is_empty());
+    assert!(!derivatives::warpdrive_dir(&c.sub)
+        .join("source.json")
+        .exists());
+    assert!(!derivatives::refinement_record(&c.sub).exists());
+    let forward = read_chain(&derivatives::norm_forward(&c.sub, SPACE)).unwrap();
+    let dense = fastwarp_reg::transform::field_nifti::read_field_nifti(&report.forward).unwrap();
+    for p in interior_points() {
+        let u = dense.displacement_at(p).unwrap();
+        assert!(dist([p[0] + u[0], p[1] + u[1], p[2] + u[2]], forward.apply(p)) < 1e-3);
+    }
+}
+
+#[test]
+fn a_lead_dbs_refinement_is_imported_and_fitted_on_this_normalization() {
+    let c = export_case("import");
+    let wd = derivatives::warpdrive_dir(&c.sub);
+    let (s, t) = (sources(), targets());
+    markup_file(
+        &wd.join("source.json"),
+        &[
+            ("a", "12.0", true, s[0]),
+            ("a", "12.0", true, s[1]),
+            ("b", "x", false, s[2]),
+        ],
+    );
+    markup_file(
+        &wd.join("target.json"),
+        &[
+            ("a", "12.0", true, t[0]),
+            ("a", "12.0", true, t[1]),
+            ("b", "x", false, t[2]),
+        ],
+    );
+    std::fs::write(
+        wd.join("info.json"),
+        r#"{"atlasNames": [], "inverseApplied": false}"#,
+    )
+    .unwrap();
+    let mut lines = Vec::new();
+    let report = save(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    assert_eq!(report.action, "applied");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l
+                .starts_with("dbsloc: note: refine: imported 2 corrections (3 landmark pairs)")),
+        "{lines:?}"
+    );
+    let rec = read_record(&derivatives::refinement_record(&c.sub))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.state, Some(RefineState::Applied));
+    assert_eq!(rec.corrections.len(), 2);
+    let a = &rec.corrections[0];
+    assert_eq!(
+        (a.name.as_str(), a.kind.as_str(), a.radius_mm, a.include),
+        ("a", "imported", 12.0, true)
+    );
+    assert_eq!(a.source.len(), 2);
+    assert!(dist(a.source[1], s[1]) < 1e-9 && dist(a.target[1], t[1]) < 1e-9);
+    let b = &rec.corrections[1];
+    assert_eq!((b.radius_mm, b.include), (15.0, false));
+    let from = rec.imported_from.unwrap();
+    assert_eq!(
+        from["source_sha256"],
+        json!(crate::sha256::file_sha256_hex(&wd.join("source.json")).unwrap())
+    );
+    assert_eq!(
+        approval(&c.sub.locks_dir().join("refine.json")),
+        Some(false)
+    );
+    crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+}
+
+#[test]
+fn the_export_keeps_lead_dbs_corrections_that_are_not_in_the_record() {
+    let c = export_case("export_guard");
+    shift_record(&c, [1.0, -1.0, -2.0]);
+    save(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let wd = derivatives::warpdrive_dir(&c.sub);
+    let (s, t) = (sources(), targets());
+    markup_file(&wd.join("source.json"), &[("a", "12.0", true, s[0])]);
+    markup_file(&wd.join("target.json"), &[("a", "12.0", true, t[0])]);
+    let before = std::fs::read(wd.join("source.json")).unwrap();
+    let err = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("E_REFINE_export"), "{err}");
+    assert_eq!(std::fs::read(wd.join("source.json")).unwrap(), before);
+    assert!(!derivatives::norm_forward_leaddbs(&c.sub, SPACE).exists());
+}
+
+#[test]
+fn unequal_lead_dbs_point_lists_are_refused() {
+    let c = export_case("import_unequal");
+    let wd = derivatives::warpdrive_dir(&c.sub);
+    let (s, t) = (sources(), targets());
+    markup_file(&wd.join("source.json"), &[("a", "12.0", true, s[0])]);
+    markup_file(
+        &wd.join("target.json"),
+        &[("a", "12.0", true, t[0]), ("a", "12.0", true, t[1])],
+    );
+    let err = save(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("E_REFINE_import"), "{err}");
+    assert!(!derivatives::refinement_record(&c.sub).exists());
+    markup_file(
+        &wd.join("source.json"),
+        &[("a", "12.0", true, s[0]), ("b", "12.0", true, s[1])],
+    );
+    let err = save(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
+    assert!(
+        err.to_string().contains("labelled \"a\", but \"b\""),
+        "{err}"
+    );
+    markup_file(
+        &wd.join("source.json"),
+        &[("a", "12.0", true, s[0]), ("a", "12.0", true, s[1])],
+    );
+    std::fs::write(wd.join("info.json"), r#"{"inverseApplied": true}"#).unwrap();
+    let err = save(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
+    assert!(
+        err.to_string().contains("E_REFINE_import") && err.to_string().contains("native space"),
+        "{err}"
+    );
+    assert!(!derivatives::refinement_record(&c.sub).exists());
+}
+
+#[test]
+fn merged_lead_dbs_landmarks_are_not_imported_but_fixed_points_are() {
+    let c = export_case("import_merged");
+    let wd = derivatives::warpdrive_dir(&c.sub);
+    let (s, t) = (sources(), targets());
+    markup_file(
+        &wd.join("source.json"),
+        &[
+            ("a", "12.0", true, s[0]),
+            ("old", "10.0", true, t[1]),
+            ("fixed point_1", "15.0", true, t[2]),
+        ],
+    );
+    markup_file(
+        &wd.join("target.json"),
+        &[
+            ("a", "12.0", true, t[0]),
+            ("old", "10.0", true, t[1]),
+            ("fixed point_1", "15.0", true, t[2]),
+        ],
+    );
+    let mut lines = Vec::new();
+    save(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    assert!(lines.iter().any(|l| l == "dbsloc: warning: refine: the corrections old of the Lead-DBS session were already merged into Lead-DBS's warp files and are not imported; redo them in Refine normalization"), "{lines:?}");
+    let rec = read_record(&derivatives::refinement_record(&c.sub))
+        .unwrap()
+        .unwrap();
+    let names: Vec<&str> = rec.corrections.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["a", "fixed point_1"]);
+    assert_eq!(rec.imported_from.unwrap()["merged_labels"], json!(["old"]));
+}
+
+#[test]
+fn the_export_labels_a_lead_dbs_log_without_claiming_it() {
+    let c = export_case("export_leadlog");
+    let log_path = derivatives::norm_method_log(&c.sub);
+    let mut log: Value = serde_json::from_slice(&std::fs::read(&log_path).unwrap()).unwrap();
+    log["method"] = json!("ANTs (Avants 2008)");
+    log["approval"] = json!(1);
+    std::fs::write(&log_path, log.to_string()).unwrap();
+    let before = crate::stage_impl::approved_outputs_match(&c.sub, &c.opts);
+    assert!(before.is_err());
+    let mut lines = Vec::new();
+    let report =
+        crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    assert!(report.approved);
+    assert!(
+        lines.iter().any(|l| l.contains("Overwrite approved")),
+        "{lines:?}"
+    );
+    let after: Value = serde_json::from_slice(&std::fs::read(&log_path).unwrap()).unwrap();
+    assert!(after.get("dbsloc_method").is_none(), "{after}");
+    assert_eq!(after["approval"], 1);
+    assert_eq!(
+        crate::stage_impl::approved_outputs_match(&c.sub, &c.opts),
+        before
+    );
+}
+
+#[test]
+fn the_export_leaves_lead_dbs_warp_files_it_did_not_write() {
+    let c = export_case("export_foreign");
+    let fwd = derivatives::norm_forward_leaddbs(&c.sub, SPACE);
+    std::fs::create_dir_all(fwd.parent().unwrap()).unwrap();
+    std::fs::write(&fwd, b"lead-dbs warp").unwrap();
+    let log_before = std::fs::read(derivatives::norm_method_log(&c.sub)).unwrap();
+    let err = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("E_REFINE_export"), "{err}");
+    assert_eq!(std::fs::read(&fwd).unwrap(), b"lead-dbs warp");
+    assert!(!derivatives::norm_inverse_leaddbs(&c.sub, SPACE).exists());
+    assert_eq!(
+        std::fs::read(derivatives::norm_method_log(&c.sub)).unwrap(),
+        log_before
+    );
+    std::fs::remove_file(&fwd).unwrap();
+    crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let log: Value = serde_json::from_slice(
+        &std::fs::read(derivatives::norm_leaddbs_export_log(&c.sub)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        log["forward_sha256"],
+        json!(crate::norm_refine::file_sha(&fwd).unwrap())
+    );
+    crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let inv = derivatives::norm_inverse_leaddbs(&c.sub, SPACE);
+    std::fs::write(&inv, b"renormalized by lead-dbs").unwrap();
+    let err = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("normalized again"), "{err}");
+    assert_eq!(std::fs::read(&inv).unwrap(), b"renormalized by lead-dbs");
+}
+
+#[test]
+fn a_new_normalization_does_not_block_the_next_export_of_its_own_files() {
+    let c = export_case("export_renorm");
+    let record = derivatives::refinement_record(&c.sub);
+    let _ = std::fs::remove_file(&record);
+    let log_path = derivatives::norm_method_log(&c.sub);
+    let fresh = std::fs::read(&log_path).unwrap();
+    crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    std::fs::write(&log_path, &fresh).unwrap();
+    let inv = derivatives::norm_inverse_leaddbs(&c.sub, SPACE);
+    let fwd = derivatives::norm_forward_leaddbs(&c.sub, SPACE);
+    crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let fwd_bytes = std::fs::read(&fwd).unwrap();
+    std::fs::copy(&fwd, &inv).unwrap();
+    let err = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("normalized again"), "{err}");
+    assert_eq!(std::fs::read(&inv).unwrap(), fwd_bytes);
+}
+
+#[test]
+fn an_approval_written_as_a_float_stays_approved() {
+    let c = export_case("export_approval_float");
+    let log_path = derivatives::norm_method_log(&c.sub);
+    let mut log: Value = serde_json::from_slice(&std::fs::read(&log_path).unwrap()).unwrap();
+    log["approval"] = json!(1.0);
+    std::fs::write(&log_path, log.to_string()).unwrap();
+    let report = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    assert!(report.approved);
+    let after: Value = serde_json::from_slice(&std::fs::read(&log_path).unwrap()).unwrap();
+    assert_eq!(after["approval"], 1);
+}
+
+#[test]
+fn the_export_refuses_refined_composites_without_an_applied_record() {
+    let c = export_case("export_norecord");
+    shift_record(&c, [1.0, -1.0, -2.0]);
+    save(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    std::fs::remove_file(derivatives::refinement_record(&c.sub)).unwrap();
+    let err = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("E_REFINE_export"), "{err}");
+    assert!(!derivatives::norm_forward_leaddbs(&c.sub, SPACE).exists());
+}
