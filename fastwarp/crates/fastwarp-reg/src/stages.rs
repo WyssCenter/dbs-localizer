@@ -53,6 +53,7 @@ use crate::linear::{
     LinearStageResult, SmoothCache,
 };
 use crate::mask::MaskVolume;
+use crate::preprocess::histogram_match_volume;
 use crate::recipe::SynRecipe;
 use crate::register::{
     check_winsorize, prepare_channels_owned, prepare_channels_with, LinearPlan, PreparedChannels,
@@ -225,6 +226,11 @@ pub struct StagePlan {
     /// `Some((lower, upper))`: `--winsorize-image-intensities [lower,upper]`; `None`: ANTs'
     /// default rescale to `[0, 1]` with the quantile window `(0, 1)`.
     pub winsorize: Option<(f32, f32)>,
+    /// `--use-histogram-matching 1`: after the preprocessing, the moving image of every channel
+    /// is matched to the histogram of its fixed image
+    /// ([`crate::preprocess::histogram_match_volume`]) before any stage runs, as ANTs does for
+    /// every image metric. `false` is the `antsRegistration` default.
+    pub histogram_matching: bool,
     /// A check of the linear stages with a fixed-image mask ([`LinearCheck`]); `None` runs the
     /// linear stages once, as ANTs does.
     pub linear_check: Option<LinearCheck>,
@@ -239,6 +245,7 @@ impl StagePlan {
             linear: vec![plan.rigid.clone(), plan.affine.clone()],
             syn: vec![syn.clone()],
             winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
+            histogram_matching: false,
             linear_check: None,
         }
     }
@@ -497,10 +504,17 @@ async fn run_prepared_stages<B: Backend, E: LinearEngine>(
     warp_moving: bool,
 ) -> Result<StagesOutput> {
     let PreparedChannels {
-        channels,
+        mut channels,
         fixed_raw,
         moving_raw,
     } = prepared;
+    if plan.histogram_matching {
+        let t = Stopwatch::start();
+        for channel in &mut channels {
+            channel.moving = histogram_match_volume(&channel.moving, &channel.fixed)?;
+        }
+        timings.preprocess_s += t.elapsed().as_secs_f64();
+    }
     let t = Stopwatch::start();
     let initial = match plan.initial {
         InitialTransform::CentreOfMass => {
@@ -1014,6 +1028,7 @@ mod tests {
             syn,
             winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
             linear_check: None,
+            histogram_matching: false,
         };
         register_stages(
             &CpuBackend,
@@ -1218,6 +1233,7 @@ mod tests {
             syn: vec![small_syn(), coarse_end],
             winsorize: None,
             linear_check: None,
+            histogram_matching: false,
         };
         let err = register_stages(
             &CpuBackend,
@@ -1245,6 +1261,7 @@ mod tests {
             syn: Vec::new(),
             winsorize: None,
             linear_check: None,
+            histogram_matching: false,
         };
         let out = register_stages(
             &CpuBackend,
@@ -1303,6 +1320,7 @@ mod tests {
             syn: vec![small_syn()],
             winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
             linear_check: None,
+            histogram_matching: false,
         };
         let out = register_stages(
             &CpuBackend,
@@ -1388,6 +1406,7 @@ mod tests {
             syn: Vec::new(),
             winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
             linear_check: Some(check),
+            histogram_matching: false,
         }
     }
 
@@ -1524,6 +1543,7 @@ mod tests {
             syn: Vec::new(),
             winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
             linear_check: None,
+            histogram_matching: false,
         };
         let out = register_stages(
             &CpuBackend,
@@ -1589,6 +1609,7 @@ mod tests {
             syn: vec![syn],
             winsorize: None,
             linear_check: None,
+            histogram_matching: false,
         };
         let err = register_stages(
             &CpuBackend,
@@ -1607,6 +1628,7 @@ mod tests {
             syn: Vec::new(),
             winsorize: None,
             linear_check: None,
+            histogram_matching: false,
         };
         let fx2 = vec![fx[0].clone(), fx[0].clone()];
         let mv2 = vec![mv[0].clone(), mv[0].clone()];
@@ -1630,6 +1652,7 @@ mod tests {
             syn: Vec::new(),
             winsorize: None,
             linear_check: None,
+            histogram_matching: false,
         };
         assert!(singular.validate().is_err());
     }

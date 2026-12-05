@@ -34,7 +34,7 @@ use fastwarp_reg::transform::{
 use fastwarp_reg::{Grid, RegError, Volume};
 
 use crate::post;
-use crate::recipe::{kind_name, Recipe};
+use crate::recipe::{kind_name, MaskSwitches, Recipe};
 use crate::session::{LinearDevice, Session};
 
 /// Why an engine call failed.
@@ -668,9 +668,9 @@ pub fn syn_stage_mask_dims(plan: &StagePlan) -> Vec<Vec<[usize; 3]>> {
         .collect()
 }
 
-/// Refuses a mask that no stage of `recipe` would use: a moving mask without a SyN stage
-/// (FastWarp applies the moving mask to SyN stages only), a linear-check mask without a linear
-/// stage, or a mask whose switch is off on every stage it is allowed on.
+/// Refuses a mask that no stage of `recipe` would use: a moving mask without a linear or SyN
+/// stage, a linear-check mask without a linear stage, or a mask whose switch is off on every
+/// stage.
 fn check_masks_used(
     recipe: &Recipe,
     fixed: bool,
@@ -678,15 +678,17 @@ fn check_masks_used(
     linear_check: bool,
 ) -> Result<(), Failure> {
     let plan = &recipe.plan;
-    if moving && plan.syn.is_empty() {
+    if moving && plan.linear.is_empty() && plan.syn.is_empty() {
         return Err(Failure::Invalid(
-            "a moving mask needs a SyN stage: FastWarp applies the moving mask to SyN stages only"
-                .into(),
+            "a moving mask needs a rigid, affine or SyN stage".into(),
         ));
     }
-    if moving && (0..plan.syn.len()).all(|i| !recipe.syn_switches(i).moving) {
+    if moving
+        && (0..plan.linear.len()).all(|i| !recipe.linear_switches(i).moving)
+        && (0..plan.syn.len()).all(|i| !recipe.syn_switches(i).moving)
+    {
         return Err(Failure::Invalid(
-            "a moving mask is given, but every SyN stage of the recipe switches it off \
+            "a moving mask is given, but every stage of the recipe switches it off \
              (\"moving_mask\": false); leave the mask out or switch it on for a stage"
                 .into(),
         ));
@@ -717,13 +719,14 @@ fn check_masks_used(
 }
 
 /// Puts the masks of a run into `recipe`, as its switches select them (all on by default): the
-/// fixed mask into the linear and SyN stages, the moving mask into the SyN stages. A
-/// linear-check mask adds a [`LinearCheck`] of the linear stages: they run again with that mask
-/// in place of the fixed mask (on the stages whose `"fixed_mask"` switch is on), and the masked
+/// fixed and moving masks into the linear and SyN stages. A linear-check mask adds a
+/// [`LinearCheck`] of the linear stages: they run again with that mask in place of the fixed mask
+/// (on the stages whose `"fixed_mask"` switch is on; their moving masks stay as the switches
+/// set them), and the masked
 /// result is used when it places the mask more than
 /// [`LINEAR_CHECK_MM`](fastwarp_reg::stages::LINEAR_CHECK_MM) from the plain one. A
-/// mask that no stage would use (a moving mask without a SyN stage, a linear-check mask without a
-/// linear stage, or a mask switched off on every stage) and a mask with no voxel inside (every
+/// mask that no stage would use (a moving mask without a linear or SyN stage, a linear-check mask
+/// without a linear stage, or a mask switched off on every stage) and a mask with no voxel inside (every
 /// voxel zero) are refused.
 pub fn apply_masks(
     recipe: &mut Recipe,
@@ -748,14 +751,15 @@ pub fn apply_masks(
             )));
         }
     }
-    let linear: Vec<bool> = (0..recipe.plan.linear.len())
-        .map(|i| recipe.linear_switches(i).fixed)
+    let linear: Vec<MaskSwitches> = (0..recipe.plan.linear.len())
+        .map(|i| recipe.linear_switches(i))
         .collect();
     let syn: Vec<_> = (0..recipe.plan.syn.len())
         .map(|i| recipe.syn_switches(i))
         .collect();
-    for (stage, on) in recipe.plan.linear.iter_mut().zip(&linear) {
-        stage.mask = fixed_mask.clone().filter(|_| *on);
+    for (stage, s) in recipe.plan.linear.iter_mut().zip(&linear) {
+        stage.mask = fixed_mask.clone().filter(|_| s.fixed);
+        stage.moving_mask = moving_mask.clone().filter(|_| s.moving);
     }
     for (stage, s) in recipe.plan.syn.iter_mut().zip(syn) {
         stage.fixed_mask = fixed_mask.clone().filter(|_| s.fixed);
@@ -763,8 +767,8 @@ pub fn apply_masks(
     }
     recipe.plan.linear_check = linear_check_mask.map(|mask| {
         let mut check = LinearCheck::new(&recipe.plan.linear, mask);
-        for (stage, on) in check.stages.iter_mut().zip(&linear) {
-            if !*on {
+        for (stage, s) in check.stages.iter_mut().zip(&linear) {
+            if !s.fixed {
                 stage.mask = None;
             }
         }
@@ -1767,6 +1771,11 @@ mod tests {
         let mut r = Recipe::try_cohort(1).unwrap();
         apply_masks(&mut r, Some(mask(1.0)), Some(mask(2.0)), None).unwrap();
         assert!(r.plan.linear.iter().all(|l| l.mask == Some(mask(1.0))));
+        assert!(r
+            .plan
+            .linear
+            .iter()
+            .all(|l| l.moving_mask == Some(mask(2.0))));
         let syn = &r.plan.syn[0];
         assert_eq!(syn.fixed_mask, Some(mask(1.0)));
         assert_eq!(syn.moving_mask, Some(mask(2.0)));
@@ -1778,14 +1787,51 @@ mod tests {
         let empty = apply_masks(&mut r, Some(mask(0.0)), None, None);
         assert!(matches!(empty, Err(Failure::Invalid(m)) if m.contains("fixed mask has no voxel")));
         r.plan.syn.clear();
-        let linear = apply_masks(&mut r, None, Some(mask(1.0)), None);
-        assert!(matches!(linear, Err(Failure::Invalid(m)) if m.contains("needs a SyN stage")));
+        apply_masks(&mut r, None, Some(mask(1.0)), None).unwrap();
+        assert!(r.plan.linear.iter().all(|l| l.moving_mask.is_some()));
+        apply_masks(&mut r, Some(mask(1.0)), None, None).unwrap();
+        assert!(r.plan.linear.iter().all(|l| l.mask.is_some()));
+        r.plan.linear.clear();
+        let none = apply_masks(&mut r, None, Some(mask(1.0)), None);
+        assert!(
+            matches!(none, Err(Failure::Invalid(m)) if m.contains("needs a rigid, affine or SyN"))
+        );
         assert!(matches!(
             check_masks_used(&r, false, true, false),
             Err(Failure::Invalid(_))
         ));
-        apply_masks(&mut r, Some(mask(1.0)), None, None).unwrap();
-        assert!(r.plan.linear.iter().all(|l| l.mask.is_some()));
+    }
+
+    #[test]
+    fn the_moving_switch_selects_the_linear_stages_that_get_the_moving_mask() {
+        let g = Grid::new([4, 4, 4], [1.0; 3], [0.0; 3], IDENTITY3).unwrap();
+        let mask = |v: f64| MaskVolume::from_volume(Volume::from_vec(g, vec![v; 64]).unwrap());
+        let mut r = Recipe::from_json(
+            &serde_json::json!({"stages": [
+                {"transform": "rigid", "moving_mask": false},
+                {"transform": "affine"},
+                {"transform": "syn", "moving_mask": false},
+            ]}),
+            1,
+        )
+        .unwrap();
+        apply_masks(&mut r, None, Some(mask(1.0)), Some(mask(3.0))).unwrap();
+        assert!(r.plan.linear[0].moving_mask.is_none());
+        assert_eq!(r.plan.linear[1].moving_mask, Some(mask(1.0)));
+        assert!(r.plan.syn[0].moving_mask.is_none());
+        let check = r.plan.linear_check.as_ref().unwrap();
+        assert!(check.stages[0].moving_mask.is_none());
+        assert_eq!(check.stages[1].moving_mask, Some(mask(1.0)));
+        let mut off = Recipe::from_json(
+            &serde_json::json!({"stages": [
+                {"transform": "rigid", "moving_mask": false},
+                {"transform": "syn", "moving_mask": false},
+            ]}),
+            1,
+        )
+        .unwrap();
+        let unused = apply_masks(&mut off, None, Some(mask(1.0)), None);
+        assert!(matches!(unused, Err(Failure::Invalid(m)) if m.contains("every stage")));
     }
 
     #[test]
@@ -1898,12 +1944,12 @@ mod tests {
             "{unused:?}"
         );
         let mut r = recipe(serde_json::json!([
-            {"transform": "affine"},
+            {"transform": "affine", "moving_mask": false},
             {"transform": "syn", "moving_mask": false},
         ]));
         let unused = apply_masks(&mut r, None, Some(mask(1.0)), None);
         assert!(
-            matches!(&unused, Err(Failure::Invalid(m)) if m.contains("every SyN stage of the recipe switches it off")),
+            matches!(&unused, Err(Failure::Invalid(m)) if m.contains("every stage of the recipe switches it off")),
             "{unused:?}"
         );
         apply_masks(&mut r, None, None, None).unwrap();

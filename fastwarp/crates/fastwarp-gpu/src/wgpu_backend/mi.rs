@@ -22,7 +22,8 @@
 // (`ProcessPoint`: moving bin, cubic B-spline Parzen weights over four bins, derivative weights),
 // `itkMattesMutualInformationImageToImageMetricv4.hxx` (`ComputeResults`: derivative as the sum over
 // joint cells of the Jacobian-weighted PDF derivative times `log(p(f,m) / p_M(m))`) and
-// `itkCentralDifferenceImageFunction.hxx`. The GPU evaluation (fixed-point integer histogram,
+// `itkCentralDifferenceImageFunction.hxx`, with the moving-mask test of `itkImageToImageMetricv4.hxx`
+// (`TransformAndEvaluateMovingPoint`) and `itkImageMaskSpatialObject.hxx`. The GPU evaluation (fixed-point integer histogram,
 // per-workgroup partials, ratio table, per-sample derivative reduction) is this crate's own. See
 // `docs/THIRD_PARTY_PORTS.md`.
 
@@ -37,6 +38,10 @@
 //! the CPU reference. The derivative needs a second pass: each sample contributes
 //! `sum_k B3'(arg_k) w[f, m_k] * (grad M . dT/dtheta_p)` to every parameter `p`, reduced per
 //! workgroup by a fixed tree and summed on the host in workgroup order.
+//!
+//! With a moving-image mask, both passes skip a sample whose mapped point falls outside it: the
+//! mask is uploaded as one bit per voxel and tested at the nearest voxel (round half up) of the
+//! point mapped into the mask grid, as `ImageMaskSpatialObject::IsInsideInWorldSpace` does.
 
 mod dense;
 
@@ -85,7 +90,13 @@ struct MiU {
     oz: [f32; 4],
     gscale: [f32; 4],
     rng: [f32; 4],
+    mdims: [u32; 4],
+    m0: [f32; 4],
+    m1: [f32; 4],
+    m2: [f32; 4],
 }
+
+const _: () = assert!(std::mem::size_of::<MiU>() <= 256);
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -145,6 +156,8 @@ pub struct GpuMiLevel<'a> {
     backend: &'a WgpuBackend,
     samples: PoolBuf,
     moving: GpuImage,
+    moving_mask: PoolBuf,
+    mask_grid: Option<(Grid, Mat3)>,
     partials: PoolBuf,
     stripe_sums: PoolBuf,
     merged: PoolBuf,
@@ -177,6 +190,18 @@ fn deriv_bytes(groups: u32) -> u64 {
 
 fn v4(v: Vec3, w: f64) -> [f32; 4] {
     [v[0] as f32, v[1] as f32, v[2] as f32, w as f32]
+}
+
+/// A mask as one bit per voxel (x-fastest, bit `i % 32` of word `i / 32`), set where the value
+/// is not zero.
+fn mask_bits(data: &[f64]) -> Vec<u32> {
+    let mut words = vec![0u32; data.len().div_ceil(32).max(1)];
+    for (i, v) in data.iter().enumerate() {
+        if *v != 0.0 {
+            words[i / 32] |= 1 << (i % 32);
+        }
+    }
+    words
 }
 
 impl<'a> GpuMiLevel<'a> {
@@ -225,10 +250,26 @@ impl<'a> GpuMiLevel<'a> {
             .write_buffer(sample_buf.buffer(), 0, bytemuck::cast_slice(&records));
         let moving_img = backend.upload_image(moving).await?;
         let grid = *moving.grid();
+        let (mask_words, mask_grid) = match samples.moving_mask.as_deref() {
+            Some(m) => (
+                mask_bits(m.data()),
+                Some((*m.grid(), index_from_offset(m.grid())?)),
+            ),
+            None => (vec![0u32], None),
+        };
+        let mask_buf = backend
+            .acquire("mi moving mask", (mask_words.len() * 4) as u64)
+            .await?;
+        backend
+            .ctx
+            .queue
+            .write_buffer(mask_buf.buffer(), 0, bytemuck::cast_slice(&mask_words));
         Ok(Self {
             backend,
             samples: sample_buf,
             moving: moving_img,
+            moving_mask: mask_buf,
+            mask_grid,
             partials: backend
                 .acquire("mi partials", u64::from(groups) * STRIDE as u64 * 4)
                 .await?,
@@ -285,6 +326,18 @@ impl<'a> GpuMiLevel<'a> {
         };
         let s = self.grid.size();
         let bn = &self.binning;
+        let (mdims, m) = match &self.mask_grid {
+            Some((g, mi)) => {
+                let ma = mat3_mul(mi, &total.matrix);
+                let mb = mat3_mul_vec(mi, sub(total.offset(), g.origin()));
+                let ms = g.size();
+                (
+                    [ms[0] as u32, ms[1] as u32, ms[2] as u32, 1],
+                    [v4(ma[0], mb[0]), v4(ma[1], mb[1]), v4(ma[2], mb[2])],
+                )
+            }
+            None => ([0; 4], [[0.0; 4]; 3]),
+        };
         MiU {
             dims: [s[0] as u32, s[1] as u32, s[2] as u32, self.count as u32],
             cfg: [BINS as u32, self.chunk, params as u32, self.groups],
@@ -306,6 +359,10 @@ impl<'a> GpuMiLevel<'a> {
                 bn.moving_bin_size as f32,
                 bn.moving_normalized_min as f32,
             ],
+            mdims,
+            m0: m[0],
+            m1: m[1],
+            m2: m[2],
         }
     }
 
@@ -333,6 +390,7 @@ impl<'a> GpuMiLevel<'a> {
                         &[
                             self.samples.buffer(),
                             self.moving.buf.buffer(),
+                            self.moving_mask.buffer(),
                             self.partials.buffer(),
                         ],
                         u,
@@ -461,6 +519,7 @@ impl LinearMetric for GpuMiLevel<'_> {
                 &[
                     self.samples.buffer(),
                     self.moving.buf.buffer(),
+                    self.moving_mask.buffer(),
                     self.ratio.buffer(),
                     self.gk.buffer(),
                     self.dpart.buffer(),

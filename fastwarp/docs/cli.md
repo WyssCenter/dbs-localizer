@@ -347,19 +347,24 @@ names. This is {func}`fastwarp.register_syn`; see [Normalization](guide/normaliz
   `stages` lists
   `rigid` / `affine` stages, then any number of `syn` stages (see
   [Several SyN stages](guide/recipes.md#several-syn-stages)), each stage with the mask switches
-  `"fixed_mask"` and, on `syn` stages, `"moving_mask"` (`true` by default, `false` keeps that
-  mask out of the stage; see [Mask switches](guide/recipes.md#mask-switches)); `winsorize` is
-  `[lower, upper]` or `null` (ANTs' plain rescale to [0, 1]). A stage or field left out keeps the default value.
+  `"fixed_mask"` and `"moving_mask"` (`true` by default, `false` keeps that mask out of the stage;
+  see [Mask switches](guide/recipes.md#mask-switches)); `winsorize` is
+  `[lower, upper]` or `null` (ANTs' plain rescale to [0, 1]); `histogram_matching` is `true` or
+  `false` (the default; see [Histogram matching](guide/recipes.md#histogram-matching)). A stage or field left out keeps the default value.
   An unknown key, a wrong type, an unsupported stage order or a value the GPU kernels do not
   support is refused with exit status 2 before any work.
 - `--mask MASK`: a fixed-image mask (NIfTI, any grid), as `fastwarp linear --mask`: every stage
   uses only its non-zero voxels, except the stages of a stage-list recipe that switch it off.
   This is `register_syn(fixed_mask=...)`; see [Masks](guide/normalization.md#masks).
-- `--moving-mask MASK`: a moving-image mask (NIfTI, any grid): the SyN stages use only its
-  non-zero voxels (except those that switch it off), for example everything but a resection
-  cavity. The linear stages do not use it, and a recipe without a SyN stage, or one that switches
-  it off in every SyN stage, refuses it (exit status 2). This is
-  `register_syn(moving_mask=...)`.
+- `--moving-mask MASK`: a moving-image mask (NIfTI, any grid): every stage uses only its
+  non-zero voxels (except the stages of a stage-list recipe that switch it off), for example
+  everything but a resection cavity. A rigid or affine stage counts a sample only when its
+  transform maps it inside the mask. A recipe that switches it off in every stage refuses it
+  (exit status 2). This is `register_syn(moving_mask=...)`.
+
+  Since this version the mask also restricts the rigid and affine stages, as
+  `antsRegistration -x [fixed,moving]` given once applies to every stage; before, only the SyN
+  stages used it.
 - `--linear-check-mask MASK`: a fixed-image mask (NIfTI, any grid), usually the template's brain
   mask, that checks the rigid and affine stages: they run again sampling only inside it, and that
   result is used when it places the mask more than 10 mm away from the plain one, for example
@@ -601,10 +606,11 @@ Supported:
 | `-t` | `Rigid[step]` and `Affine[step]` stages, any number, then any number of `SyN[step,<3>,<0>]` stages ending with the same shrink factor; `SyN` alone is allowed |
 | `-m` | Rigid and Affine stages: one `MI[fixed,moving,weight,32,Regular,percentage]` (or `Mattes[...]`); SyN stages: one or more `CC[fixed,moving,weight,radius]` (radius 1 to 8) or `MI[fixed,moving,weight,bins]` (or `Mattes[...]`, 5 to 32 bins, dense: no sampling strategy or `None`), in any mix, all CC metrics with one radius and all MI metrics with one number of bins (each metric is a channel); every SyN stage has the same images in the same order |
 | `-c`, `-f`, `-s` | `MxN` or `[MxN,threshold,window]` (window at least 2), shrink factors, sigmas in `vox` (default) or `mm`; one value per level |
-| `-x` | `[fixedMask,movingMask]` or `fixedMask` (`NULL`, `NA`, `NONE` mean no mask), once for all stages or once per stage; a moving mask on SyN stages only; across the SyN stages, one fixed and one moving mask file (each SyN stage takes that file or `NULL`) |
+| `-x` | `[fixedMask,movingMask]` or `fixedMask` (`NULL`, `NA`, `NONE` mean no mask), once for all stages or once per stage; across the SyN stages, one fixed and one moving mask file (each SyN stage takes that file or `NULL`) |
 | `-w` | `[lower,upper]`; without it the images are rescaled to [0, 1] as ANTs does |
 | `-a` | `0` or `1` (`Composite.h5` and `InverseComposite.h5` only) |
-| `-z`, `-i`, `-u`, `-p`, `--write-interval-volumes`, `--minc` | `1`, `0`, `0`, `0`, `0`, `0` (the defaults) |
+| `-u` | `0` (the default) or `1`: matches the histogram of each moving image to its fixed image, as ITK's histogram matching with 256 levels and 12 match points |
+| `-z`, `-i`, `-p`, `--write-interval-volumes`, `--minc` | `1`, `0`, `0`, `0`, `0` (the defaults) |
 | `-g` | all-ones vectors (no restriction) |
 | `-n` | `Linear`, `NearestNeighbor`, `LanczosWindowedSinc`: the warped images only |
 | `--float` | `0` or `1`: the voxel type of the warped images and warp fields |
@@ -613,7 +619,7 @@ Supported:
 | `--version`, `-h`, `--help` | print the version or the supported subset |
 
 Refused, with the reason in the message: `-d 2` and `-d 4`; `--save-state`, `--restore-state`;
-`-z 0` (per-stage transform files); `-i 1`; `-u 1` (histogram matching) and a bare `-u`; `-q`;
+`-z 0` (per-stage transform files); `-i 1`; a bare `-u`; `-q`;
 `-r [fixed,moving,0]` and `[...,2]`, a displacement field or more than one `-r`, and centres of
 mass of other images than the first metric's; the transforms `Translation`, `Similarity`,
 `CompositeAffine`, `BSpline`, `BSplineSyN`, `GaussianDisplacementField`,
@@ -626,8 +632,7 @@ Affine stage, `MeanSquares`, `Demons`, `GC` and the point-set metrics; MI with b
 linear stage; in a SyN stage, a metric with `Regular` or `Random` sampling, CC with a radius above
 8 or different radii, MI with fewer than 5 or more than 32 bins or different numbers of bins;
 `useGradientFilter` 1; two metrics in a linear stage; linear stages on other images than the
-first SyN metric's; a moving mask on a Rigid or Affine stage (`-x [fixed,moving]` given once
-reaches every stage, so with linear stages give `-x` once per stage); `-g` with a restriction;
+first SyN metric's; `-g` with a restriction;
 `-p` and `--write-interval-volumes` above 0; `--minc 1`; the interpolators `MultiLabel`,
 `Gaussian`, `BSpline`, `CosineWindowedSinc`, `WelchWindowedSinc`, `HammingWindowedSinc`,
 `GenericLabel`; images other than NIfTI; an unknown option.

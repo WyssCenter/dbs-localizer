@@ -916,6 +916,7 @@ fn the_capacity_plan_bounds_the_pool_peak_of_two_syn_stages() {
                 syn,
                 winsorize: None,
                 linear_check: None,
+                histogram_matching: false,
             };
             register_stages(
                 &gpu,

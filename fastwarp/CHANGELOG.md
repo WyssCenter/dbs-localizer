@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- New: moving-image masks in the rigid and affine stages. A rigid or affine stage that gets a
+  moving mask counts a sample only when its transform maps the sample inside the mask, as
+  `antsRegistration --masks [fixed,moving]` does. `fastwarp ants-registration -x [fixed,moving]` and
+  `fastwarp.ants.registration(moving_mask=...)` no longer refuse a moving mask on a linear stage,
+  and the `"moving_mask"` switch of a stage-list recipe is now allowed on rigid and affine stages.
+  The CPU reference and the GPU agree. For Rust callers, `LinearRecipe` has a new field
+  `moving_mask` (`with_moving_mask`); `PreparedSamples` and `MiInputs` have a new field
+  `moving_mask` (a struct literal of `MiInputs` must now set it); `prepare_samples_masked` and
+  `MiBinning::with_moving_mask` are new.
+
+- New: histogram matching. The recipe key `"histogram_matching"` (`true` or `false`, default
+  `false`) matches the histogram of each moving image to its fixed image after the intensities are
+  winsorized and rescaled, as `antsRegistration --use-histogram-matching 1` (ITK's
+  `HistogramMatchingImageFilter` with 256 levels and 12 match points). It is also set by
+  `fastwarp ants-registration -u 1` and `fastwarp.ants.registration(use_legacy_histogram_matching=True)`,
+  which were refused before. For Rust callers, `StagePlan` has a new field `histogram_matching`
+  and `fastwarp_reg::preprocess` has `histogram_match_volume` and `histogram_match_values`.
+
+- New: for Rust callers, `fastwarp_reg::transform::itk_mat::MatPrecision`, `format_mat_as` and
+  `write_mat_file_as` write an ITK `.mat` file as `AffineTransform_float_3_3` (parameters rounded
+  to `float32`), as `antsRegistration --float 1` does. No command-line or Python option uses it yet.
+
+- Changed: `--moving-mask` of `fastwarp register`, `moving_mask=` of `register_syn` and a
+  `"moving_mask"` switch now also restrict the rigid and affine stages, as `antsRegistration -x
+  [fixed,moving]` given once applies to every stage; before, only the SyN stages used the moving
+  mask. A recipe without a SyN stage no longer refuses a moving mask; one that switches it off in
+  every stage still does.
+
 - New: `linear_check_mask` on `register_syn` and `--linear-check-mask` on `fastwarp register`
   check the rigid and affine stages against a wrong match. When the moving scans reach far below
   the brain (neck, shoulders), the mutual information of the whole head can prefer a template that

@@ -177,6 +177,10 @@ T1_CASES = [
     ("antsRegistrationSyN[s]", {"mask": "MASK"}),
     ("antsRegistrationSyN[so]", {"mask": "MASK", "moving_mask": "MMASK"}),
     ("antsRegistrationSyN[so]", {"moving_mask": "MMASK"}),
+    ("antsRegistrationSyN[s]", {"mask": "MASK", "moving_mask": "MMASK"}),
+    ("Rigid", {"mask": "MASK", "moving_mask": "MMASK"}),
+    ("SyNCC", {"mask": "MASK", "moving_mask": "MMASK", "mask_all_stages": True}),
+    ("SyNCC", {"use_legacy_histogram_matching": True}),
     ("SyNCC", {"mask": "MASK"}),
     ("SyNCC", {"mask": "MASK", "moving_mask": "MMASK"}),
     ("SyNCC", {"mask": "MASK", "mask_all_stages": True}),
@@ -246,6 +250,11 @@ def test_t1_argument_list_is_antspys(ants, R, pair, monkeypatch, t, kw):
     assert [m is not None for m in plan["fixed_masks"]] == [fixed_mask and every_stage] * len(
         plan["fixed_masks"]
     )
+    assert [m is not None for m in plan["moving_masks"]] == [moving_mask and every_stage] * len(
+        plan["moving_masks"]
+    )
+    if not t.startswith("antsRegistrationSyN"):
+        assert plan["recipe"]["histogram_matching"] == bool(kw.get("use_legacy_histogram_matching"))
 
 
 def test_t1_random_seed_follows_ants_config(ants, R, pair, monkeypatch):
@@ -354,32 +363,9 @@ REFUSALS = [
         PREFIX + "aff_sampling=64 is not supported: the GPU Mattes kernels use 32 histogram bins.",
     ),
     (
-        {"type_of_transform": "Rigid", "moving_mask": "MASK"},
-        PREFIX + "moving_mask={mask!r} is not supported: with type_of_transform='Rigid' ANTsPy "
-        "applies the moving mask to a Rigid or Affine stage, and FastWarp applies a moving mask "
-        "to SyN stages only.",
-    ),
-    (
-        {"type_of_transform": "SyNCC", "moving_mask": "MASK", "mask_all_stages": True},
-        PREFIX + "moving_mask={mask!r} is not supported: with type_of_transform='SyNCC' and "
-        "mask_all_stages=True ANTsPy applies the moving mask to a Rigid or Affine stage, and "
-        "FastWarp applies a moving mask to SyN stages only.",
-    ),
-    (
-        {"type_of_transform": "antsRegistrationSyN[s]", "moving_mask": "MASK"},
-        PREFIX + "moving_mask={mask!r} is not supported: with "
-        "type_of_transform='antsRegistrationSyN[s]' ANTsPy applies the moving mask to a Rigid or "
-        "Affine stage, and FastWarp applies a moving mask to SyN stages only.",
-    ),
-    (
         {"type_of_transform": "Rigid", "restrict_transformation": (1, 0, 1, 1, 1, 1)},
         PREFIX + "restrict_transformation=(1, 0, 1, 1, 1, 1) is not supported: FastWarp cannot "
         "restrict transform components.",
-    ),
-    (
-        {"type_of_transform": "SyNCC", "use_legacy_histogram_matching": True},
-        PREFIX + "use_legacy_histogram_matching=True is not supported: FastWarp has no histogram "
-        "matching.",
     ),
     (
         {"type_of_transform": "Rigid", "initial_transform": ["a.mat", "b.mat"]},

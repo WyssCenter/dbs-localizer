@@ -247,6 +247,7 @@ fn build_recipe(plan: &RegistrationPlan, images: &mut Images) -> Result<Recipe, 
     };
     for (stage, spec) in recipe.plan.linear.iter_mut().zip(plan.linear_stages()) {
         stage.mask = load(&spec.fixed_mask)?;
+        stage.moving_mask = load(&spec.moving_mask)?;
     }
     for (stage, spec) in recipe.plan.syn.iter_mut().zip(plan.syn_stages()) {
         stage.fixed_mask = load(&spec.fixed_mask)?;

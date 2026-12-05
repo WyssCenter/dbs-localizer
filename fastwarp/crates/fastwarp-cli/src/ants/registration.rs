@@ -102,8 +102,10 @@ pub struct LinearStageSpec {
     pub smoothing_sigmas: Vec<f64>,
     pub sigma_units: SigmaUnits,
     pub sampling_percentage: f64,
-    /// The fixed-image mask of this stage (`--masks`).
+    /// The fixed-image mask of this stage (`--masks [fixed,...]`).
     pub fixed_mask: Option<PathBuf>,
+    /// The moving-image mask of this stage (`--masks [...,moving]`).
+    pub moving_mask: Option<PathBuf>,
 }
 
 /// A `SyN[step,ufv,tfv]` stage with one or more `CC` or dense `MI` metrics (channels).
@@ -151,6 +153,9 @@ pub struct RegistrationPlan {
     pub stages: Vec<StageSpec>,
     /// `--winsorize-image-intensities [lower,upper]`; `None`: ANTs' plain rescale to [0, 1].
     pub winsorize: Option<(f64, f64)>,
+    /// `--use-histogram-matching 1`: the moving image of each channel is matched to the
+    /// histogram of its fixed image.
+    pub histogram_matching: bool,
     /// `--random-seed` (`None`: `ANTS_RANDOM_SEED`, else FastWarp's fixed default).
     pub seed: Option<u32>,
     /// The output prefix (taken as text, as ANTs does).
@@ -291,7 +296,12 @@ impl RegistrationPlan {
             Some((lo, hi)) => json!([lo, hi]),
             None => Value::Null,
         };
-        json!({"initial": initial, "stages": stages, "winsorize": winsorize})
+        json!({
+            "initial": initial,
+            "stages": stages,
+            "winsorize": winsorize,
+            "histogram_matching": self.histogram_matching,
+        })
     }
 
     /// The whole plan as JSON: the images, the recipe, the masks, the outputs and the options.
@@ -312,6 +322,10 @@ impl RegistrationPlan {
             "fixed_masks": self
                 .linear_stages()
                 .map(|l| l.fixed_mask.as_deref().map(text))
+                .collect::<Vec<_>>(),
+            "moving_masks": self
+                .linear_stages()
+                .map(|l| l.moving_mask.as_deref().map(text))
                 .collect::<Vec<_>>(),
             "syn_masks": self.syn_stages().map(|s| json!({
                 "fixed": s.fixed_mask.as_deref().map(text),
@@ -349,8 +363,8 @@ Supported:
     -t SyN[step,ufv,tfv]            -m CC[fixed,moving,w,radius 1..8] | MI[fixed,moving,w,bins 5..32]
                                     (one or more, dense sampling)
     -c [MxN,threshold,window]  -f MxN  -s MxN[vox|mm]
-  -x [fixedMask,movingMask] (moving mask: SyN stages only; across the SyN stages one fixed and
-     one moving mask file, or NULL)   -w [lower,upper]   -u 0
+  -x [fixedMask,movingMask] (across the SyN stages one fixed and one moving mask file, or NULL)
+  -w [lower,upper]   -u 0|1
   -a 0|1   -z 1   -i 0   -n Linear|NearestNeighbor|LanczosWindowedSinc
   --float 0|1   --random-seed N   -v 0|1   --version   -h, --help
 ",
@@ -1056,16 +1070,13 @@ pub fn parse_registration<S: AsRef<str>>(args: &[S]) -> Result<RegistrationCall,
             return unsupported(o.shown(), "FastWarp cannot restrict transform components.");
         }
     }
-    if let Some(o) = single(&opts, "--use-histogram-matching")? {
-        match o.value {
+    let histogram_matching = match single(&opts, "--use-histogram-matching")? {
+        Some(o) => match o.value {
             None => return refuse(format!("{} needs a value, 0 or 1", o.spelled)),
-            Some(_) => {
-                if parse_bool(o, true)? {
-                    return unsupported(o.shown(), "FastWarp has no histogram matching.");
-                }
-            }
-        }
-    }
+            Some(_) => parse_bool(o, true)?,
+        },
+        None => false,
+    };
     if let Some(o) = single(&opts, "--minc")? {
         if parse_bool(o, true)? {
             return unsupported(o.shown(), "FastWarp writes ITK transform files.");
@@ -1278,18 +1289,6 @@ pub fn parse_registration<S: AsRef<str>>(args: &[S]) -> Result<RegistrationCall,
                 }));
             }
             kind => {
-                if moving_mask.is_some() {
-                    let name = if kind == TransformKind::Rigid {
-                        "Rigid"
-                    } else {
-                        "Affine"
-                    };
-                    return unsupported(
-                        format!("a moving-image mask on the {name} stage (--masks)"),
-                        "FastWarp applies a moving-image mask to SyN stages only; give NULL as \
-                         the moving mask of that stage.",
-                    );
-                }
                 let m = &p.metrics[0];
                 stages.push(StageSpec::Linear(LinearStageSpec {
                     kind: if kind == TransformKind::Rigid {
@@ -1306,6 +1305,7 @@ pub fn parse_registration<S: AsRef<str>>(args: &[S]) -> Result<RegistrationCall,
                     sigma_units: s.units,
                     sampling_percentage: m.percentage.unwrap_or(1.0),
                     fixed_mask,
+                    moving_mask,
                 }));
             }
         }
@@ -1386,6 +1386,7 @@ pub fn parse_registration<S: AsRef<str>>(args: &[S]) -> Result<RegistrationCall,
         initial,
         stages,
         winsorize,
+        histogram_matching,
         seed,
         prefix,
         warped,
@@ -1472,7 +1473,8 @@ mod tests {
                  "iterations": [5, 3], "convergence_threshold": 1e-6, "convergence_window": 10,
                  "shrink_factors": [2, 1], "smoothing_sigmas": [1.0, 0.0], "sigma_units": "vox"}
             ],
-            "winsorize": null
+            "winsorize": null,
+            "histogram_matching": false
         });
         assert_eq!(p.recipe_json(), want);
         let r = Recipe::from_json(&p.recipe_json(), 1).unwrap();
@@ -1738,6 +1740,41 @@ mod tests {
     }
 
     #[test]
+    fn linear_stages_take_a_moving_mask() {
+        let p = plan(&format!("{LIN} -x [f.nii,m.nii] -o o_"));
+        let masks: Vec<_> = p
+            .linear_stages()
+            .map(|l| (l.fixed_mask.clone(), l.moving_mask.clone()))
+            .collect();
+        assert_eq!(
+            masks,
+            vec![(Some(PathBuf::from("f.nii")), Some(PathBuf::from("m.nii"))); 2]
+        );
+        let per_stage = plan(&format!(
+            "-r [f.nii.gz,m.nii.gz,1] {LIN} {SYN} -x [NULL,a.nii] -x NULL -x [f.nii,b.nii] -o o_"
+        ));
+        let moving: Vec<_> = per_stage
+            .linear_stages()
+            .map(|l| l.moving_mask.clone())
+            .collect();
+        assert_eq!(moving, vec![Some(PathBuf::from("a.nii")), None]);
+        let j = per_stage.to_json();
+        assert_eq!(j["moving_masks"], json!(["a.nii", null]));
+        assert!(Recipe::from_json(&per_stage.recipe_json(), 1).is_ok());
+    }
+
+    #[test]
+    fn histogram_matching_is_a_plan_option() {
+        assert!(!plan(&full("")).histogram_matching);
+        assert!(!plan(&full("-u 0")).histogram_matching);
+        let p = plan(&full("-u 1"));
+        assert!(p.histogram_matching);
+        assert_eq!(p.recipe_json()["histogram_matching"], json!(true));
+        let r = Recipe::from_json(&p.recipe_json(), 1).unwrap();
+        assert!(r.plan.histogram_matching);
+    }
+
+    #[test]
     fn several_syn_stages_take_their_masks_per_stage() {
         let p = plan(&format!(
             "-r [f.nii.gz,m.nii.gz,1] {LIN} {SYN} {SYN} -x NULL -x NULL -x [NA,lesion.nii] \
@@ -1820,12 +1857,9 @@ mod tests {
             (format!("-r [f.nii.gz,m.nii.gz,1] -r a.mat {SYN} -o o_"), "-r given 2 times is not supported: FastWarp starts from one initial transform."),
             (format!("-r [x.nii.gz,m.nii.gz,1] {SYN} -o o_"), "-r [x.nii.gz,m.nii.gz,1] with images other than the first metric's is not supported: FastWarp computes the centres of mass on the images of the first metric."),
             (format!("-r warp.nii.gz {SYN} -o o_"), "-r with a displacement field is not supported: FastWarp starts from one affine transform (.mat, .txt)."),
-            (full("-u 1"), "-u 1 is not supported: FastWarp has no histogram matching."),
             (full("-u"), "-u needs a value, 0 or 1"),
             (full("--minc 1"), "--minc 1 is not supported: FastWarp writes ITK transform files."),
             (full("--foo 1"), "unknown option --foo"),
-            (full("-x [f.nii.gz,m.nii.gz]"), "a moving-image mask on the Rigid stage (--masks) is not supported: FastWarp applies a moving-image mask to SyN stages only; give NULL as the moving mask of that stage."),
-            (full("-x [NULL,NULL] -x [a.nii,m.nii] -x [a.nii,m.nii]"), "a moving-image mask on the Affine stage (--masks) is not supported: FastWarp applies a moving-image mask to SyN stages only; give NULL as the moving mask of that stage."),
             (full("-x [NULL,m.mha]"), "image m.mha is not supported: FastWarp reads and writes NIfTI images (.nii, .nii.gz) only."),
             (full("-x NULL -x NULL -x a.nii -x NULL"), "--masks is given 4 times for 3 stages: give it once or once per stage"),
             (full("-x a.mha"), "image a.mha is not supported: FastWarp reads and writes NIfTI images (.nii, .nii.gz) only."),

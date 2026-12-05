@@ -20,8 +20,9 @@
 // limitations under the License.
 //
 // Portions derived from ITK `itkMattesMutualInformationImageToImageMetricv4.hxx`
-// (`Initialize`: intensity ranges over the sampled points, or over the voxels of the fixed and
-// the moving image inside their masks for dense sampling, padding, bin sizes and normalised
+// (`Initialize`: the fixed intensity range over the sampled points, or over the fixed voxels
+// inside the fixed mask for dense sampling, the moving range over the moving voxels inside the
+// moving mask for both, padding, bin sizes and normalised
 // minima; `ComputeSingleFixedImageParzenWindowIndex`; `GetValueCommonAfterThreadedExecution`;
 // `ComputeResults` for a global transform and its local-support branch with `m_PRatioArray`),
 // `itkMattesMutualInformationImageToImageMetricv4GetValueAndDerivativeThreader.hxx`
@@ -51,7 +52,7 @@ use crate::error::{invalid, Result};
 use crate::grid::Grid;
 use crate::interp::{central_difference_at_point, linear_at_point};
 use crate::linalg::Vec3;
-use crate::mask::nearest_voxel;
+use crate::mask::{nearest_voxel, MaskVolume};
 use crate::metric::cc::NO_VOXEL_IN_MASKS;
 use crate::transform::{LinearMovingTransform, TransformChain};
 use crate::volume::Volume;
@@ -125,9 +126,10 @@ pub struct MiBinning {
     pub fixed_min: f64,
     /// Fixed intensity maximum over the sampled points (nearest voxel).
     pub fixed_max: f64,
-    /// Moving intensity minimum over the whole moving image.
+    /// Moving intensity minimum over the whole moving image (over the moving voxels inside the
+    /// moving mask, when the metric has one).
     pub moving_min: f64,
-    /// Moving intensity maximum over the whole moving image.
+    /// Moving intensity maximum, measured like the minimum.
     pub moving_max: f64,
     /// `(fixed_max - fixed_min) / (bins - 4)`.
     pub fixed_bin_size: f64,
@@ -171,6 +173,34 @@ fn masked_range(image: &Volume<f64>, mask: Option<&Volume<f64>>) -> Option<(f64,
             mask_inside(m, grid.index_to_point([i as f64, j as f64, k as f64])).then_some(data[idx])
         })),
     }
+}
+
+fn mask_volume_range(image: &Volume<f64>, mask: &MaskVolume) -> Option<(f64, f64)> {
+    let grid = image.grid();
+    let data = image.data();
+    let partial: Vec<Option<(f64, f64)>> = (0..data.len())
+        .into_par_iter()
+        .with_min_len(SAMPLE_CHUNK)
+        .fold(
+            || None,
+            |r: Option<(f64, f64)>, idx| {
+                let v = data[idx];
+                let [i, j, k] = grid.ijk(idx);
+                if !v.is_finite()
+                    || !mask.is_inside(grid.index_to_point([i as f64, j as f64, k as f64]))
+                {
+                    return r;
+                }
+                Some(r.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))))
+            },
+        )
+        .collect();
+    partial
+        .into_iter()
+        .flatten()
+        .fold(None, |r: Option<(f64, f64)>, (lo, hi)| {
+            Some(r.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))))
+        })
 }
 
 fn nearest_index_value(vol: &Volume<f64>, p: Vec3) -> Option<f64> {
@@ -217,6 +247,21 @@ impl MiBinning {
         fixed_transform: &TransformChain,
         bins: usize,
     ) -> Result<Self> {
+        Self::with_moving_mask(fixed, moving, samples, fixed_transform, bins, None)
+    }
+
+    /// [`MiBinning::new`] with a moving-image mask: the moving range is measured over the moving
+    /// voxels whose centres lie inside `moving_mask` (ITK's `Initialize` with a moving mask, for
+    /// sampled and dense metrics alike). Fails as `new` and when no finite moving voxel lies
+    /// inside the mask.
+    pub fn with_moving_mask(
+        fixed: &Volume<f64>,
+        moving: &Volume<f64>,
+        samples: &[Vec3],
+        fixed_transform: &TransformChain,
+        bins: usize,
+        moving_mask: Option<&MaskVolume>,
+    ) -> Result<Self> {
         if bins <= 2 * PADDING {
             return Err(invalid(
                 "mattes",
@@ -233,8 +278,16 @@ impl MiBinning {
                 "the fixed image is constant over the samples",
             ));
         }
-        let moving_range = finite_range(moving.data().iter().copied())
-            .ok_or_else(|| invalid("mattes", "the moving image has no finite voxel"))?;
+        let moving_range = match moving_mask {
+            None => finite_range(moving.data().iter().copied()),
+            Some(m) => mask_volume_range(moving, m),
+        }
+        .ok_or_else(|| {
+            invalid(
+                "mattes",
+                empty_range_message("moving", moving_mask.is_some()),
+            )
+        })?;
         Self::from_ranges(bins, (fixed_min, fixed_max), moving_range)
     }
 
@@ -333,6 +386,9 @@ pub struct MiInputs<'a> {
     /// The fixed-axis bin of each sample, from [`crate::linear::prepare_samples`], valid only
     /// while `fixed_transform` is the identity; `None` interpolates the fixed image per sample.
     pub fixed_bin: Option<&'a [u32]>,
+    /// The moving-image mask: a sample whose mapped moving point lies outside it (nearest voxel,
+    /// [`MaskVolume::is_inside`]) contributes nothing. `None` tests nothing.
+    pub moving_mask: Option<&'a MaskVolume>,
 }
 
 /// Result of one evaluation.
@@ -394,6 +450,9 @@ fn accumulate(
             }
         };
         let mp = moving_map.apply(*s);
+        if inp.moving_mask.is_some_and(|m| !m.is_inside(mp)) {
+            continue;
+        }
         let Some(mv) = linear_at_point(inp.moving, mp) else {
             continue;
         };
@@ -438,8 +497,8 @@ fn accumulate(
 
 impl MattesMi {
     /// Evaluates the metric. A sample contributes when its mapped fixed and moving points lie
-    /// inside the image buffers and the interpolated moving value is within the moving image's
-    /// intensity range. Fails when no sample contributes or the joint PDF sums to zero.
+    /// inside the image buffers, its moving point inside the moving mask (when given), and the
+    /// interpolated moving value is within the moving image's intensity range. Fails when no sample contributes or the joint PDF sums to zero.
     pub fn evaluate(
         &self,
         binning: &MiBinning,
@@ -871,6 +930,7 @@ mod tests {
                     fixed_transform: &id,
                     moving_transform: &mv,
                     fixed_bin: None,
+                    moving_mask: None,
                 },
                 false,
             )
@@ -922,6 +982,7 @@ mod tests {
                         fixed_transform: &id,
                         moving_transform: &mv,
                         fixed_bin: None,
+                        moving_mask: None,
                     },
                     false,
                 )
@@ -953,6 +1014,7 @@ mod tests {
                         fixed_transform: &id,
                         moving_transform: &mv,
                         fixed_bin: None,
+                        moving_mask: None,
                     },
                     false,
                 )
@@ -998,6 +1060,7 @@ mod tests {
                         fixed_transform: &id,
                         moving_transform: t,
                         fixed_bin: None,
+                        moving_mask: None,
                     },
                     d,
                 )
@@ -1085,6 +1148,7 @@ mod tests {
                 fixed_transform: &id,
                 moving_transform: &far,
                 fixed_bin: None,
+                moving_mask: None,
             },
             true,
         );
@@ -1114,6 +1178,7 @@ mod tests {
                         fixed_transform: &id,
                         moving_transform: &mv,
                         fixed_bin: None,
+                        moving_mask: None,
                     },
                     true,
                 )

@@ -33,6 +33,7 @@
 use fastwarp_core::Stopwatch;
 use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
@@ -98,6 +99,11 @@ pub struct LinearRecipe {
     /// Fixed-image mask (`--masks [fixed,NULL]`), evaluated in physical space during sample
     /// generation and by the metric. `None` samples the whole virtual domain.
     pub mask: Option<MaskVolume>,
+    /// Moving-image mask (`--masks [fixed,moving]`): a sample counts only when the moving
+    /// transform maps it inside this mask (nearest voxel, physical space), as ITK's
+    /// `TransformAndEvaluateMovingPoint` tests it, and the moving intensity range of the metric
+    /// is measured over the moving voxels inside it. `None` uses the whole moving image.
+    pub moving_mask: Option<MaskVolume>,
     /// Keep the smoothed image pairs of the earlier levels in the [`SmoothCache`] so a chained
     /// stage reuses them. A single CT → anchor stage turns this off to bound host memory: a
     /// 512×512×300 CT is 78.6 M voxels (≈ 0.63 GB per `f64` copy). With the cache on, the retained
@@ -123,6 +129,7 @@ impl LinearRecipe {
             sampling_percentage: COHORT_MI_SAMPLING,
             seed: COHORT_RANDOM_SEED,
             mask: None,
+            moving_mask: None,
             cache_smoothed_images: true,
         }
     }
@@ -130,6 +137,12 @@ impl LinearRecipe {
     /// The same recipe with a fixed-image mask.
     pub fn with_mask(mut self, mask: MaskVolume) -> Self {
         self.mask = Some(mask);
+        self
+    }
+
+    /// The same recipe with a moving-image mask.
+    pub fn with_moving_mask(mut self, mask: MaskVolume) -> Self {
+        self.moving_mask = Some(mask);
         self
     }
 
@@ -244,6 +257,9 @@ pub struct PreparedSamples {
     pub fixed_bin: Vec<u32>,
     /// Intensity ranges and bin geometry of the level.
     pub binning: MiBinning,
+    /// The moving-image mask every evaluation tests the mapped samples against; `None` without
+    /// one.
+    pub moving_mask: Option<Arc<MaskVolume>>,
 }
 
 /// ITK's metric initialisation for a level: fixed range over the samples, moving range over the
@@ -254,7 +270,27 @@ pub fn prepare_samples(
     samples: &[Vec3],
     bins: usize,
 ) -> Result<PreparedSamples> {
-    let binning = MiBinning::new(fixed, moving, samples, &TransformChain::new(), bins)?;
+    prepare_samples_masked(fixed, moving, samples, bins, None)
+}
+
+/// [`prepare_samples`] with a moving-image mask: the moving range is measured over the moving
+/// voxels whose centres lie inside the mask, and the mask goes with the samples to every
+/// evaluation of the level.
+pub fn prepare_samples_masked(
+    fixed: &Volume<f64>,
+    moving: &Volume<f64>,
+    samples: &[Vec3],
+    bins: usize,
+    moving_mask: Option<Arc<MaskVolume>>,
+) -> Result<PreparedSamples> {
+    let binning = MiBinning::with_moving_mask(
+        fixed,
+        moving,
+        samples,
+        &TransformChain::new(),
+        bins,
+        moving_mask.as_deref(),
+    )?;
     let kept: Vec<Option<u32>> = samples
         .par_iter()
         .map(|s| {
@@ -275,6 +311,7 @@ pub fn prepare_samples(
         points,
         fixed_bin,
         binning,
+        moving_mask,
     })
 }
 
@@ -350,6 +387,7 @@ impl CpuLevel<'_> {
             fixed_transform: &self.chain,
             moving_transform: t,
             fixed_bin: Some(&self.samples.fixed_bin),
+            moving_mask: self.samples.moving_mask.as_deref(),
         };
         let mi = MattesMi {
             bins: self.samples.binning.bins,
@@ -640,7 +678,10 @@ impl SmoothCache {
         self.plan_active = true;
         self.plan_pair = Some(pair);
         for recipe in stages {
-            if recipe.mask.is_some() || !recipe.cache_smoothed_images {
+            if recipe.mask.is_some()
+                || recipe.moving_mask.is_some()
+                || !recipe.cache_smoothed_images
+            {
                 continue;
             }
             let mut seeds = SeedSequence::new(recipe.seed);
@@ -847,9 +888,7 @@ fn next_level_prefetch(
     let smooth = sigma > 0.0
         && sigma.to_bits() != recipe.smoothing_sigmas[next - 1].to_bits()
         && !cache.has_smoothed(pair, sigma, recipe.sigma_units);
-    let samples = recipe
-        .mask
-        .is_none()
+    let samples = (recipe.mask.is_none() && recipe.moving_mask.is_none())
         .then(|| SampleKey {
             pair,
             sigma: sigma.to_bits(),
@@ -902,6 +941,7 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
         optimised: start,
     };
     let mut levels = Vec::with_capacity(recipe.levels());
+    let moving_mask = recipe.moving_mask.clone().map(Arc::new);
     for level in 0..recipe.levels() {
         check_cancel(cancel)?;
         let t0 = Stopwatch::start();
@@ -909,7 +949,8 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
             shrink_factors_per_dimension(recipe.shrink_factors[level], fixed_grid.spacing());
         let grid = level_virtual_grid(&fixed_grid, factors)?;
         let sigma = recipe.smoothing_sigmas[level];
-        let reuse = recipe.mask.is_none() && recipe.cache_smoothed_images;
+        let reuse =
+            recipe.mask.is_none() && recipe.moving_mask.is_none() && recipe.cache_smoothed_images;
         let sample_key = reuse.then(|| SampleKey {
             pair: PairId::of(fixed, moving),
             sigma: sigma.to_bits(),
@@ -953,7 +994,13 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
                 let skip = degenerate_level(&fixed_s, &raw);
                 let prepared = match skip {
                     Some(_) => None,
-                    None => Some(prepare_samples(&fixed_s, &moving_s, &raw, recipe.bins)?),
+                    None => Some(prepare_samples_masked(
+                        &fixed_s,
+                        &moving_s,
+                        &raw,
+                        recipe.bins,
+                        moving_mask.clone(),
+                    )?),
                 };
                 (prepared, skip, raw.len())
             }

@@ -23,10 +23,10 @@
 // the derivative contribution of one sample, with the `pRatio` factor applied per sample instead of
 // per histogram cell. See `docs/THIRD_PARTY_PORTS.md`.
 
-@group(0) @binding(2) var<storage, read> ratio: array<f32>;
-@group(0) @binding(3) var<storage, read> gk: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read_write> dpart: array<f32>;
-@group(0) @binding(5) var<uniform> u: MiU;
+@group(0) @binding(3) var<storage, read> ratio: array<f32>;
+@group(0) @binding(4) var<storage, read> gk: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> dpart: array<f32>;
+@group(0) @binding(6) var<uniform> u: MiU;
 
 var<workgroup> red: array<f32, 3072>;
 

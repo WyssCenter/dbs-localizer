@@ -772,15 +772,6 @@ def _uses_extras(t: str, script: dict[str, Any] | None) -> bool:
     return t == "SyNOnly" or (script is not None and script["subtype"] in ("s", "sr", "so"))
 
 
-def _moving_mask_on_linear_stage(t: str, script: dict[str, Any] | None, a: dict[str, Any]) -> bool:
-    """Whether ANTsPy gives the moving mask to a Rigid or Affine stage: the one ``-x`` of an
-    ``antsRegistrationSyN[...]`` type reaches every stage, the last stage of a linear type is
-    linear, and ``mask_all_stages`` gives the masks to the early linear stages as well."""
-    if script is not None:
-        return script["subtype"] != "so"
-    return t in _LINEAR or (bool(a["mask_all_stages"]) and t in _EARLY_MASKS)
-
-
 def _validate(ants: Any, a: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     """ANTsPy's own checks in ANTsPy's order, then FastWarp's; returns the type of transform
     as ANTsPy normalizes it and the parts of an ``antsRegistrationSyN[...]`` type."""
@@ -857,17 +848,6 @@ def _validate(ants: Any, a: dict[str, Any]) -> tuple[str, dict[str, Any] | None]
             if not ants.is_image(a[key]):
                 raise ValueError(f"fastwarp.ants.registration: {key} must be an ANTsImage")
             _check_image(a[key], key)
-    if a["moving_mask"] is not None and _moving_mask_on_linear_stage(t, script, a):
-        when = f"type_of_transform={t!r}"
-        if script is None and t not in _LINEAR:
-            when += " and mask_all_stages=True"
-        raise _unsupported(
-            _REG,
-            "moving_mask",
-            a["moving_mask"],
-            f"with {when} ANTsPy applies the moving mask to a Rigid or Affine stage, and "
-            "FastWarp applies a moving mask to SyN stages only",
-        )
     restrict = a["restrict_transformation"]
     if restrict is not None and not (
         isinstance(restrict, (tuple, list)) and all(_same(r, 1) for r in restrict)
@@ -877,13 +857,6 @@ def _validate(ants: Any, a: dict[str, Any]) -> tuple[str, dict[str, Any] | None]
             "restrict_transformation",
             restrict,
             "FastWarp cannot restrict transform components",
-        )
-    if a["use_legacy_histogram_matching"] and script is None:
-        raise _unsupported(
-            _REG,
-            "use_legacy_histogram_matching",
-            a["use_legacy_histogram_matching"],
-            "FastWarp has no histogram matching",
         )
     if a["multivariate_extras"] is not None and _uses_extras(t, script):
         if t == "SyNOnly":
@@ -1085,10 +1058,9 @@ def registration(
         stage, and to the earlier stages too with ``mask_all_stages`` (the one mask option of an
         ``antsRegistrationSyN[...]`` type reaches every stage).
     moving_mask : ANTsImage, optional
-        Moving-image mask (non-zero voxels inside), on any grid, applied as ``mask`` is. FastWarp
-        applies a moving mask to SyN stages only, so it is refused where ANTsPy would give it to a
-        Rigid or Affine stage: with a linear type, with ``mask_all_stages=True``, and with
-        ``antsRegistrationSyN[...]`` types other than ``[so]``.
+        Moving-image mask (non-zero voxels inside), on any grid, applied as ``mask`` is. A Rigid or
+        Affine stage that gets it counts a sample only when the transform maps it inside this
+        mask, as ``antsRegistration --masks [fixed,moving]`` does.
     mask_all_stages : bool, default False
         As in ANTsPy: apply the masks to every stage, not only to the last one.
     grad_step, flow_sigma, total_sigma : float
@@ -1130,7 +1102,9 @@ def registration(
         Field files in ``float32`` (``True``) or ``float64``; FastWarp computes in ``float32``
         on the GPU either way.
     use_legacy_histogram_matching : bool, default False
-        ``True`` is not supported.
+        ``True`` matches the histogram of each moving image to its fixed image before the
+        registration (``antsRegistration --use-histogram-matching 1``), as ANTs does after the
+        intensity rescaling. Not used by the ``antsRegistrationSyN[...]`` types.
     iso_mm : float, optional
         Keyword only, FastWarp only. Voxel size of the registration grid in millimetres; by
         default the fixed image's smallest spacing.

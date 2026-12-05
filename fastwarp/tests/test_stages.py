@@ -216,9 +216,10 @@ def test_the_capacity_check_follows_the_chain(tmp_path, monkeypatch):
         ({"stages": []}, "is empty"),
         ({"stages": [{"transform": "syn"}, {"transform": "rigid"}]}, "linear stage after a SyN"),
         (
-            {"stages": [{"transform": "affine", "moving_mask": False}]},
-            r"\['moving_mask'\] is not supported on a linear stage",
+            {"stages": [{"transform": "affine", "moving_mask": "no"}]},
+            r"\['moving_mask'\]: expected true or false",
         ),
+        ({"histogram_matching": 1}, r"recipe\['histogram_matching'\]: expected true or false"),
         ({"stages": [{"transform": "syn", "fixed_mask": "yes"}]}, "expected true or false"),
         (
             {
@@ -316,7 +317,7 @@ def test_two_syn_stages_with_mask_switches_run_and_report_each_stage(tmp_path):
     stages = whole["recipe"]["stages"]
     assert [s["transform"] for s in stages] == ["affine", "syn", "syn"]
     assert [s["fixed_mask"] for s in stages] == [True, False, True]
-    assert [s.get("moving_mask") for s in stages] == [None, True, True]
+    assert [s["moving_mask"] for s in stages] == [True, True, True]
     names = [Path(f).name for f in whole["files"]]
     assert names == ["w_Composite.h5", "w_InverseComposite.h5", "w_0GenericAffine.mat"]
     refined = g.register_syn(
@@ -350,7 +351,7 @@ def test_a_mask_no_stage_uses_is_refused_before_any_work(tmp_path, monkeypatch):
     off = {"stages": [{"transform": "syn", **SYN, "fixed_mask": False, "moving_mask": False}]}
     for kw, match in (
         ({"fixed_mask": phantom()}, "every stage of the recipe switches it off"),
-        ({"moving_mask": phantom()}, "every SyN stage of the recipe switches it off"),
+        ({"moving_mask": phantom()}, "every stage of the recipe switches it off"),
     ):
         with pytest.raises(ValueError, match=match):
             g.register_syn(phantom(), phantom(), tmp_path / "x_", iso_mm=SPACING, recipe=off, **kw)

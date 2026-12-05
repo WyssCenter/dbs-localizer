@@ -17,7 +17,7 @@ another start and other stages, for example only the linear ones. All parameters
 | `recipe` | `None` | The registration schedule; `None` uses the default. See [Recipes](recipes.md). |
 | `outputs` | `"composite"` | Which transform files to write: `"composite"`, `"split"` or `"both"`, one of {data}`~fastwarp.OUTPUT_LAYOUTS`. See [Output files](outputs.md). |
 | `fixed_mask` | `None` | A mask in the fixed image's space; every stage uses only the voxels inside it (see [Masks](#masks)). |
-| `moving_mask` | `None` | A mask in the moving image's space; the SyN stage uses only the voxels inside it (see [Masks](#masks)). |
+| `moving_mask` | `None` | A mask in the moving image's space; every stage uses only the voxels inside it (see [Masks](#masks)). |
 | `linear_check_mask` | `None` | A mask in the fixed image's space, usually the template's brain, that checks the rigid and affine stages against a wrong match (see [Scans that reach below the brain](#scans-that-reach-below-the-brain)). Not part of ANTs. |
 
 ## What happens in a run
@@ -45,7 +45,9 @@ the CPU.
    Then its intensities are {term}`winsorized <winsorize>`: by default the darkest 0.5 % and the
    brightest 0.5 % of the voxels are clipped to the 0.005 and 0.995 quantiles, and the result is
    rescaled to [0, 1]. The recipe key `"winsorize"` changes the quantiles, or with `None` only
-   rescales (see [Winsorizing](recipes.md#winsorizing)). There is no histogram matching.
+   rescales (see [Winsorizing](recipes.md#winsorizing)). With the recipe key `"histogram_matching"`
+   the moving image of each channel is then matched to the histogram of its fixed image (see
+   [Histogram matching](recipes.md#histogram-matching)); by default there is none.
 3. **Start.** By default the {term}`centres of mass <centre of mass>` of the first fixed and the
    first moving image give the starting translation, as
    `antsRegistration --initial-moving-transform [fixed,moving,1]` does. They are computed on the
@@ -185,14 +187,14 @@ The file names are placeholders for your own images. A mask can be an `ANTsImage
 `(array, spacing, origin, direction)`, on any grid; its non-zero voxels are inside.
 
 - `moving_mask` is in the space of the moving image, for example the subject's scan without its
-  cavity (`cavity == 0`, everything but the cavity). The SyN stages use it; the rigid and affine
-  stages do not, and a recipe without a SyN stage refuses it. A moving mask for the linear stages
-  will follow.
+  cavity (`cavity == 0`, everything but the cavity). Every stage uses it: a rigid or affine
+  stage counts a sample only when its transform maps the sample inside the mask, and the SyN
+  stages use only the voxels inside it. A recipe that switches it off in every stage refuses it.
 - `fixed_mask` is in the space of the fixed image, for example the template's brain. Every stage
   uses it: the linear stages sample only inside it, as a [linear fit](linear.md#masks) does, and
   the SyN stages use only the voxels inside it.
 - A [stage-list recipe](recipes.md#mask-switches) can switch either mask off for single stages:
-  `"fixed_mask": False` on a stage, `"moving_mask": False` on a SyN stage. Both default to
+  `"fixed_mask": False` or `"moving_mask": False` on a stage. Both default to
   `True`, so a mask applies to every stage it is allowed on, as `antsRegistration --masks` given
   once. A mask that every stage switches off is refused. With switches, a second SyN stage can
   refine the deformation inside a region of the template only (a "subcortical refine", see
@@ -214,6 +216,8 @@ The file names are placeholders for your own images. A mask can be an `ANTsImage
 - Where a level's voxel centre lies exactly halfway between two mask voxels (a mask on the fixed
   image's grid at an even shrink factor), the GPU's 32-bit arithmetic can pick the other voxel
   than ANTs' 64-bit arithmetic does, so the mask's edge can move by one mask voxel in places.
+  The same holds for the moving mask of the rigid and affine stages, which the GPU tests at the
+  nearest mask voxel of each mapped sample in 32-bit arithmetic.
 - Masks need more GPU memory: each mask is kept on its own grid (4 bytes per mask voxel), and
   each level needs about 13 bytes more per voxel (see [GPU and memory](gpu.md#what-fits)). Pass
   the masks to {func}`~fastwarp.fits_gpu` to check.

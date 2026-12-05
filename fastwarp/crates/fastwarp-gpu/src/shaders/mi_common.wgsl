@@ -19,9 +19,12 @@
 // limitations under the License.
 //
 // Portions derived from ITK `itkLinearInterpolateImageFunction.h`, `itkImageFunction.hxx` (`IsInsideBuffer`),
-// `itkCentralDifferenceImageFunction.hxx` and the per-point steps of
+// `itkCentralDifferenceImageFunction.hxx`, the per-point steps of
 // `itkMattesMutualInformationImageToImageMetricv4GetValueAndDerivativeThreader.hxx`
-// (`ProcessPoint`). See `docs/THIRD_PARTY_PORTS.md`.
+// (`ProcessPoint`), and the moving-mask test of `itkImageToImageMetricv4.hxx`
+// (`TransformAndEvaluateMovingPoint`) with `itkImageMaskSpatialObject.hxx`
+// (`IsInsideInObjectSpace`: nearest voxel, buffer test, non-zero). See
+// `docs/THIRD_PARTY_PORTS.md`.
 
 struct MiU {
     dims: vec4<u32>,
@@ -34,6 +37,10 @@ struct MiU {
     oz: vec4<f32>,
     gscale: vec4<f32>,
     rng: vec4<f32>,
+    mdims: vec4<u32>,
+    m0: vec4<f32>,
+    m1: vec4<f32>,
+    m2: vec4<f32>,
 }
 
 struct Hit {
@@ -47,6 +54,7 @@ struct Hit {
 
 @group(0) @binding(0) var<storage, read> samples: array<vec4<u32>>;
 @group(0) @binding(1) var<storage, read> moving: array<f32>;
+@group(0) @binding(2) var<storage, read> moving_mask: array<u32>;
 
 fn inside(c: vec3<f32>, nx: u32, ny: u32, nz: u32) -> bool {
     let hi = vec3<f32>(f32(nx) - 0.5, f32(ny) - 0.5, f32(nz) - 0.5);
@@ -81,6 +89,24 @@ fn tri(c: vec3<f32>, nx: u32, ny: u32, nz: u32) -> f32 {
     return c0 + (c1 - c0) * t.z;
 }
 
+fn in_moving_mask(p: vec3<f32>, u: MiU) -> bool {
+    if (u.mdims.w == 0u) {
+        return true;
+    }
+    let c = vec3<f32>(
+        dot(u.m0.xyz, p) + u.m0.w,
+        dot(u.m1.xyz, p) + u.m1.w,
+        dot(u.m2.xyz, p) + u.m2.w,
+    );
+    let r = floor(c + vec3<f32>(0.5));
+    let hi = vec3<f32>(f32(u.mdims.x), f32(u.mdims.y), f32(u.mdims.z));
+    if (!(all(r >= vec3<f32>(0.0)) && all(r < hi))) {
+        return false;
+    }
+    let i = u32(r.x) + u.mdims.x * (u32(r.y) + u.mdims.y * u32(r.z));
+    return (moving_mask[i >> 5u] & (1u << (i & 31u))) != 0u;
+}
+
 fn locate(i: u32, u: MiU) -> Hit {
     var h: Hit;
     h.ok = false;
@@ -96,7 +122,7 @@ fn locate(i: u32, u: MiU) -> Hit {
         dot(u.t1.xyz, p) + u.t1.w,
         dot(u.t2.xyz, p) + u.t2.w,
     );
-    if (!inside(c, u.dims.x, u.dims.y, u.dims.z)) {
+    if (!inside(c, u.dims.x, u.dims.y, u.dims.z) || !in_moving_mask(p, u)) {
         return h;
     }
     let v = tri(c, u.dims.x, u.dims.y, u.dims.z);
