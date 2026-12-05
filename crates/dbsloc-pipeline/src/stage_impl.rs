@@ -40,7 +40,6 @@ use crate::ants_argv::{
 };
 use crate::bids::Subject;
 use crate::bundled_bin::find_binary;
-use crate::checkreg::{run_brainshift_checkreg, BrainshiftPaths};
 use crate::coreg_multistart::{
     ct_head_centroid_lps, fixed_head_centroid_lps, fixed_mask_path, fixed_registration_mask,
     load_volume, load_volume_with_header, multistart_record, multistart_work_paths,
@@ -714,7 +713,7 @@ pub(crate) fn method_log_base(method: &str, engine: &str) -> Map<String, Value> 
     m
 }
 
-fn write_method_log(path: &Path, log: Map<String, Value>) -> PipelineResult<()> {
+pub(crate) fn write_method_log(path: &Path, log: Map<String, Value>) -> PipelineResult<()> {
     let text = serde_json::to_string_pretty(&Value::Object(log))?;
     write_replacing(
         path,
@@ -1641,7 +1640,7 @@ fn native_coreg_err(
     ))
 }
 
-fn linear_levels(stage: &LinearStageResult) -> Value {
+pub(crate) fn linear_levels(stage: &LinearStageResult) -> Value {
     json!(stage
         .levels
         .iter()
@@ -2453,7 +2452,7 @@ fn norm_channels_json(
     Value::Object(m)
 }
 
-fn reg_record(reg: &RegChoice, extra: Option<Map<String, Value>>) -> Map<String, Value> {
+pub(crate) fn reg_record(reg: &RegChoice, extra: Option<Map<String, Value>>) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("reg_backend".into(), json!(reg.resolution.as_str()));
     m.insert("reg_requested".into(), json!(reg.requested.as_str()));
@@ -3388,111 +3387,6 @@ fn apply_postop_to_template(
     exec(&argv)
 }
 
-pub const SCRF_STUB_RESULT: &str = "plan:scrf:subprocess_not_implemented";
-const SCRF_ENV: [&str; 5] = [
-    "DBSLOC_SCRF_MOVING",
-    "DBSLOC_SCRF_REFERENCE",
-    "DBSLOC_SCRF_OUTPUT",
-    "DBSLOC_SCRF_WARP",
-    "DBSLOC_SCRF_AFFINE",
-];
-
-pub fn run_brainshift(
-    sub: &Subject,
-    opts: &RunOptions,
-    review: Option<&crate::checkreg::ReviewSetup>,
-    cancel: Option<&AtomicBool>,
-    tx: Option<&mpsc::Sender<RunEvent>>,
-) -> PipelineResult<StageOutcome> {
-    let on = std::env::var("DBSLOC_SCRF_ANTS")
-        .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
-    if !on {
-        return Ok(StageOutcome::skipped_as(
-            "brainshift: subcortical refinement not implemented (specs/04); DBSLOC_SCRF_ANTS=1 \
-             applies an existing transform",
-            SCRF_STUB_RESULT,
-        ));
-    }
-    let vals: Vec<String> = SCRF_ENV
-        .iter()
-        .map(|k| std::env::var(k).unwrap_or_default().trim().to_owned())
-        .collect();
-    if vals.iter().any(String::is_empty) {
-        return Err(PipelineError::Message(
-            "scrf: DBSLOC_SCRF_ANTS=1 requires DBSLOC_SCRF_MOVING, DBSLOC_SCRF_REFERENCE, \
-             DBSLOC_SCRF_OUTPUT, DBSLOC_SCRF_WARP, DBSLOC_SCRF_AFFINE"
-                .into(),
-        ));
-    }
-    let [mov, refe, out, warp, aff] = [0, 1, 2, 3, 4].map(|i| PathBuf::from(&vals[i]));
-    let exe = find_binary("antsApplyTransforms").ok_or_else(|| {
-        PipelineError::Message("antsApplyTransforms: binary not found (bundled or PATH)".into())
-    })?;
-    for t in [&warp, &aff] {
-        if !t.is_file() {
-            return Err(PipelineError::Message(format!(
-                "antsApplyTransforms: missing {}",
-                t.display()
-            )));
-        }
-    }
-    if !mov.is_file() || !refe.is_file() {
-        return Err(PipelineError::Message(
-            "antsApplyTransforms: moving or reference file missing".into(),
-        ));
-    }
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let staged = Staged::new(vec![out.clone()])?;
-    let version = crate::bundled_bin::ants_version(&exe);
-    let mut cmd = Command::new(exe);
-    cmd.args(["-d", "3", "-i"])
-        .arg(absolute(&mov))
-        .arg("-r")
-        .arg(absolute(&refe))
-        .arg("-o")
-        .arg(absolute(&staged.tmp(&out)))
-        .args(["-n", "Linear", "-t"])
-        .arg(format!("[{},0]", absolute(&warp).display()))
-        .arg("-t")
-        .arg(format!("[{},0]", absolute(&aff).display()));
-    if let Some(env) = ants_env(opts.ants_max_threads) {
-        cmd.envs(env);
-    }
-    let res = spawn_logged(&mut cmd, "brainshift", cancel, tx).map_err(|e| match e {
-        PipelineError::ToolFailed {
-            code, stderr_tail, ..
-        } => PipelineError::Message(format!("antsApplyTransforms (code {code}): {stderr_tail}")),
-        other => other,
-    });
-    staged.finish(res, Some(&stage_lock(sub, "brainshift")))?;
-    let mut mlog = method_log_base("scrf", "ants");
-    mlog.insert("moving".into(), path_json(&mov));
-    mlog.insert("reference".into(), path_json(&refe));
-    mlog.insert("output".into(), path_json(&out));
-    mlog.insert("warp".into(), path_json(&warp));
-    mlog.insert("affine".into(), path_json(&aff));
-    if let Some(v) = version {
-        mlog.insert("ants_version".into(), json!(v));
-    }
-    write_method_log(&derivatives::brainshift_method_log(sub), mlog)?;
-    if opts.checkreg {
-        let bs = BrainshiftPaths {
-            anat_moving: mov,
-            anat_anchor: refe,
-            anat_scrf: Some(out.clone()),
-            log_method: derivatives::brainshift_method_log(sub),
-        };
-        run_brainshift_checkreg(sub, opts, &bs, review, cancel, tx).map_err(PipelineError::from)?;
-    }
-    Ok(StageOutcome::done(format!(
-        "ok:scrf:ants_apply:{}",
-        file_name_of(&out)
-    )))
-}
-
 const NO_ELECTRODE_MSG: &str = "no electrode model set; pass el_model in RunOptions (CLI \
      `--el-model '<name>'`, GUI reconstruct panel) or set elmodel in the subject's \
      prefs/sub-<id>_desc-uiprefs.mat";
@@ -3695,6 +3589,7 @@ pub(crate) fn finish_reconstruction(
     if let Some(k) = kept {
         crate::manual_correction::merge_kept_sides(reco, k);
     }
+    apply_brainshift(sub, opts, reco, space, cancel, tx)?;
     crate::manual_correction::record_reconstruct_inputs(sub, reco, &mut |line| log(tx, line));
     let outcome = write_reconstruction(sub, opts, reco, kept, cancel, tx)?;
     if let Ok(text) = std::fs::read_to_string(sub.reconstruction_json()) {
@@ -3709,6 +3604,84 @@ pub(crate) fn finish_reconstruction(
         }
     }
     Ok(outcome)
+}
+
+/// `specs/18` §7.2: the `scrf` block and the template block follow the subject's brain-shift
+/// correction; a template block built with another state is recomputed from the native block.
+fn apply_brainshift(
+    sub: &Subject,
+    opts: &RunOptions,
+    reco: &mut Value,
+    space: EditSpace,
+    cancel: Option<&AtomicBool>,
+    tx: Option<&mpsc::Sender<RunEvent>>,
+) -> PipelineResult<()> {
+    let correction =
+        crate::brainshift::active(sub).map_err(|e| recon_err(PipelineError::Message(e)))?;
+    if let Some(note) = correction
+        .as_ref()
+        .and_then(|c| crate::brainshift::unapproved_note(sub, c))
+    {
+        log(tx, note);
+    }
+    let native = reco
+        .get("native")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+        .cloned();
+    let was_active = read_json_file(&sub.reconstruction_json())
+        .and_then(|r| r["meta"]["brainshift"]["active"].as_bool())
+        .unwrap_or(false);
+    if let (EditSpace::Native, Some(native)) = (space, native) {
+        if correction.is_some() || was_active {
+            let warper = subject_point_warper(sub, opts, cancel, &mut |line| log(tx, line))
+                .map_err(|e| recon_err(PipelineError::Message(e.to_string())))?;
+            let (mni, _) = crate::ct_recon::warp_sides_reporting(&native, warper.as_ref())
+                .map_err(|e| {
+                    recon_err(PipelineError::Message(format!(
+                        "E_RECON_warp: native to template: {e}"
+                    )))
+                })?;
+            if let Some(obj) = reco.as_object_mut() {
+                let block = obj.entry("mni").or_insert_with(|| json!({}));
+                if let Some(block) = block.as_object_mut() {
+                    for (key, side) in mni {
+                        match block.get_mut(&key).and_then(Value::as_object_mut) {
+                            Some(old) => {
+                                for field in ["coords_mm", "trajectory", "markers", "trajvector"] {
+                                    if let Some(v) = side.get(field) {
+                                        old.insert(field.to_owned(), v.clone());
+                                    }
+                                }
+                                old.remove("coords_mm_warped");
+                            }
+                            None => {
+                                block.insert(key, side);
+                            }
+                        }
+                    }
+                }
+            }
+            crate::template_contacts::recompute_template_contacts(
+                reco,
+                "mni",
+                None,
+                &|_| crate::template_contacts::WarpedContacts::Capture,
+                &mut |line| log(tx, line),
+            );
+            log(
+                tx,
+                if correction.is_some() {
+                    "[reconstruct] template block mapped from the brain-shift corrected native points"
+                } else {
+                    "[reconstruct] template block mapped from the native points without the brain-shift correction"
+                },
+            );
+        }
+    }
+    let mask = crate::brainshift::subject_mask(sub);
+    crate::brainshift::set_scrf_block(reco, correction.as_ref(), mask.as_deref());
+    Ok(())
 }
 
 /// How native points are mapped to template space: `ants` requested keeps
@@ -3747,7 +3720,15 @@ pub(crate) fn subject_point_warper<'a>(
         ..CtReconRequest::new(sub.subj_id.clone(), CtMethod::Auto)
     };
     let req = crate::ct_recon::sanitize_request(&req)?;
-    crate::ct_recon::point_warper(&req, cancel, log)
+    let inner = crate::ct_recon::point_warper(&req, cancel, log)?;
+    match crate::brainshift::active(sub) {
+        Ok(Some(c)) => Ok(Box::new(crate::brainshift::ScrfPointWarp {
+            inner,
+            matrix: c.matrix,
+        })),
+        Ok(None) => Ok(inner),
+        Err(e) => Err(CtReconError::Input(e)),
+    }
 }
 
 pub(crate) fn warp_route_for(sub: &Subject, opts: &RunOptions) -> WarpRoute {
@@ -4037,8 +4018,14 @@ fn reconstruct_template(
     let electrode = resolve_electrode(opts)?;
     let paths = if normalization_matches_template(sub, opts.normalization_template.as_deref()) {
         match sub.norm_postop_mr_in_use() {
-            Some(mr) => vec![mr],
-            None => sub.norm_postop_images(),
+            Some(mr) => vec![crate::brainshift::traced_norm_image(sub, mr, &mut |l| {
+                log(tx, l)
+            })],
+            None => sub
+                .norm_postop_images()
+                .into_iter()
+                .map(|p| crate::brainshift::traced_norm_image(sub, p, &mut |l| log(tx, l)))
+                .collect(),
         }
     } else {
         Vec::new()

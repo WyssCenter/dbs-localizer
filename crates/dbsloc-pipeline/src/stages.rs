@@ -77,7 +77,9 @@ pub fn run_stage_with_review(
             }
             return Ok(out);
         }
-        Stage::Brainshift => stage_impl::run_brainshift(&sub, opts, review, cancel, log_lines)?,
+        Stage::Brainshift => {
+            crate::brainshift::run_brainshift(&sub, opts, review, cancel, log_lines)?
+        }
         Stage::Reconstruct => stage_impl::run_reconstruct(&sub, opts, cancel, log_lines)?,
         Stage::Orientation => {
             crate::orientation_stage::run_orientation(&sub, opts, cancel, log_lines)?

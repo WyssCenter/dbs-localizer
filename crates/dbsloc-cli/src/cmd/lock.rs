@@ -81,6 +81,23 @@ fn approve(a: &ApproveArgs) -> CmdResult {
     let sub = resolve_subject_in(&root, out.as_deref(), &a.subj_id, !a.no_index)
         .map_err(|e| bids_fail(&e))?;
     let p = stage_approval_path(&sub.locks_dir(), stage.cli_name());
+    if stage == Stage::Brainshift {
+        let log = dbsloc_pipeline::checkreg::default_brainshift_method_log_path(&sub);
+        if log.is_file() {
+            dbsloc_pipeline::checkreg::apply_approval(&log, "brainshift", None, true)
+                .map_err(|e| Fail::new(1, format!("dbsloc: error: {}: {e}", log.display())))?;
+            let switch = dbsloc_pipeline::derivatives::brainshift_transform(&sub, "scrf");
+            if !switch.is_file() {
+                return Err(Fail::new(
+                    1,
+                    format!(
+                        "dbsloc: error: brainshift: approved, but {} was not written because the stage has no converted matrix; run brainshift again",
+                        switch.display()
+                    ),
+                ));
+            }
+        }
+    }
     write_approval(&p, true, a.method.as_deref(), &a.input, None)
         .map_err(|e| Fail::new(1, format!("dbsloc: error: {}: {e}", p.display())))?;
     out_json(&json!({

@@ -253,7 +253,7 @@ pub fn default_lock_input_paths(sub: &Subject) -> BTreeMap<String, Vec<PathBuf>>
     let post: Vec<PathBuf> = sub.postop_raw.values().cloned().collect();
     let mut d: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     if !pre.is_empty() {
-        for name in ["bids", "preprocess", "precoreg", "brainshift"] {
+        for name in ["bids", "preprocess", "precoreg"] {
             d.insert(name.to_owned(), pre.clone());
         }
     }
@@ -261,6 +261,14 @@ pub fn default_lock_input_paths(sub: &Subject) -> BTreeMap<String, Vec<PathBuf>>
         let mut norm = used.clone();
         norm.extend(sub.preop_t2_nonanchor().map(Path::to_path_buf));
         d.insert("normalize".to_owned(), norm);
+    }
+    let mut shift: Vec<PathBuf> = used.clone();
+    let mut coregistered: Vec<PathBuf> = sub.coreg.anat_postop.values().cloned().collect();
+    crate::bids::sort_paths(&mut coregistered);
+    shift.extend(coregistered);
+    shift.extend(sub.norm.transform_inverse.clone());
+    if !shift.is_empty() {
+        d.insert("brainshift".to_owned(), dedupe(shift));
     }
     let base: Vec<PathBuf> = used.iter().chain(post.iter()).cloned().collect();
     if !base.is_empty() {
@@ -272,7 +280,9 @@ pub fn default_lock_input_paths(sub: &Subject) -> BTreeMap<String, Vec<PathBuf>>
     }
     let reco = sub.reconstruction_json();
     if let Some(first) = norm_paths.first().cloned() {
-        d.insert("reconstruct".to_owned(), norm_paths.clone());
+        let mut recon = norm_paths.clone();
+        recon.push(crate::derivatives::brainshift_transform(sub, "scrf"));
+        d.insert("reconstruct".to_owned(), recon);
         let mut vis = vec![first.clone()];
         if reco.is_file() {
             vis.push(reco.clone());

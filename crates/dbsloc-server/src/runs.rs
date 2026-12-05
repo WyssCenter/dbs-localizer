@@ -1125,11 +1125,7 @@ mod tests {
                 assert!(!job_env_kept(&lower), "{lower}");
             }
         }
-        for name in [
-            "DBSLOC_PACER_RECO_JSON",
-            "DBSLOC_SCRF_ANTS",
-            "DBSLOC_SKIP_EXT_BIN_PREREQ",
-        ] {
+        for name in ["DBSLOC_PACER_RECO_JSON", "DBSLOC_SKIP_EXT_BIN_PREREQ"] {
             assert!(!job_env_kept(name), "{name}");
         }
         for name in JOB_ENV_KEEP {

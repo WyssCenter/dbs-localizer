@@ -27,7 +27,9 @@ BIDS
 
 Brain-shift correction
   A correction for the movement of the brain between the pre-operative and post-operative scans
-  (step `brainshift`). Not implemented yet; the step is skipped.
+  (step `brainshift`), as Lead-DBS's *subcortical refine*: an affine registration of the post-op
+  image to the anchor inside the subcortical region. Off by default; `--brainshift` turns it on.
+  The file `…_desc-scrf.mat` switches the correction on.
 
 Coregistration
   Aligning the scans of one subject with each other, here every scan with the {term}`anchor`, with

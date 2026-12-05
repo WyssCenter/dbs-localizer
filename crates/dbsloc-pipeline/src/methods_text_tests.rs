@@ -481,7 +481,7 @@ fn the_ants_version_is_stated_only_when_the_record_has_it() {
     .unwrap()
     .0;
     assert!(p.contains(with), "{p}");
-    let p = brainshift(&json!({"method": "scrf", "engine": "ants", "ants_version": v}))
+    let p = brainshift(&json!({"mask": "coarse", "reg_backend": "ants", "ants_version": v}))
         .unwrap()
         .0;
     assert!(p.contains(with), "{p}");
@@ -491,7 +491,7 @@ fn the_ants_version_is_stated_only_when_the_record_has_it() {
         normalize(&json!({"method": "ants_syn", "reg_backend": "ants"}), None)
             .unwrap()
             .0,
-        brainshift(&json!({"method": "scrf", "engine": "ants"}))
+        brainshift(&json!({"mask": "coarse", "reg_backend": "ants"}))
             .unwrap()
             .0,
     ] {
@@ -742,19 +742,30 @@ fn normalize_with_the_linear_check_says_which_result_was_used() {
 #[test]
 fn brainshift_reports_only_what_the_record_backs() {
     assert!(brainshift(&json!({})).is_none());
-    let rec = json!({"method": "scrf", "engine": "ants", "warp": "w", "affine": "a"});
+    assert!(brainshift(&json!({"method": "scrf"})).is_none());
+    let rec = json!({
+        "method": "Coarse + Fine mask (Schönecker 2008)",
+        "reg_backend": "ants",
+        "postop_modality": "CT",
+        "anchor_modality": "T1w",
+    });
     let (p, refs) = brainshift(&rec).unwrap();
-    assert!(p.contains("warp field and affine transform"), "{p}");
+    assert!(p.contains("post-operative CT"), "{p}");
+    assert!(p.contains("T1-weighted"), "{p}");
+    assert!(p.contains("coarse and then to a fine"), "{p}");
     assert!(p.contains("Advanced Normalization Tools"), "{p}");
-    assert_eq!(refs, vec![REF_AVANTS_2011]);
-    let bare = brainshift(&json!({"method": "scrf"})).unwrap();
-    assert!(!bare.0.contains("warp field"), "{}", bare.0);
-    assert!(
-        !bare.0.contains("Advanced Normalization Tools"),
-        "{}",
-        bare.0
+    assert_eq!(
+        refs,
+        vec![REF_SCHOENECKER_2009, REF_HORN_KUEHN_2015, REF_AVANTS_2011]
     );
-    assert!(bare.1.is_empty());
+    let (p, refs) = brainshift(&json!({"mask": "none", "reg_backend": "wgpu"})).unwrap();
+    assert!(p.contains("without a mask"), "{p}");
+    assert!(p.contains("post-operative image"), "{p}");
+    assert!(p.contains("wgpu"), "{p}");
+    assert_eq!(refs, vec![REF_SCHOENECKER_2009, REF_HORN_KUEHN_2015]);
+    let bare = brainshift(&json!({"mask": "coarse"})).unwrap();
+    assert!(bare.0.contains("coarse subcortical"), "{}", bare.0);
+    assert!(!bare.0.contains("carried out"), "{}", bare.0);
 }
 
 fn reco_with_status(method: &str, right: &str, left: &str) -> Value {

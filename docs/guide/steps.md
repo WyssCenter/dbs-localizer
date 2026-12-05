@@ -6,8 +6,8 @@ The pipeline runs its steps in a fixed order. On the command line they have thes
 `bids`, `preprocess`, `precoreg`, `coreg`, `normalize`, `brainshift`, `reconstruct`,
 `orientation`, `vat`, `visualize`
 
-`bids` finds the subject's scans in the dataset. `brainshift` (brain-shift correction) is not
-implemented yet and is skipped. Each step uses the results of the steps before it; when a step is
+`bids` finds the subject's scans in the dataset. `brainshift` (brain-shift correction) is off by
+default ([Brain-shift correction](#brain-shift-correction)). Each step uses the results of the steps before it; when a step is
 computed again, the approvals of the steps after it are withdrawn ([Running steps
 again](rerun.md)). The registration steps run on the graphics card or with the bundled ANTs
 programs on the processor ([Engine](pipeline.md#engine)); `--preprocess-backend`,
@@ -92,6 +92,33 @@ For a template in another space than MNI152NLin2009bAsym, the step also builds (
 a registration from the bundled template to it, so that the reconstruction can also be reported
 in MNI152NLin2009bAsym space and the atlases can be shown on the chosen template.
 Specification: [`specs/04_normalization.md`](../../specs/04_normalization.md).
+
+## Brain-shift correction
+
+`brainshift` corrects the small shift of the brain between the pre-operative scan and the
+post-operative CT or MRI (air entering the skull during surgery), as Lead-DBS's *subcortical
+refine* does (after Schönecker et al. 2009). It registers the coregistered post-op image again to
+the anchor, affine and only inside a box around the deep brain structures, and then inside a coarse
+(and optionally a fine) subcortical mask carried from the template through the normalization.
+
+It is off by default, because it changes every electrode coordinate and should be reviewed. On the
+command line `--brainshift` turns it on, and so does naming it in `--stages`
+(`dbsloc run my-study 01 --stages brainshift`). It needs the normalization, and for now the
+subcortical masks of a Lead-DBS installation (`--leaddbs-atlases-dir`), because the program's own
+masks are not shipped yet. The mask choice (`coarse`, the default, `coarse_fine` or `none`) is
+the run option `brainshift_mask` and has no flag.
+
+The results go to `brainshift/` with Lead-DBS's file names, so Lead-DBS reads them and this
+program reads Lead-DBS's. The step then pauses for the [registration review](review.md) with two
+images: the post-op image over the anchor before and after the correction. The correction is used
+only after it is approved: approving writes `brainshift/transformations/…_desc-scrf.mat`, which
+switches it on, and rejecting removes that file. With `--no-checkreg` it is used at once,
+unreviewed. While it is on, the reconstruction keeps the uncorrected positions in `native`, adds
+the corrected ones as `scrf` and maps the template positions from the corrected ones; corrected
+post-op scans are written as `…_rec-brainshift_…` in `coregistration/anat/` and
+`normalization/anat/`. A correction of more than 5 mm logs a warning. Selecting this step in the
+application and its review window come in a later version.
+Specification: [`specs/18_brainshift.md`](../../specs/18_brainshift.md).
 
 ## Reconstruction
 

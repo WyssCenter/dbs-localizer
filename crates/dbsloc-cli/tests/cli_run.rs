@@ -59,11 +59,15 @@ fn json_summary_for_a_two_stage_run() {
 fn no_flags_drop_stages_and_unknown_names_exit_2() {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let root = dataset(dir.path(), "5");
-    let out = plan(&root, &["--no-coreg", "--no-vat", "--no-brainshift"]);
+    let out = plan(&root, &["--no-coreg", "--no-vat"]);
     let st = out.json()["stages"].to_string();
-    for gone in ["\"coreg\"", "\"precoreg\"", "\"vat\"", "\"brainshift\""] {
+    for gone in ["\"coreg\"", "\"precoreg\"", "\"vat\""] {
         assert!(!st.contains(gone), "{st}");
     }
+    assert!(st.contains("\"brainshift\""), "{st}");
+    let rs = s(&root);
+    let out = run_args(&["run", &rs, "5", "--plan", "--no-brainshift"]);
+    assert_eq!(out.code, 2);
     let rs = s(&root);
     let out = run_args(&["run", &rs, "5", "--plan", "--stages", "bids,nonsense"]);
     assert_eq!(out.code, 2);

@@ -27,6 +27,7 @@ later steps (`--stages`), or approve the step with `dbsloc lock approve`.
 | `precoreg` | `coreg`, `normalize` and everything after them |
 | `coreg` | `normalize`, `brainshift`, `reconstruct` and everything after them |
 | `normalize` | `brainshift`, `reconstruct` and everything after them |
+| `brainshift` | `reconstruct` and everything after it |
 | `reconstruct` | `orientation`, `vat`, `visualize` |
 | `orientation` | `vat`, `visualize` |
 | `vat` | `visualize` |
@@ -35,3 +36,8 @@ With `--fingerprint-locks`, an approved step is skipped only while its input fil
 content recorded when it was approved. The approval files are `locks/<step>.json` in the subject's
 results folder ([Outputs](../outputs.md)). The rules are specified in
 [`specs/00_overview.md`](../../specs/00_overview.md) §6.
+
+A new coregistration or normalization also switches the brain-shift correction off (its
+`desc-scrf.mat` is removed) until `brainshift` is computed and approved again. Approving or
+rejecting the brain-shift review outside a run switches the correction on or off and withdraws the
+approval of `reconstruct`, so the next run rebuilds the electrode positions.

@@ -1248,6 +1248,7 @@ pub fn run_orientation(
             &mut |line| log(tx, line),
         );
     }
+    crate::brainshift::sync_scrf_block(sub, &mut out, &mut |line| log(tx, line));
     dbsloc_reconstruct::tail_fiducial::mark_tail_fiducial(&mut out);
     write_replacing(
         &reco_path,

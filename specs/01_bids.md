@@ -1,6 +1,6 @@
 # Spec 01 — Dataset layout, subject resolution and image import
 
-**Status:** Implemented: dataset and output-folder layout, subject resolution, derivative names and the import of NIfTI files and DICOM folders (library, GUI wizard, `dbsloc import`); not implemented: a writer for the reserved brainshift image names (§7a); migration of legacy flat patient folders is a non-goal (§8.3).
+**Status:** Implemented: dataset and output-folder layout, subject resolution, derivative names and the import of NIfTI files and DICOM folders (library, GUI wizard, `dbsloc import`); the brain-shift names of §7a are written by the `brainshift` stage (`specs/18` §5, 2026-12-05); not implemented: migration of legacy flat patient folders is a non-goal (§8.3).
 **Depends on:** `00_overview.md` (stages, staged writes `00` §5.2, locks and invalidation `00` §6); `13_import_and_batch_reference.md` Part 1 (Lead-DBS import behaviour, informative).
 
 ---
@@ -82,7 +82,7 @@ This spec is the contract for:
 | `preprocessing/anat/` | N4-corrected anchor and its record | `02` |
 | `coregistration/anat/`, `transformations/`, `log/` (with `log/multistart/`), `checkreg/` | precoreg anchor, images in anchor space, transforms, method log, QC images | `02` §6, `03` |
 | `normalization/anat/`, `transformations/`, `log/`, `checkreg/`, `work/` | images in template space, warps, method log, QC images; `work/` is scratch | `04` |
-| `brainshift/log/`, `brainshift/checkreg/` | brainshift method log and QC images | `03` §12.4a, `00` §5.2 |
+| `brainshift/anat/`, `brainshift/transformations/`, `brainshift/log/`, `brainshift/checkreg/` | brain-shift box images and masks, transforms (`desc-scrf.mat` = active switch), method log, QC images | `specs/18` §5, `03` §12.4a, `00` §5.2 |
 | `reconstruction/`, `reconstruction/viz/` | reconstruction record and its `.mat` twin, PaCER brain masks, 3D scene manifest | `05`, `08` |
 | `stimulations/<space>/<label>/` | stimulation settings, VTAs, connectivity outputs | `07`, `14`, `15` |
 | `headmodel/native/` | E-field basis cache | `07` §3.6 |
@@ -196,7 +196,7 @@ Implementation status: names built by hand instead of through `derivatives.rs`: 
 | normalize | registration grid scratch | `normalization/work/`, removed at stage end; the normalize checkreg gate writes `template_is<mm>mm.nii.gz` there again and removes the folder once the review approves (`04` §5.4 step 3) |
 | coreg / normalize / brainshift | method logs (`03` §3, `04` §5.2 step 6, QC gate `03` §12.4a) | `coregistration/log/sub-<id>_desc-coregmethod.json`, `normalization/log/sub-<id>_desc-normmethod.json`, `brainshift/log/sub-<id>_desc-brainshiftmethod.json` |
 | registration stages | checkreg image | `<stage folder>/checkreg/<image stem>.png` (`<image stem>` = the checked image's name without `.nii.gz`) |
-| brainshift | images and transform (not implemented) | reserved: `brainshift/anat/<raw CT entities>_space-anchorNative_desc-brainshift_CT.nii.gz`, `brainshift/transformations/sub-<id>_ses-postop_from-anchorNative_to-anchorNative_desc-brainshift_mode-image_xfm.mat`. No helper in `derivatives.rs` produces them and no stage writes them; the only brainshift body (`DBSLOC_SCRF_ANTS=1`, `00` §5.2) takes its paths from `DBSLOC_SCRF_MOVING` / `_REFERENCE` / `_OUTPUT` / `_WARP` / `_AFFINE`. Target names (Lead-DBS-compatible): `specs/18` §5 |
+| brainshift | images, transforms (`specs/18` §5) | `brainshift/anat/<raw anchor entities>_space-anchorNative_rec-brainshift_desc-preproc_<mod>.nii.gz` (box anchor), `brainshift/anat/<raw CT entities>_space-anchorNative_rec-tonemapped_desc-preproc_CT.nii.gz` / `…_rec-tonemappedbrainshift_desc-preproc_CT.nii.gz` (CT moving / scrf image; post-op MRI: `sub-<id>_ses-postop_space-anchorNative[_rec-brainshift]_desc-preproc_MRI.nii.gz`), `brainshift/anat/sub-<id>_space-anchorNative_desc-{secondstepmask,thirdstepmask}.nii.gz`, `brainshift/transformations/sub-<id>_from-anchorNative_to-anchorNativeBSC_desc-{instore,converted,scrf}.mat` (Lead-DBS's exact names, an exception to the transform names of this section), and the corrected post-op images `coregistration/anat/<raw entities>_space-anchorNative_rec-brainshift_desc-preproc_<suffix>.nii.gz` and `normalization/anat/<raw entities>_space-<Space>_rec-brainshift_desc-preproc_<suffix>.nii.gz`; built by `derivatives.rs` (`brainshift_*`, `coreg_brainshift_image`, `norm_brainshift_image`) |
 | reconstruct | reconstruction record (primary) | `reconstruction/sub-<id>_desc-reconstruction.json` (`05` §8) |
 | reconstruct | Lead-DBS compatible twin | `reconstruction/sub-<id>_desc-reconstruction.mat` (MATLAB v7 Level-5, variables `reco` + `dbsloc_provenance`, `specs/12` Part 1), rewritten whenever the JSON is written (reconstruct, orientation, manual correction) |
 | reconstruct | external PaCER result (input, read only) | `reconstruction/sub-<id>_desc-pacer_import.json` (`05` §3.4) |
