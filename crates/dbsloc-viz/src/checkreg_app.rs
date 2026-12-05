@@ -51,6 +51,8 @@ pub struct CheckregSlide {
     pub modality: Option<String>,
     #[serde(default)]
     pub method_log: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 fn default_branch() -> String {
@@ -1069,6 +1071,9 @@ impl CheckregReviewPanel {
             )
             .on_hover_text(format!("Moving volume: {dep}"));
             ui.label(egui::RichText::new(dep).weak());
+            if let Some(note) = &s.note {
+                ui.label(egui::RichText::new(note).color(pal.warn));
+            }
         }
         self.slide_strip(ui);
         let undecided = self.undecided_count();
@@ -1493,6 +1498,7 @@ mod tests {
                     branch: "coreg".into(),
                     modality: Some(format!("M{i}")),
                     method_log: None,
+                    note: None,
                 })
                 .collect();
             CheckregManifest {

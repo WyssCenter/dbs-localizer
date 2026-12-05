@@ -346,6 +346,9 @@ pub fn build_slides_with(
 ) -> Result<(), String> {
     let mut slides = Vec::new();
     for sp in specs {
+        let note = (sp.branch == "norm")
+            .then(|| crate::norm_refine::review_note(&sp.method_log))
+            .flatten();
         let png = png_path_for_pair(checkreg_dir, &sp.moving);
         if let Some(parent) = png.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("checkreg: {e}"))?;
@@ -362,14 +365,18 @@ pub fn build_slides_with(
             return Err(e);
         }
         std::fs::rename(&tmp_png, &png).map_err(|e| format!("checkreg: {e}"))?;
-        slides.push(json!({
+        let mut slide = json!({
             "checkreg_png": absolute(&png).to_string_lossy(),
             "moving": sp.moving.to_string_lossy(),
             "fixed": sp.fixed.to_string_lossy(),
             "branch": sp.branch,
             "modality": sp.modality,
             "method_log": sp.method_log.to_string_lossy(),
-        }));
+        });
+        if let Some(n) = note {
+            slide["note"] = json!(n);
+        }
+        slides.push(slide);
     }
     let manifest = json!({
         "manifest_version": 1,
@@ -806,6 +813,9 @@ pub fn run_norm_checkreg(
     let env = GateEnv::from_setup(review);
     build_slides_with(sub, &specs, &dir, &env.png)
         .map_err(|e| GateError::Message(prefixed(e, "norm")))?;
+    if let Some(n) = crate::norm_refine::review_note(&mlog) {
+        log(tx, format!("dbsloc: note: normalize: the review {n}"));
+    }
     let verdict =
         viewer_and_gate_slides(sub, "norm", &mlog, !opts.headless, &env, &specs, cancel, tx);
     if verdict.is_ok() {

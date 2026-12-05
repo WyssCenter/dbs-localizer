@@ -28,7 +28,7 @@ later steps (`--stages`), or approve the step with `dbsloc lock approve`.
 | `coreg` | `normalize`, `brainshift`, `refine`, `reconstruct` and everything after them |
 | `normalize` | `brainshift`, `refine`, `reconstruct` and everything after them |
 | `brainshift` | `reconstruct` and everything after it |
-| `refine` (apply, revert) | `vat`, `visualize`, and `reconstruct` (an existing reconstruction is not yet moved with the correction) |
+| `refine` (apply, revert) | `vat`, `visualize`; an existing reconstruction is moved with the correction and keeps its approval (`reconstruct` only when there is none, or when moving it fails) |
 | `reconstruct` | `orientation`, `vat`, `visualize` |
 | `orientation` | `vat`, `visualize` |
 | `vat` | `visualize` |

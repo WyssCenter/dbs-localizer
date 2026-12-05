@@ -31,7 +31,7 @@ conventions.
 | `prefs/` | settings shared with Lead-DBS, such as the electrode model |
 
 The reconstruction JSON holds, for each lead, the head, tail and contact positions in the
-subject's own space (`native`), corrected for brain shift (`scrf`, only while the correction is on)
+subject's own space (`native`), corrected for brain shift (`scrf`, only while the correction is on; `meta.normalization_refinement` names the refinement of the normalization the template positions were made with)
 and in template space, the electrode model, and a record of how it
 was made: software version, settings, and any manual corrections. The `.mat` file contains the
 same reconstruction in the structure Lead-DBS uses.

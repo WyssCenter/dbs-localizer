@@ -369,7 +369,7 @@ fn rotate_about(v: [f64; 3], axis: [f64; 3], deg: f64) -> [f64; 3] {
     )
 }
 
-fn roll_frame(head: [f64; 3], tail: [f64; 3], roll_deg: f64) -> ([f64; 3], [f64; 3]) {
+pub(crate) fn roll_frame(head: [f64; 3], tail: [f64; 3], roll_deg: f64) -> ([f64; 3], [f64; 3]) {
     let (s, c) = roll_deg.to_radians().sin_cos();
     template_marker_directions([-s, c, 0.0], head, tail).unwrap_or_else(|| {
         let u = unit3(sub3(tail, head));
@@ -378,7 +378,7 @@ fn roll_frame(head: [f64; 3], tail: [f64; 3], roll_deg: f64) -> ([f64; 3], [f64;
     })
 }
 
-fn previous_roll(markers: &Value) -> Option<f64> {
+pub(crate) fn previous_roll(markers: &Value) -> Option<f64> {
     let (y, head) = as_xyz(&markers["y"]).zip(as_xyz(&markers["head"]))?;
     roll_azimuth_deg(sub3(y, head))
 }
@@ -541,7 +541,7 @@ fn cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::SeqCst))
 }
 
-fn drain_logs(
+pub(crate) fn drain_logs(
     rx: &mpsc::Receiver<RunEvent>,
     log: &mut dyn FnMut(String),
     warnings: &mut Vec<String>,
@@ -1106,7 +1106,7 @@ struct ReviewState {
     any_corrected: bool,
 }
 
-fn inputs_match(fingerprint: &Value, paths: &[PathBuf], memo: &mut HashMemo) -> bool {
+pub(crate) fn inputs_match(fingerprint: &Value, paths: &[PathBuf], memo: &mut HashMemo) -> bool {
     fingerprint.is_array()
         && approval_inputs_still_valid_with(&json!({"inputs": fingerprint}), paths, memo)
 }
@@ -1120,7 +1120,12 @@ fn geometry_inputs<'a>(reco: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
-fn review_current(reco: &Value, key: &str, paths: &[PathBuf], memo: &mut HashMemo) -> bool {
+pub(crate) fn review_current(
+    reco: &Value,
+    key: &str,
+    paths: &[PathBuf],
+    memo: &mut HashMemo,
+) -> bool {
     side_review(reco, key).is_some()
         && record_of(reco, key)
             .and_then(|r| r.get("inputs"))

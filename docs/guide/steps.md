@@ -140,9 +140,13 @@ the record. A run skips the step (`skip:refine: off`, or, when `--stages` names 
 needs the application). Applying a refinement writes the corrected warps under the normal names,
 keeps the automatic ones as `…_desc-automatic_…`, warps the normalized scans again and writes the
 approval of `refine` as not approved; `dbsloc lock approve my-study 01 refine` approves it and the
-normalization, as Lead-DBS's *Approve Normalization* does. It warns when the correction folds the image. A reconstruction that already
-exists is not moved with the correction yet: the step says so and `reconstruct` must run again.
-When the normalization is computed again, the saved landmarks are applied again to the new warp.
+normalization, as Lead-DBS's *Approve Normalization* does. It warns when the correction folds the
+image. A reconstruction that already exists is moved with the correction: its template-space
+positions are computed again from the subject-space ones (CT) or carried through the old and the
+new warp (post-operative MRI); manual corrections, rolls and reviews are kept. If that fails, the
+step says so and `reconstruct` must run again. When the normalization is computed again, the saved
+landmarks are applied again to the new warp, the reconstruction is moved along, and the
+registration review of the normalization notes that its images include the refinement.
 Specification: [`specs/19_refine_normalization.md`](../../specs/19_refine_normalization.md).
 
 ## Reconstruction

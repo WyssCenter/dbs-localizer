@@ -44,7 +44,6 @@ pub const NEEDS_APP_REASON: &str =
     "Refine normalization is interactive and runs in the application (specs/19 §7.1)";
 pub const NEEDS_APP_RESULT: &str =
     "skip:refine: needs the application (apply a saved refinement with dbsloc norm refine)";
-const REMAP_PENDING: &str = "the remap of specs/19 §8 is not implemented yet";
 
 pub fn off_outcome() -> StageOutcome {
     StageOutcome::skipped_as(OFF_REASON, OFF_RESULT)
@@ -687,7 +686,32 @@ fn refinement_block(record: &Record, record_path: &Path, record_sha: &str) -> Va
             .unwrap_or(Value::Null),
         "record": record_path.to_string_lossy(),
         "record_sha256": record_sha,
+        "applied_at": record
+            .applied
+            .as_ref()
+            .and_then(|a| a.get("at"))
+            .cloned()
+            .unwrap_or(Value::Null),
     })
+}
+
+pub fn review_note(method_log: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(method_log).ok()?;
+    let log: Value = serde_json::from_str(&text).ok()?;
+    let block = log.get("refinement")?;
+    if block.get("state").and_then(Value::as_str) != Some(RefineState::Applied.as_str()) {
+        return None;
+    }
+    let n = block.get("corrections").and_then(Value::as_u64)?;
+    let date = block
+        .get("applied_at")
+        .and_then(Value::as_str)
+        .map(|s| s.chars().take(10).collect::<String>())
+        .unwrap_or_else(|| "an unknown date".to_owned());
+    Some(format!(
+        "includes {n} correction{} of the refinement of {date}; review them in Refine normalization",
+        if n == 1 { "" } else { "s" }
+    ))
 }
 
 fn write_method_log_block(
@@ -733,17 +757,50 @@ pub struct RefineReport {
     pub images: usize,
     pub warnings: Vec<String>,
     pub invalidation: Option<String>,
+    pub reconstruction: Option<&'static str>,
 }
 
-fn invalidate_after_change(sub: &Subject, log: &mut dyn FnMut(String)) -> Option<String> {
+fn after_change(
+    sub: &Subject,
+    opts: &RunOptions,
+    files: &NormFiles,
+    before: Result<Option<crate::reco_remap::RemapBefore>, String>,
+    log: &mut dyn FnMut(String),
+) -> (Option<String>, Option<&'static str>) {
     let mut inv = invalidate_dependents_as(sub, Stage::Refine, Stage::Refine.cli_name());
-    if sub.reconstruction_json().is_file() {
-        log(format!(
-            "dbsloc: warning: refine: the reconstruction could not be remapped ({REMAP_PENDING}); run reconstruct again"
-        ));
+    let failure = match before {
+        Ok(None) => Some(None),
+        Ok(Some(b)) => {
+            let mut ropts = opts.clone();
+            ropts.normalization_template = Some(files.template.clone());
+            match crate::reco_remap::remap(sub, &ropts, &b, &files.inverse, log) {
+                Ok(r) => {
+                    log(format!(
+                        "dbsloc: note: refine: the reconstruction was remapped to the new normalization ({} path, side {})",
+                        r.frame,
+                        r.sides.join(", ")
+                    ));
+                    None
+                }
+                Err(why) => Some(Some(why)),
+            }
+        }
+        Err(why) => Some(Some(why)),
+    };
+    let reconstruction = match &failure {
+        None => Some("remapped"),
+        Some(None) => None,
+        Some(Some(_)) => Some("invalidated"),
+    };
+    if let Some(why) = failure {
+        if let Some(why) = why {
+            log(format!(
+                "dbsloc: warning: refine: the reconstruction could not be remapped ({why}); run reconstruct again"
+            ));
+        }
+        let more = invalidate_from(sub, &[Stage::Reconstruct], Stage::Refine.cli_name());
+        merge(&mut inv, more);
     }
-    let more = invalidate_from(sub, &[Stage::Reconstruct], Stage::Refine.cli_name());
-    merge(&mut inv, more);
     for w in &inv.warnings {
         log(w.clone());
     }
@@ -751,7 +808,7 @@ fn invalidate_after_change(sub: &Subject, log: &mut dyn FnMut(String)) -> Option
     if let Some(l) = &line {
         log(l.clone());
     }
-    line
+    (line, reconstruction)
 }
 
 fn merge(into: &mut Invalidation, more: Invalidation) {
@@ -908,6 +965,7 @@ pub fn save(
         }
         Ok(images)
     };
+    let remap_before = crate::reco_remap::capture(sub, &files.forward);
     let lock = stage_approval_path(&sub.locks_dir(), Stage::Refine.cli_name());
     let images = staged.finish(body(), Some(&lock))?;
     let locked = write_lock(sub, opts);
@@ -915,7 +973,7 @@ pub fn save(
     for w in &warnings {
         log(w.clone());
     }
-    let invalidation = invalidate_after_change(sub, log);
+    let (invalidation, reconstruction) = after_change(sub, opts, &files, remap_before, log);
     locked?;
     record_methods(sub, &record, crate::methods_text::RefineEvent::Saved, log);
     Ok(RefineReport {
@@ -928,6 +986,7 @@ pub fn save(
         images,
         warnings,
         invalidation,
+        reconstruction,
     })
 }
 
@@ -953,6 +1012,7 @@ pub fn revert(
             images: 0,
             warnings: Vec::new(),
             invalidation: None,
+            reconstruction: None,
         });
     }
     let auto_forward = read_chain(&files.auto_forward)?;
@@ -995,10 +1055,11 @@ pub fn revert(
         }
         Ok(images)
     };
+    let remap_before = crate::reco_remap::capture(sub, &files.forward);
     let lock = stage_approval_path(&sub.locks_dir(), Stage::Refine.cli_name());
     let images = staged.finish(body(), Some(&lock))?;
     let locked = write_lock(sub, opts);
-    let invalidation = invalidate_after_change(sub, log);
+    let (invalidation, reconstruction) = after_change(sub, opts, &files, remap_before, log);
     locked?;
     if let Some(rec) = &record {
         record_methods(sub, rec, crate::methods_text::RefineEvent::Reverted, log);
@@ -1013,6 +1074,7 @@ pub fn revert(
         images,
         warnings: Vec::new(),
         invalidation,
+        reconstruction,
     })
 }
 
@@ -1056,6 +1118,7 @@ pub(crate) enum Reapplied {
         corrections: usize,
         warnings: Vec<String>,
         record: Box<Record>,
+        remap: Box<Result<Option<crate::reco_remap::RemapBefore>, String>>,
     },
     Failed(String),
 }
@@ -1077,6 +1140,44 @@ impl Reapplied {
             Reapplied::Failed(reason) => vec![format!(
                 "dbsloc: warning: normalize: the refinement could not be applied again ({reason}); the automatic normalization is in use"
             )],
+        }
+    }
+
+    pub fn remap_after_normalize(
+        &self,
+        sub: &Subject,
+        opts: &RunOptions,
+        template: &Path,
+        inverse: &Path,
+        log: &mut dyn FnMut(String),
+    ) {
+        let Reapplied::Applied { remap, .. } = self else {
+            return;
+        };
+        let why = match remap.as_ref() {
+            Ok(None) => return,
+            Ok(Some(before)) => {
+                let mut ropts = opts.clone();
+                ropts.normalization_template = Some(template.to_path_buf());
+                match crate::reco_remap::remap(sub, &ropts, before, inverse, log) {
+                    Ok(r) => {
+                        log(format!(
+                            "dbsloc: note: normalize: the reconstruction was remapped through the refinement applied again ({} path); reconstruct still runs again after the new normalization",
+                            r.frame
+                        ));
+                        return;
+                    }
+                    Err(why) => why,
+                }
+            }
+            Err(why) => why.clone(),
+        };
+        log(format!(
+            "dbsloc: warning: normalize: the reconstruction could not be remapped ({why}); run reconstruct again"
+        ));
+        let inv = invalidate_from(sub, &[Stage::Reconstruct], Stage::Normalize.cli_name());
+        for w in inv.warnings {
+            log(w);
         }
     }
 
@@ -1191,6 +1292,7 @@ pub(crate) fn reapply_in_normalize(
         }
     };
     let previous_base = record.base.clone();
+    let remap = crate::reco_remap::capture(job.sub, job.forward);
     let mut sides = Vec::new();
     let computed = reapply_compute(job, &record, staged, &mut sides);
     let out = match computed {
@@ -1252,6 +1354,7 @@ pub(crate) fn reapply_in_normalize(
         corrections: record.included().count(),
         warnings: out.fit.warnings(),
         record: Box::new(record),
+        remap: Box::new(remap),
     }))
 }
 
