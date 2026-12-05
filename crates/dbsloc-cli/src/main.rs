@@ -81,6 +81,11 @@ enum Command {
         #[command(subcommand)]
         cmd: cmd::tutor::TutorCmd,
     },
+    /// normalization: apply or revert a saved refinement (Refine normalization)
+    Norm {
+        #[command(subcommand)]
+        cmd: cmd::norm::NormCmd,
+    },
     /// stage lock / approval JSON
     Lock {
         #[command(subcommand)]
@@ -134,6 +139,7 @@ fn dispatch(cli: Cli, ants: &AntsParsed) -> CmdResult {
         Some(Command::Leaddbs { cmd }) => cmd::leaddbs::run(cmd),
         Some(Command::Tutor { cmd }) => cmd::tutor::run(cmd),
         Some(Command::Lock { cmd }) => cmd::lock::run(cmd),
+        Some(Command::Norm { cmd }) => cmd::norm::run(cmd),
         Some(Command::Reco { cmd }) => cmd::reco::run(cmd),
         Some(Command::Methods(args)) => cmd::methods::run(&args),
         Some(Command::Stim { cmd }) => cmd::stim::run(cmd),

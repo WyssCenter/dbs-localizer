@@ -102,6 +102,11 @@ PaCER
   A method that reconstructs DBS leads from a post-operative CT alone (Husch et al. 2017). An
   optional component under its own licence.
 
+Refine normalization
+  Correcting the automatic {term}`normalization` by hand with landmark pairs, as Lead-DBS's
+  *WarpDrive* does (step `refine`). For now a saved refinement record is applied with
+  `dbsloc norm refine`; the automatic warp is kept as `…_desc-automatic…` for `--revert`.
+
 Roll
   The rotation of a directional lead about its own axis, estimated by the orientation step or set
   by hand.

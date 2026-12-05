@@ -262,6 +262,8 @@ pub struct RunOptions {
     /// Subcortical mask choice of the brain-shift correction (`specs/18` §10).
     #[serde(default)]
     pub brainshift_mask: BrainshiftMask,
+    #[serde(default)]
+    pub refine_normalization: bool,
     /// Electrode catalogue name or `matfname` (CLI `--el-model`). No default: reconstruct
     /// geometry and its tolerances derive from it, so an unset model fails the stage.
     #[serde(default)]
@@ -350,6 +352,7 @@ impl RunOptions {
             recon_bright_metal: false,
             brainshift: false,
             brainshift_mask: BrainshiftMask::Coarse,
+            refine_normalization: false,
             el_model: None,
             el_model_error: None,
             ants_max_threads: None,
@@ -701,6 +704,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(back.brainshift_mask, BrainshiftMask::None);
+    }
+
+    #[test]
+    fn refine_normalization_is_off_unless_the_options_say_otherwise() {
+        assert!(!parse("").refine_normalization);
+        assert!(parse(r#", "refine_normalization": true"#).refine_normalization);
     }
 
     #[test]

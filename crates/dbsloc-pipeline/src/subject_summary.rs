@@ -130,9 +130,12 @@ fn stage_output_exists(sub: &Subject, stage: Stage) -> bool {
         Stage::Normalize => !sub.norm.anat_preop.is_empty() || !sub.norm.anat_postop.is_empty(),
         Stage::Reconstruct => sub.reconstruction_json().is_file(),
         Stage::Visualize => scene_manifest_path(sub).is_file(),
-        Stage::Bids | Stage::Precoreg | Stage::Brainshift | Stage::Orientation | Stage::Vat => {
-            false
-        }
+        Stage::Bids
+        | Stage::Precoreg
+        | Stage::Brainshift
+        | Stage::Refine
+        | Stage::Orientation
+        | Stage::Vat => false,
     }
 }
 

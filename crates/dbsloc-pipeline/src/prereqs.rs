@@ -133,6 +133,7 @@ pub fn prereq_error_with(
             })
         }
         Stage::Brainshift => norm_dir_has_nifti(sub, "brainshift"),
+        Stage::Refine => None,
         Stage::Visualize => {
             if let Some(e) = norm_dir_has_nifti(sub, "visualize") {
                 return Some(e);

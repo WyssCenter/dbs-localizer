@@ -110,12 +110,46 @@ fn approve(a: &ApproveArgs) -> CmdResult {
     }
     write_approval(&p, true, a.method.as_deref(), &a.input, None)
         .map_err(|e| Fail::new(1, format!("dbsloc: error: {}: {e}", p.display())))?;
+    if stage == Stage::Refine {
+        approve_normalization(&sub)?;
+    }
     out_json(&json!({
         "wrote": p.to_string_lossy(),
         "stage": stage.cli_name(),
         "input_count": a.input.len(),
     }));
     Ok(0)
+}
+
+fn approve_normalization(sub: &dbsloc_pipeline::bids::Subject) -> Result<(), Fail> {
+    let log = dbsloc_pipeline::checkreg::default_norm_method_log_path(sub);
+    if log.is_file() {
+        dbsloc_pipeline::checkreg::apply_approval(&log, "norm", None, true)
+            .map_err(|e| Fail::new(1, format!("dbsloc: error: {}: {e}", log.display())))?;
+    }
+    let lock = stage_approval_path(&sub.locks_dir(), Stage::Normalize.cli_name());
+    let io =
+        |e: &dyn std::fmt::Display| Fail::new(1, format!("dbsloc: error: {}: {e}", lock.display()));
+    match read_approval(&lock).map_err(|e| io(&e))? {
+        Some(Value::Object(mut obj)) => {
+            let mut set = false;
+            for key in ["approval", "approved"] {
+                if let Some(v) = obj.get_mut(key) {
+                    *v = json!(true);
+                    set = true;
+                }
+            }
+            if !set {
+                obj.insert("approval".into(), json!(true));
+            }
+            obj.remove("invalidated_by");
+            obj.remove("invalidated_at");
+            let text = serde_json::to_string_pretty(&Value::Object(obj)).map_err(|e| io(&e))?;
+            dbsloc_pipeline::outputs::write_replacing(&lock, (text + "\n").as_bytes())
+                .map_err(|e| io(&e))
+        }
+        _ => write_approval(&lock, true, None, &[], None).map_err(|e| io(&e)),
+    }
 }
 
 fn show(a: &ShowArgs) -> CmdResult {

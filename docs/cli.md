@@ -15,6 +15,7 @@ dbsloc --version                 # the version, and the git hash when the build 
 | `dbsloc import` | import NIfTI files and DICOM folders into a subject |
 | `dbsloc subject show` | show the scans found for one subject |
 | `dbsloc run` | run the pipeline for one or more subjects |
+| `dbsloc norm refine` | apply or take back a saved refinement of the normalization |
 | `dbsloc reco show` / `correct` | show or correct the reconstructed leads |
 | `dbsloc methods` | print the subject's methods text for a paper; `--last` shows each step once, as it was last run |
 | `dbsloc stim` | stimulation settings |
@@ -42,9 +43,10 @@ dbsloc run my-study 01 --brainshift --leaddbs-atlases-dir /opt/leaddbs   # with 
 ```
 
 The step names for `--stages` are, in order: `bids`, `preprocess`, `precoreg`, `coreg`,
-`normalize`, `brainshift`, `reconstruct`, `orientation`, `vat`, `visualize`. `brainshift` (the
+`normalize`, `brainshift`, `refine`, `reconstruct`, `orientation`, `vat`, `visualize`. `brainshift` (the
 brain-shift correction) is off by default and skipped; `--brainshift` turns it on, and so does
-naming it in `--stages`. [The processing steps](guide/steps.md) describes each.
+naming it in `--stages`. `refine` (Refine normalization) is skipped by `dbsloc run`; a saved
+refinement is applied with `dbsloc norm refine` (below). [The processing steps](guide/steps.md) describes each.
 
 When a display is available, `dbsloc run` opens the registration review and the 3D scene like the
 application. On a machine without a display, use `--headless`; the review images are still
@@ -108,6 +110,18 @@ Import NIfTI files and DICOM folders into a subject of a BIDS dataset
 ### `dbsloc run`
 
 Run the pipeline ([above](#running-the-pipeline)).
+
+### `dbsloc norm`
+
+- `refine`: `dbsloc norm refine <dataset_root> <subject> [--revert] [--output-dir DIR]` applies the
+  saved refinement record `warpdrive/sub-<id>_desc-refinement.json` as the *Save* of Refine
+  normalization does: corrected warps under the normal names, the automatic warps kept as
+  `…_desc-automatic_…`, normalized scans warped again, `refine` left not approved.
+  `--revert` restores the automatic warps and keeps the record. It prints a summary line (corrections,
+  landmark pairs, solver, smallest Jacobian, folded voxels, inverse residual) and warnings to standard
+  error and a JSON report to standard output; exit `0` done, `1` failed (`dbsloc: error: refine:
+  E_REFINE_…`), `2` wrong options, `130` stopped
+  ([Refine normalization](guide/steps.md#refine-normalization)).
 
 ### `dbsloc reco`
 

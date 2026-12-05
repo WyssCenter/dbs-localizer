@@ -504,6 +504,7 @@ async fn api_end_to_end() {
         resume_opts.stages,
         vec![
             dbsloc_pipeline::stages::Stage::Brainshift,
+            dbsloc_pipeline::stages::Stage::Refine,
             dbsloc_pipeline::stages::Stage::Reconstruct,
             dbsloc_pipeline::stages::Stage::Orientation,
             dbsloc_pipeline::stages::Stage::Vat,

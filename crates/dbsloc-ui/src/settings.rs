@@ -576,7 +576,7 @@ impl StageSettings {
             Stage::Orientation => self.run_orientation,
             Stage::Vat => self.run_vat,
             Stage::Visualize => self.run_visualize,
-            Stage::Bids | Stage::Precoreg | Stage::Brainshift => false,
+            Stage::Bids | Stage::Precoreg | Stage::Brainshift | Stage::Refine => false,
         }
     }
 
@@ -589,7 +589,7 @@ impl StageSettings {
             Stage::Orientation => self.run_orientation = on,
             Stage::Vat => self.run_vat = on,
             Stage::Visualize => self.run_visualize = on,
-            Stage::Bids | Stage::Precoreg | Stage::Brainshift => {}
+            Stage::Bids | Stage::Precoreg | Stage::Brainshift | Stage::Refine => {}
         }
     }
 
@@ -718,7 +718,7 @@ impl StageSettings {
                 Stage::Preprocess => {
                     "Preprocessing needs a raw anatomy image in this subject.".to_owned()
                 }
-                Stage::Bids | Stage::Precoreg | Stage::Brainshift => continue,
+                Stage::Bids | Stage::Precoreg | Stage::Brainshift | Stage::Refine => continue,
             };
             blockers.push(msg);
         }
@@ -1118,7 +1118,9 @@ pub fn stage_status(
                 (StageState::NeedsUpstream, "Needs normalized anatomy")
             }
         }
-        Stage::Bids | Stage::Precoreg | Stage::Brainshift => (StageState::Ready, ""),
+        Stage::Bids | Stage::Precoreg | Stage::Brainshift | Stage::Refine => {
+            (StageState::Ready, "")
+        }
         Stage::Visualize => {
             if r.has_scene_manifest {
                 (StageState::Ready, "Scene manifest already present")

@@ -30,7 +30,7 @@ fn plan_lists_every_default_stage_with_plan_tokens() {
                 .collect()
         })
         .unwrap_or_default();
-    assert_eq!(stages.len(), 10);
+    assert_eq!(stages.len(), 11);
     assert_eq!(stages[0], "bids");
     for (st, r) in results(&v) {
         assert_eq!(r, format!("plan:{st}"));

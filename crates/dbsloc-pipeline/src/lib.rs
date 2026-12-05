@@ -49,6 +49,7 @@ pub mod methods_text;
 pub mod nifti_io;
 pub mod norm_grid;
 pub(crate) mod norm_native;
+pub mod norm_refine;
 pub mod options;
 pub mod orientation_stage;
 pub mod outputs;
@@ -164,6 +165,7 @@ impl RunPlan {
             "linear_check_mask": opts.linear_check_mask,
             "brainshift": opts.brainshift,
             "brainshift_mask": opts.brainshift_mask.as_str(),
+            "refine_normalization": opts.refine_normalization,
             "scrf_mask": self.scrf_mask.as_ref().and_then(|r| r.as_ref().ok()).map(|p| p.to_string_lossy().into_owned()),
             "scrf_mask_error": self.scrf_mask.as_ref().and_then(|r| r.as_ref().err()),
             "lock_input_paths": lip,
@@ -529,6 +531,9 @@ fn run_pipeline_with_runner<F: FnMut(&RunEvent)>(
         });
         let mut attempt: Option<Attempt> = None;
         let outcome = match &plan {
+            Ok(_) if stage == Stage::Refine && !opts.refine_normalization && !opts.plan_only => {
+                Ok(norm_refine::off_outcome())
+            }
             Ok(p) if stage == Stage::Brainshift && !opts.brainshift && !opts.plan_only => {
                 if let Some(line) = brainshift::off_but_active_note(&p.subject) {
                     sink(&RunEvent::LogLine { line });
@@ -2605,6 +2610,36 @@ mod driver_tests {
         assert_eq!(outcomes(&run_with(RegBackend::Wgpu))[0].1, "skip:approved");
         let events = run_with(RegBackend::Ants);
         assert_eq!(outcomes(&events)[0].1, "plan:preprocess");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refine_is_off_needs_the_application_or_skips_when_approved() {
+        let root = scratch("refine_tokens");
+        let got = run(&root, vec![Stage::Bids, Stage::Refine], false, false);
+        assert_eq!(got[1].1, norm_refine::OFF_RESULT, "{got:?}");
+        assert_eq!(
+            run(&root, vec![Stage::Refine], true, false)[0].1,
+            "plan:refine"
+        );
+        let opts = RunOptions {
+            stages: vec![Stage::Refine],
+            refine_normalization: true,
+            stop_on_error: false,
+            headless: true,
+            no_scene3d: true,
+            checkreg: false,
+            ..RunOptions::new(&root, "1")
+        };
+        assert_eq!(
+            outcomes(&run_pipeline_collect(&opts).1)[0].1,
+            norm_refine::NEEDS_APP_RESULT
+        );
+        std::fs::write(lock_dir(&root).join("refine.json"), r#"{"approval": true}"#).unwrap();
+        assert_eq!(
+            outcomes(&run_pipeline_collect(&opts).1)[0].1,
+            "skip:approved"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

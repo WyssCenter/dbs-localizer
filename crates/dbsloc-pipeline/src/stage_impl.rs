@@ -2252,13 +2252,13 @@ fn has_coregistered_postop(sub: &Subject) -> bool {
             .any(|(key, _)| sub.coreg.anat_postop.contains_key(key))
 }
 
-struct NormApply {
-    key: String,
-    src: PathBuf,
-    out: PathBuf,
+pub(crate) struct NormApply {
+    pub key: String,
+    pub src: PathBuf,
+    pub out: PathBuf,
 }
 
-fn norm_apply_items(sub: &Subject, space: &str) -> PipelineResult<Vec<NormApply>> {
+pub(crate) fn norm_apply_items(sub: &Subject, space: &str) -> PipelineResult<Vec<NormApply>> {
     let mut items = Vec::new();
     if sub.has_postop_ct() {
         let src = sub
@@ -2970,7 +2970,8 @@ pub fn backfill_norm_affines(sub: &Subject) -> Result<Vec<PathBuf>, String> {
     let Some(space) = sub.norm.template_space.as_deref() else {
         return Ok(Vec::new());
     };
-    let composite = derivatives::norm_forward(sub, space);
+    let composite = crate::norm_refine::automatic_composites(sub)
+        .map_or_else(|| derivatives::norm_forward(sub, space), |(f, _)| f);
     let forward_affine = derivatives::norm_forward_affine(sub, space);
     let inverse_affine = derivatives::norm_inverse_affine(sub, space);
     if !composite.is_file() || (forward_affine.is_file() && inverse_affine.is_file()) {
@@ -3161,9 +3162,20 @@ pub(crate) fn normalize_with(
             derivatives::norm_inverse(sub, old),
             derivatives::norm_forward_affine(sub, old),
             derivatives::norm_inverse_affine(sub, old),
+            derivatives::norm_forward_automatic(sub, old),
+            derivatives::norm_inverse_automatic(sub, old),
         ] {
             pairs.push((stale.clone(), crate::outputs::partial_of(&stale)));
         }
+    }
+    let refine_targets = crate::norm_refine::normalize_targets(sub, &space);
+    let reapplies_record = refine_targets.len() > 2;
+    for t in refine_targets {
+        if let Some(parent) = t.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = crate::outputs::partial_of(&t);
+        pairs.push((t, tmp));
     }
     if let NormChannels::Multispectral(_) = &channels {
         std::fs::create_dir_all(&sub.coreg_dir)?;
@@ -3336,9 +3348,37 @@ pub(crate) fn normalize_with(
         std::fs::write(staged.tmp(&record), text + "\n")?;
         Ok(())
     })();
+    let res = res.and_then(|()| {
+        if !reapplies_record {
+            return Ok(None);
+        }
+        crate::norm_refine::reapply_in_normalize(
+            &crate::norm_refine::NormalizeReapply {
+                sub,
+                space: &space,
+                template,
+                forward: &composite,
+                inverse: &inverse_composite,
+                method_log: &record,
+                anchor_src: moving,
+                anchor_out: &anchor_out,
+                postop: items
+                    .iter()
+                    .map(|i| (i.src.clone(), i.out.clone()))
+                    .collect(),
+            },
+            &staged,
+        )
+    });
     let finished = staged.finish(res, Some(&stage_lock(sub, "normalize")));
     let _ = std::fs::remove_dir_all(&resample_dir);
-    finished?;
+    let reapplied = finished?;
+    if let Some(r) = &reapplied {
+        for line in r.log_lines() {
+            log(tx, line);
+        }
+        r.record_methods(sub, &mut |line| log(tx, line));
+    }
 
     log(
         tx,

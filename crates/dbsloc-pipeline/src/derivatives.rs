@@ -404,6 +404,39 @@ pub fn norm_inverse(sub: &Subject, space: &str) -> PathBuf {
 }
 
 pub const DESC_AFFINE: &str = "affine";
+pub const DESC_AUTOMATIC: &str = "automatic";
+
+pub fn norm_forward_automatic(sub: &Subject, space: &str) -> PathBuf {
+    norm_transform_dir(sub).join(transform_name(
+        &sub.subj_id,
+        None,
+        None,
+        ANCHOR_NATIVE,
+        space,
+        Some(DESC_AUTOMATIC),
+        "h5",
+    ))
+}
+
+pub fn norm_inverse_automatic(sub: &Subject, space: &str) -> PathBuf {
+    norm_transform_dir(sub).join(transform_name(
+        &sub.subj_id,
+        None,
+        None,
+        space,
+        ANCHOR_NATIVE,
+        Some(DESC_AUTOMATIC),
+        "h5",
+    ))
+}
+
+pub fn warpdrive_dir(sub: &Subject) -> PathBuf {
+    sub.subj_dir.join("warpdrive")
+}
+
+pub fn refinement_record(sub: &Subject) -> PathBuf {
+    warpdrive_dir(sub).join(format!("sub-{}_desc-refinement.json", sub.subj_id))
+}
 
 /// The linear (rigid + affine) part of [`norm_forward`] as an ITK `.mat`.
 pub fn norm_forward_affine(sub: &Subject, space: &str) -> PathBuf {
@@ -755,6 +788,18 @@ mod tests {
             (
                 rel(&sub, &norm_inverse_affine(&sub, space)),
                 "normalization/transformations/sub-01_from-MNI152NLin2009bAsym_to-anchorNative_desc-affine_mode-image_xfm.mat",
+            ),
+            (
+                rel(&sub, &norm_forward_automatic(&sub, space)),
+                "normalization/transformations/sub-01_from-anchorNative_to-MNI152NLin2009bAsym_desc-automatic_mode-image_xfm.h5",
+            ),
+            (
+                rel(&sub, &norm_inverse_automatic(&sub, space)),
+                "normalization/transformations/sub-01_from-MNI152NLin2009bAsym_to-anchorNative_desc-automatic_mode-image_xfm.h5",
+            ),
+            (
+                rel(&sub, &refinement_record(&sub)),
+                "warpdrive/sub-01_desc-refinement.json",
             ),
             (rel(&sub, &norm_work_dir(&sub)), "normalization/work"),
             (
