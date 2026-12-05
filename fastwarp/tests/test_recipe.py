@@ -42,6 +42,18 @@ def test_cohort_recipe_has_every_field():
         g.cohort_recipe(2**62)
 
 
+def test_the_ants_parser_takes_a_linear_moving_mask_and_histogram_matching():
+    argv = [
+        "--dimensionality", "3", "--output", "o_", "--use-histogram-matching", "1",
+        "--transform", "Rigid[0.1]", "--metric", "MI[f.nii,m.nii,1,32,Regular,0.25]",
+        "--convergence", "[5,1e-6,10]", "--shrink-factors", "1", "--smoothing-sigmas", "0vox",
+        "--masks", "[a.nii,b.nii]",
+    ]  # fmt: skip
+    plan = g._core.ants_parse_registration(argv)["plan"]
+    assert plan["fixed_masks"] == ["a.nii"] and plan["moving_masks"] == ["b.nii"]
+    assert plan["recipe"]["histogram_matching"] is True
+
+
 @needs_gpu
 def test_the_explicit_cohort_recipe_is_the_default_bit_for_bit(tmp_path, baseline):
     (a, info), b = baseline, tmp_path / "explicit_"
@@ -123,6 +135,7 @@ def _bad(**stages):
         (_bad(syn={"gradient_step": 0.0}), "gradient step"),
         (_bad(syn={"smoothing_sigmas": [3.0, 2.0, float("nan"), 0.0]}), "smoothing_sigmas.*finite"),
         (_bad(affine={"convergence_window": 1}), "window"),
+        ({"histogram_matching": "yes"}, r"recipe\['histogram_matching'\]: expected true or false"),
     ],
 )
 def test_a_bad_recipe_is_refused_before_any_work(tmp_path, monkeypatch, recipe, match):

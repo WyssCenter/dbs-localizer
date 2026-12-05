@@ -25,8 +25,8 @@
 const STRIDE: u32 = 1056u;
 const SCALE: f32 = 1048576.0;
 
-@group(0) @binding(2) var<storage, read_write> partials: array<u32>;
-@group(0) @binding(3) var<uniform> u: MiU;
+@group(0) @binding(3) var<storage, read_write> partials: array<u32>;
+@group(0) @binding(4) var<uniform> u: MiU;
 
 var<workgroup> wg_joint: array<atomic<u32>, 1024>;
 var<workgroup> wg_marg: array<atomic<u32>, 32>;

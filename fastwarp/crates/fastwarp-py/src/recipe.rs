@@ -4,7 +4,7 @@
 //! The registration recipe as a Python dict. The dict is converted to JSON and read by the
 //! command line's recipe parser (`fastwarp_cli::recipe`), so both front ends accept the same two
 //! forms (`{"rigid": ..., "affine": ..., "syn": ...}` and `{"initial": ..., "stages": [...]}`,
-//! both with `"winsorize"`) with the same keys, defaults, checks and messages. The single linear
+//! both with `"winsorize"` and `"histogram_matching"`) with the same keys, defaults, checks and messages. The single linear
 //! stage of `LinearSession.register` keeps its own dict reader below.
 
 use fastwarp_cli::recipe::{

@@ -118,9 +118,9 @@ pub struct RegisterArgs {
     /// per stage ("fixed_mask": false).
     #[arg(long, value_name = "MASK")]
     pub mask: Option<PathBuf>,
-    /// Moving-image mask (NIfTI, any grid): the SyN stages use only its non-zero voxels (for
-    /// example everything but a resection cavity); a stage-list recipe can switch it off per SyN
-    /// stage ("moving_mask": false). The linear stages do not use it.
+    /// Moving-image mask (NIfTI, any grid): the metrics of every stage use only its non-zero
+    /// voxels (for example everything but a resection cavity); a stage-list recipe can switch it
+    /// off per stage ("moving_mask": false).
     #[arg(long, value_name = "MASK")]
     pub moving_mask: Option<PathBuf>,
     /// Fixed-image mask (NIfTI, any grid) that checks the rigid and affine stages, for example

@@ -15,8 +15,8 @@ The stage-list form
   followed by any number of SyN stages, each stage with switches for the masks of the call (see
   [Stage lists](#stage-lists)).
 
-Both forms also take `"winsorize"` (see [Winsorizing](#winsorizing)); the two forms' other keys do
-not mix. A stage or field that you leave out keeps its default value. The result's `"recipe"`
+Both forms also take `"winsorize"` (see [Winsorizing](#winsorizing)) and `"histogram_matching"`
+(see [Histogram matching](#histogram-matching)); the two forms' other keys do not mix. A stage or field that you leave out keeps its default value. The result's `"recipe"`
 entry is the full recipe that ran, in the form you gave. The same recipes, as JSON files, work
 with `fastwarp register --recipe` on the [command line](../cli.md#register).
 
@@ -100,7 +100,7 @@ False ['rigid', 'affine']
   [Several SyN stages](#several-syn-stages)). SyN alone is allowed. `None` (or leaving `stages`
   out) runs the default three stages. Several {term}`channels <channel>` need a SyN stage,
   because only SyN uses the further images. Each stage may also carry the mask switches
-  `"fixed_mask"` and, on a SyN stage, `"moving_mask"` (see [Mask switches](#mask-switches)).
+  `"fixed_mask"` and `"moving_mask"` (see [Mask switches](#mask-switches)).
 
 Each linear stage starts as the identity, centred where the previous linear transform is
 centred, and is applied before everything earlier, as ANTs chains its stages; all of them are
@@ -142,8 +142,7 @@ fields differ less). With two SyN stages there is no difference.
 ### Mask switches
 
 The masks of a call (`fixed_mask=` and `moving_mask=` of {func}`~fastwarp.register_syn`, or
-`--mask` and `--moving-mask` of `fastwarp register`) apply to every stage they are allowed on: the
-fixed mask to every stage, the moving mask to every SyN stage (see
+`--mask` and `--moving-mask` of `fastwarp register`) apply to every stage, as `antsRegistration --masks` given once does (see
 [Masks](normalization.md#masks)). In a stage list each stage can switch them off for itself:
 
 `"fixed_mask"`
@@ -152,11 +151,11 @@ fixed mask to every stage, the moving mask to every SyN stage (see
   [linear check](normalization.md#scans-that-reach-below-the-brain) uses the linear-check mask.
 
 `"moving_mask"`
-: `True` (the default) or `False`: whether this SyN stage uses the moving mask. Rigid and affine
-  stages never use the moving mask, so they have no such switch, and giving one is an error.
+: `True` (the default) or `False`: whether this stage uses the moving mask. A rigid or affine
+  stage that uses it counts a sample only when its transform maps the sample inside the mask.
 
 A switch that is on while the call gives no mask does nothing. A mask that every stage switches
-off is refused, as is a moving mask for a recipe without a SyN stage. The result's `"recipe"`
+off is refused. The result's `"recipe"`
 reports both switches of every stage. This is how `antsRegistration` takes one `--masks` per
 stage, with each stage's masks being either the call's masks or `NULL`.
 
@@ -227,6 +226,19 @@ This SyN-only recipe starts from the identity and does not winsorize:
 recipe = {"initial": "identity", "stages": [{"transform": "syn", "cc_radius": 2}], "winsorize": None}
 ```
 
+## Histogram matching
+
+The key `"histogram_matching"` is `True` or `False` (the default). With `True`, after the
+intensities are winsorized and rescaled, the moving image of every channel is matched to the
+histogram of its fixed image, as `antsRegistration --use-histogram-matching 1` does: ITK's
+histogram matching with 256 histogram levels and 12 match points, ignoring the voxels below each
+image's mean. The default `False` is `--use-histogram-matching 0`, which the cohort command below
+uses.
+
+```python
+recipe = {"histogram_matching": True}
+```
+
 ## Rigid and affine stages
 
 The `rigid` and `affine` stages use {term}`Mattes mutual information` on the first channel, with
@@ -276,9 +288,8 @@ weights of `0.25`. A recipe for a run of several channels must have one weight p
 
 An unknown stage or field, a value of the wrong type, lists of different lengths in one stage, a
 value outside the limits above, an empty stage list, a linear stage after a SyN stage, SyN
-stages that end with different shrink factors, a mask switch that is not `True` or `False` or a
-`"moving_mask"` switch on a linear stage, keys of both forms in one recipe, a start file that does
-not exist, a start affine that cannot be inverted, or several channels without a SyN stage raises
+stages that end with different shrink factors, a mask switch or `"histogram_matching"` that is not
+`True` or `False`, keys of both forms in one recipe, a start file that does not exist, a start affine that cannot be inverted, or several channels without a SyN stage raises
 `ValueError` before the GPU is opened. The message
 names the field:
 

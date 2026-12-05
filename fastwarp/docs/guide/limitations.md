@@ -33,22 +33,20 @@ resampling around it. If you need something on this list, use ANTs or ANTsPy for
   channels one number of bins. ANTs' other metrics (`MeanSquares`, `GC`, `Demons`), random
   sampling, and sampled metrics in SyN stages are not available.
 - **Fixed preparation.** {func}`~fastwarp.register_syn` always works on an isotropic
-  {term}`registration grid` and never matches histograms. It either
+  {term}`registration grid`. It either
   {term}`winsorizes <winsorize>` the intensities to the quantiles the recipe gives, or only
-  rescales them to [0, 1].
+  rescales them to [0, 1], and matches histograms only when the recipe asks for it
+  (`"histogram_matching"`).
 - **Collapsed outputs only.** FastWarp writes the combined files of ANTs'
   `--collapse-output-transforms 1`, not the per-stage files of `-z 0`. A SyN-only run without
   a start (ANTs' `0Warp.nii.gz` layout) is not produced: FastWarp always writes a
   `0GenericAffine.mat`.
-- **The moving-image mask applies to SyN stages only, and a call has one mask per side.**
-  {func}`~fastwarp.register_syn` takes one fixed mask for every stage and one moving mask for the
-  SyN stages (see [Masks](normalization.md#masks)), as ANTs' `--masks [fixed,moving]` given once;
+- **A call has one mask per side.**
+  {func}`~fastwarp.register_syn` takes one fixed mask and one moving mask for every stage (see
+  [Masks](normalization.md#masks)), as ANTs' `--masks [fixed,moving]` given once;
   a stage-list recipe can switch either off per stage ([Mask switches](recipes.md#mask-switches)),
-  but not give a stage a mask of its own. The rigid and affine stages do not use a moving mask;
-  one given for them (`fastwarp ants-registration -x` on a linear stage, or a `fastwarp.ants`
-  call that would put it there) is refused, and `fastwarp ants-registration` refuses two
-  different fixed or moving mask files across its SyN stages. A moving mask on the linear stages
-  will follow.
+  but not give a stage a mask of its own, and `fastwarp ants-registration` refuses two
+  different fixed or moving mask files across its SyN stages.
 - **One stage per linear fit.** A {class}`~fastwarp.LinearSession` fit runs one rigid or one
   affine stage; chain several fits yourself.
 - **No bias-field correction.** Run N4 (for example `ants.n4_bias_field_correction`) before

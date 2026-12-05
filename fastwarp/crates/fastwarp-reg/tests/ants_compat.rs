@@ -399,6 +399,7 @@ fn ants_reads_the_split_outputs_of_a_syn_only_and_a_linear_only_run() {
                 syn: vec![syn.clone()],
                 winsorize: None,
                 linear_check: None,
+                histogram_matching: false,
             },
         ),
         (
@@ -409,6 +410,7 @@ fn ants_reads_the_split_outputs_of_a_syn_only_and_a_linear_only_run() {
                 syn: Vec::new(),
                 winsorize: None,
                 linear_check: None,
+                histogram_matching: false,
             },
         ),
     ] {

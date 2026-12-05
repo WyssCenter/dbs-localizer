@@ -6,8 +6,8 @@
 //! [`LinearRecipe`] / [`SynRecipe`] under its own name. The stage-list form `{"initial": ...,
 //! "stages": [...]}` names the start and any number of `rigid` / `affine` stages followed by any
 //! number of `syn` stages; each stage may switch the masks of the call off for itself
-//! (`"fixed_mask"`, and on SyN stages `"moving_mask"`). Both take `"winsorize"`. A missing stage or field keeps the cohort value,
-//! an unknown one is an error, so a caller can state the whole schedule and a typo never passes
+//! (`"fixed_mask"` and `"moving_mask"`). Both take `"winsorize"` and `"histogram_matching"`. A missing stage or
+//! field keeps the cohort value, an unknown one is an error, so a caller can state the whole schedule and a typo never passes
 //! silently. The checks are shared by the Python dict (converted to JSON) and the JSON file of
 //! the command line.
 
@@ -35,7 +35,15 @@ pub const STAGE_KEYS: &[&str] = &["rigid", "affine", "syn"];
 pub const STAGE_LIST_KEYS: &[&str] = &["initial", "stages"];
 
 /// Every top-level key of a recipe.
-pub const RECIPE_KEYS: &[&str] = &["rigid", "affine", "syn", "initial", "stages", "winsorize"];
+pub const RECIPE_KEYS: &[&str] = &[
+    "rigid",
+    "affine",
+    "syn",
+    "initial",
+    "stages",
+    "winsorize",
+    "histogram_matching",
+];
 
 /// The default winsorizing quantiles as a recipe reports them.
 pub const DEFAULT_WINSORIZE: (f64, f64) = (0.005, 0.995);
@@ -54,8 +62,8 @@ pub const LINEAR_KEYS: &[&str] = &[
     "seed",
 ];
 
-/// The mask switches of a stage in a stage list: `"fixed_mask"` on every stage, `"moving_mask"`
-/// on SyN stages only.
+/// The mask switches of a stage in a stage list: `"fixed_mask"` and `"moving_mask"`, on every
+/// stage.
 pub const MASK_SWITCH_KEYS: &[&str] = &["fixed_mask", "moving_mask"];
 
 /// The fields of the `syn` stage.
@@ -90,13 +98,12 @@ pub enum InitialSpec {
 
 /// Which of the masks given to a call a stage uses: the `"fixed_mask"` and `"moving_mask"`
 /// switches of a stage in a stage-list recipe. Both default to `true`, so a mask given to the call
-/// applies to every stage it is allowed on (the moving mask to SyN stages only), as
-/// `antsRegistration --masks` given once applies to every stage.
+/// applies to every stage, as `antsRegistration --masks` given once applies to every stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaskSwitches {
     /// The stage uses the fixed mask.
     pub fixed: bool,
-    /// The stage uses the moving mask (SyN stages only).
+    /// The stage uses the moving mask.
     pub moving: bool,
 }
 
@@ -283,6 +290,11 @@ impl Recipe {
             r.winsorize = winsorize_from_json(w)?;
             r.plan.winsorize = r.winsorize.map(|(lo, hi)| (lo as f32, hi as f32));
         }
+        if let Some(h) = obj.get("histogram_matching") {
+            r.plan.histogram_matching = h.as_bool().ok_or_else(|| {
+                format!("recipe['histogram_matching']: expected true or false, got {h}")
+            })?;
+        }
         if first(STAGE_LIST_KEYS).is_some() {
             r.stage_list = true;
             if let Some(v) = obj.get("initial").filter(|v| !v.is_null()) {
@@ -344,7 +356,9 @@ impl Recipe {
                 .map(|(i, l)| {
                     let mut s = linear_to_json(l);
                     s["transform"] = json!(kind_name(l.kind));
-                    s["fixed_mask"] = json!(self.linear_switches(i).fixed);
+                    let switches = self.linear_switches(i);
+                    s["fixed_mask"] = json!(switches.fixed);
+                    s["moving_mask"] = json!(switches.moving);
                     s
                 })
                 .collect();
@@ -360,6 +374,7 @@ impl Recipe {
                 "initial": self.initial_to_json(),
                 "stages": stages,
                 "winsorize": winsorize,
+                "histogram_matching": self.plan.histogram_matching,
             });
         }
         let mut v = json!({
@@ -371,6 +386,9 @@ impl Recipe {
         }
         if self.plan.winsorize != Some((WINSORIZE_LOWER, WINSORIZE_UPPER)) {
             v["winsorize"] = winsorize;
+        }
+        if self.plan.histogram_matching {
+            v["histogram_matching"] = json!(true);
         }
         v
     }
@@ -529,22 +547,12 @@ struct StageList {
     syn_masks: Vec<MaskSwitches>,
 }
 
-fn switches_from_json(
-    fields: &mut Map<String, Value>,
-    what: &str,
-    syn: bool,
-) -> Result<MaskSwitches, String> {
+fn switches_from_json(fields: &mut Map<String, Value>, what: &str) -> Result<MaskSwitches, String> {
     let mut switches = MaskSwitches::default();
     for key in MASK_SWITCH_KEYS {
         let Some(v) = fields.remove(*key) else {
             continue;
         };
-        if *key == "moving_mask" && !syn {
-            return Err(format!(
-                "{what}['moving_mask'] is not supported on a linear stage: FastWarp applies the \
-                 moving mask to SyN stages only, so only they have this switch"
-            ));
-        }
         let on = v
             .as_bool()
             .ok_or_else(|| field_err(what, key, "true or false", &v))?;
@@ -593,7 +601,7 @@ fn stages_from_json(v: &Value, channels: usize) -> Result<StageList, String> {
         fields.remove("transform");
         let allowed: Vec<&str> = keys.iter().chain(MASK_SWITCH_KEYS).copied().collect();
         check_json_keys(&fields, &allowed, &what)?;
-        let switches = switches_from_json(&mut fields, &what, kind == Some("syn"))?;
+        let switches = switches_from_json(&mut fields, &what)?;
         match kind {
             Some("rigid") => {
                 let mut l = LinearRecipe::cohort_rigid();
@@ -1070,6 +1078,27 @@ mod tests {
     }
 
     #[test]
+    fn histogram_matching_is_a_top_level_switch_in_both_forms() {
+        let r = Recipe::from_json(&json!({}), 1).unwrap();
+        assert!(!r.plan.histogram_matching);
+        assert!(r.to_json().get("histogram_matching").is_none());
+        let r = Recipe::from_json(&json!({"histogram_matching": true}), 1).unwrap();
+        assert!(r.plan.histogram_matching);
+        assert_eq!(r.to_json()["histogram_matching"], json!(true));
+        let back = Recipe::from_json(&r.to_json(), 1).unwrap();
+        assert_eq!(back.plan, r.plan);
+        let r = Recipe::from_json(
+            &json!({"stages": [{"transform": "affine"}], "histogram_matching": true}),
+            1,
+        )
+        .unwrap();
+        assert!(r.plan.histogram_matching);
+        assert_eq!(r.to_json()["histogram_matching"], json!(true));
+        let r = Recipe::from_json(&json!({"stages": [{"transform": "affine"}]}), 1).unwrap();
+        assert_eq!(r.to_json()["histogram_matching"], json!(false));
+    }
+
+    #[test]
     fn the_stage_list_form_reads_any_linear_chain_and_optional_syn_stages() {
         let r = Recipe::from_json(
             &json!({"initial": "identity", "stages": [
@@ -1154,8 +1183,16 @@ mod tests {
                 "recipe['stages'][2]: a linear stage after a SyN stage is not supported",
             ),
             (
-                json!({"stages": [{"transform": "rigid", "moving_mask": false}]}),
-                "recipe['stages'][0]['moving_mask'] is not supported on a linear stage",
+                json!({"stages": [{"transform": "rigid", "moving_mask": 0}]}),
+                "recipe['stages'][0]['moving_mask']: expected true or false, got 0",
+            ),
+            (
+                json!({"histogram_matching": 1}),
+                "recipe['histogram_matching']: expected true or false, got 1",
+            ),
+            (
+                json!({"histogram_matching": null}),
+                "recipe['histogram_matching']: expected true or false, got null",
             ),
             (
                 json!({"stages": [{"transform": "syn", "fixed_mask": 1}]}),
@@ -1224,7 +1261,7 @@ mod tests {
     #[test]
     fn a_stage_list_runs_several_syn_stages_with_mask_switches() {
         let v = json!({"initial": "identity", "stages": [
-            {"transform": "affine", "fixed_mask": false},
+            {"transform": "affine", "fixed_mask": false, "moving_mask": false},
             {"transform": "syn"},
             {"transform": "syn", "cc_radius": 2, "iterations": [20, 10],
              "shrink_factors": [2, 1], "smoothing_sigmas": [1, 0],
@@ -1239,7 +1276,7 @@ mod tests {
             r.linear_switches(0),
             MaskSwitches {
                 fixed: false,
-                moving: true
+                moving: false
             }
         );
         assert_eq!(r.syn_switches(0), MaskSwitches::default());
@@ -1252,7 +1289,7 @@ mod tests {
         );
         let out = r.to_json();
         assert_eq!(out["stages"][0]["fixed_mask"], json!(false));
-        assert!(out["stages"][0].get("moving_mask").is_none());
+        assert_eq!(out["stages"][0]["moving_mask"], json!(false));
         assert_eq!(out["stages"][1]["fixed_mask"], json!(true));
         assert_eq!(out["stages"][1]["moving_mask"], json!(true));
         assert_eq!(out["stages"][2]["moving_mask"], json!(false));

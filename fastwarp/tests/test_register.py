@@ -273,18 +273,18 @@ def test_bad_masks_are_refused_before_any_work(tmp_path):
     p = phantom()
     flat = (np.ones((4, 4)), (1.0,) * 3, (0.0,) * 3, np.eye(3))
     empty = blank((8, 8, 8))
-    linear = {"stages": [{"transform": "rigid"}]}
+    no_moving = {"stages": [{"transform": "rigid", "moving_mask": False}]}
     for kwargs, match in (
         ({"fixed_mask": flat}, "3D"),
         ({"moving_mask": flat}, "3D"),
         ({"fixed_mask": empty}, "fixed mask has no voxel inside"),
         ({"moving_mask": empty}, "moving mask has no voxel inside"),
-        ({"moving_mask": p, "recipe": linear}, "needs a SyN stage"),
+        ({"moving_mask": p, "recipe": no_moving}, "every stage of the recipe switches it off"),
     ):
         with pytest.raises(ValueError, match=match):
             g.register_syn(p, p, tmp_path / "x_", iso_mm=SPACING, **kwargs)
-    with pytest.raises(ValueError, match="needs a SyN stage"):
-        g.fits_gpu(p, iso_mm=SPACING, moving_mask=p, recipe=linear)
+    with pytest.raises(ValueError, match="every stage of the recipe switches it off"):
+        g.fits_gpu(p, iso_mm=SPACING, moving_mask=p, recipe=no_moving)
     assert not any(tmp_path.iterdir())
 
 

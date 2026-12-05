@@ -78,7 +78,7 @@ SyN followed by one restricted to a region of the template, use a stage-list rec
 | `initial_transform` | `None` (centres of intensity mass, or the identity for `SyNOnly` and `antsRegistrationSyN[so]`), `"Identity"`, or one file holding one affine transform (`.mat`, `.txt`, or an `.h5` such as the `Composite.h5` of a linear run; also as `"[file,1]"` for its inverse). A displacement field, more than one file, or ANTs' `"[fixed,moving,feature]"` form with file names is refused. |
 | `outprefix` | Text joined to the file names, as in ANTsPy; the folder is created when missing. `""` makes a private temporary folder (`tempfile.mkdtemp`) and the prefix `fw_` in it, where ANTsPy uses the race-prone `tempfile.mktemp`. |
 | `mask` | A fixed-image mask (non-zero voxels inside), on any grid. As in ANTsPy it applies to the last stage, and with `mask_all_stages` to every stage; the one mask option of an `antsRegistrationSyN[...]` type reaches every stage. See [Masks](normalization.md#masks). |
-| `moving_mask` | A moving-image mask (non-zero voxels inside), on any grid, applied as `mask` is. FastWarp applies a moving mask to SyN stages only, so it is refused where ANTsPy would give it to a Rigid or Affine stage: with a linear type, with `mask_all_stages=True` on a type with linear stages, and with the `antsRegistrationSyN[...]` types other than `[so]`. |
+| `moving_mask` | A moving-image mask (non-zero voxels inside), on any grid, applied as `mask` is. A Rigid or Affine stage that gets it counts a sample only when the transform maps it inside the mask, as `antsRegistration --masks [fixed,moving]` does. |
 | `mask_all_stages` | As in ANTsPy: the masks apply to every stage, not only to the last one. |
 | `grad_step`, `flow_sigma`, `total_sigma` | The SyN stage's step and field variances, for the types that use them. |
 | `aff_metric` | `"mattes"` (or `"MI"`); `"GC"` and `"meansquares"` are refused. |
@@ -93,7 +93,7 @@ SyN followed by one restricted to a region of the template, use a stage-list rec
 | `restrict_transformation` | All ones only (no restriction). |
 | `smoothing_in_mm` | As in ANTsPy, for the linear types. |
 | `singleprecision` | Accepted; the GPU computes in `float32` either way. `True` (the default) writes `float32` warp fields, `False` `float64`, as ANTs does. |
-| `use_legacy_histogram_matching` | `True` is refused (no histogram matching). |
+| `use_legacy_histogram_matching` | `True` matches the histogram of each moving image to its fixed image before the registration (`antsRegistration --use-histogram-matching 1`). The `antsRegistrationSyN[...]` types ignore it, as in ANTsPy. |
 | `ants.set_ants_deterministic(seed_value=...)` | The seed of the linear stages' sampling, as in ANTsPy; without it `ANTS_RANDOM_SEED`, else FastWarp's fixed seed. |
 
 FastWarp adds four keyword-only arguments: `iso_mm` (the voxel size of the

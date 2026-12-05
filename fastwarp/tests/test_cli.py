@@ -491,7 +491,9 @@ def test_register_masks_match_the_python_api(ants, registered):
         outputs="split",
         fixed_mask=ants.image_read(str(masks["fixed"])),
     )
-    assert api["affine_parameters"] == unmasked["affine_parameters"]
+    assert api["affine_parameters"] != unmasked["affine_parameters"], (
+        "the moving mask did not reach the affine stage"
+    )
     for f in ("sub_1Warp.nii.gz", "sub_1InverseWarp.nii.gz"):
         mine = ants.image_read(str(d / "masked" / f)).numpy()
         theirs = ants.image_read(str(d / "masked_api" / f)).numpy()
@@ -499,10 +501,10 @@ def test_register_masks_match_the_python_api(ants, registered):
         other = ants.image_read(str(d / "unmasked_api" / f)).numpy()
         assert np.abs(mine - other).max() > 1e-3, "the moving mask did not reach the SyN stage"
     linear = d / "linear_only.json"
-    linear.write_text(json.dumps({"stages": [{"transform": "rigid"}]}))
+    linear.write_text(json.dumps({"stages": [{"transform": "rigid", "moving_mask": False}]}))
     p = run(*common[:5], "-o", d / "lin_", "--recipe", linear, "--moving-mask", masks["moving"])
     assert p.returncode == 2
-    assert "needs a SyN stage" in p.stderr
+    assert "every stage of the recipe switches it off" in p.stderr
 
 
 @needs_gpu

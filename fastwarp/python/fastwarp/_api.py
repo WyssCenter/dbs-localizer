@@ -153,11 +153,13 @@ def register_syn(
         bool}`` to a file with one affine; or ``(parameters, center)``) and the stages (dicts with
         ``"transform"`` set to ``"rigid"``, ``"affine"`` or ``"syn"``: any number of linear stages,
         then any number of SyN stages, which must end with the same shrink factor). In a stage
-        list, ``"fixed_mask": False`` on a stage, or ``"moving_mask": False`` on a SyN stage,
-        keeps that mask of the call out of that stage (both default to ``True``). Both forms take
+        list, ``"fixed_mask": False`` or ``"moving_mask": False`` on a stage keeps that mask of
+        the call out of that stage (both default to ``True``). Both forms take
         ``"winsorize"``: ``[lower, upper]`` quantiles (default ``[0.005, 0.995]``) or ``None`` for
-        a plain rescale to [0, 1]. A stage or field left out keeps its default. See
-        :doc:`/guide/recipes`.
+        a plain rescale to [0, 1], and ``"histogram_matching"``: ``True`` matches the histogram of
+        each moving image to its fixed image (ITK's histogram matching, as ``antsRegistration
+        --use-histogram-matching 1``; default ``False``). A stage or field left out keeps its
+        default. See :doc:`/guide/recipes`.
     outputs : {"composite", "split", "both"}, default "composite"
         Which transform files to write: the composites ``Composite.h5`` and
         ``InverseComposite.h5`` with ``0GenericAffine.mat``; ANTs' separate files
@@ -170,11 +172,11 @@ def register_syn(
         (``"fixed_mask": False``). Use it to leave out, for example, a lesion in the fixed image,
         or to restrict a last SyN stage to a region. See :doc:`/guide/normalization`.
     moving_mask : ANTsImage or tuple, optional
-        A mask in the space of the moving image, on any grid; its non-zero voxels are inside. The
-        SyN stages use only the parts of the images inside it (except those of a stage-list recipe
+        A mask in the space of the moving image, on any grid; its non-zero voxels are inside. Every
+        stage uses only the parts of the images inside it (except the stages of a stage-list recipe
         that switch it off with ``"moving_mask": False``), so that a lesion or a resection cavity
-        outside the mask does not drive the deformation. The linear stages do not use it, and a
-        recipe without a SyN stage refuses it.
+        outside the mask does not drive the registration. A rigid or affine stage counts a sample
+        only when the transform maps it inside the mask.
     engine : {"gpu", "cpu", "auto"}, optional
         The engine. ``"gpu"`` needs a usable GPU. ``"cpu"`` runs the ``float64`` reference engine
         on all host threads: much slower than the GPU (minutes instead of seconds for a 1 mm head),
@@ -217,9 +219,9 @@ def register_syn(
     ------
     ValueError
         An argument or the recipe is invalid, a mask is not a 3D image or has no voxel inside,
-        or a mask is given that no stage would use (a moving mask for a recipe without a SyN
-        stage, a linear-check mask for a recipe without a rigid or affine stage, or a mask that
-        every stage switches off). Checked before the GPU is opened.
+        or a mask is given that no stage would use (a linear-check mask for a recipe without a
+        rigid or affine stage, or a mask that every stage switches off). Checked before the GPU
+        is opened.
     GpuUnavailableError
         No usable GPU. Raised before any work, so the caller can run ANTs instead.
     AdapterNotFoundError
@@ -402,7 +404,8 @@ def fits_gpu(
     fixed_mask, moving_mask : ANTsImage or tuple, optional
         The masks :func:`register_syn` would get; only their grid sizes count. They stay on their
         own grids on the GPU during the SyN stages that use them (the recipe's switches select
-        those), and each level needs more memory with them.
+        those), and each level needs more memory with them. The rigid and affine stages upload
+        the moving mask as one bit per voxel.
 
     Returns
     -------
@@ -414,8 +417,7 @@ def fits_gpu(
     ValueError
         No fixed images, not as many moving images as fixed ones, ``channels`` below 1
         or not equal to the number of fixed images in a list, ``iso_mm`` not positive, an
-        invalid recipe, a mask that is not 3D, or a mask that no stage would use (a moving mask
-        for a recipe without a SyN stage, or a mask that every stage switches off).
+        invalid recipe, a mask that is not 3D, or a mask that every stage switches off.
     AdapterNotFoundError
         ``adapter`` (or ``FASTWARP_GPU_ADAPTER``) matches no GPU adapter.
 

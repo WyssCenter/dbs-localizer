@@ -197,7 +197,7 @@ fn to_volume(img: &ImageArgs<'_>) -> PyResult<Volume<f64>> {
 /// layout (`"composite"`: `Composite.h5`, `InverseComposite.h5`, `0GenericAffine.mat`;
 /// `"split"`: `0GenericAffine.mat` and, after a SyN stage, `1Warp.nii.gz` / `1InverseWarp.nii.gz`;
 /// `"both"`), and with `write_warped` `<out_prefix>_Warped.nii.gz`. `fixed_mask` (every stage) and
-/// `moving_mask` (the SyN stage) restrict the metrics to their non-zero voxels; `linear_check_mask`
+/// `moving_mask` (every stage) restrict the metrics to their non-zero voxels; `linear_check_mask`
 /// adds a masked second run of the linear stages, used when it lands far from the plain one. `engine`
 /// (`"gpu"`, `"cpu"` or `"auto"`; default: `FASTWARP_ENGINE`, else `"gpu"`) picks the engine.
 /// Returns a dict of timings and diagnostics. The GIL is released while it runs.

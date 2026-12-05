@@ -8,7 +8,8 @@ use common::backend;
 use fastwarp_reg::grid::Grid;
 use fastwarp_reg::linalg::{Vec3, IDENTITY3};
 use fastwarp_reg::linear::{
-    prepare_samples, run_linear_stage, CpuLinearEngine, LinearEngine, LinearKind, LinearRecipe,
+    prepare_samples, prepare_samples_masked, run_linear_stage, CpuLinearEngine, LinearEngine,
+    LinearKind, LinearRecipe,
 };
 use fastwarp_reg::mask::MaskVolume;
 use fastwarp_reg::optimizer::LinearMetric;
@@ -17,6 +18,7 @@ use fastwarp_reg::sampling::{metric_sample_points, SamplingSpec, SamplingStrateg
 use fastwarp_reg::transform::{AffineTransform, LinearMovingTransform, ParametricTransform};
 use fastwarp_reg::Volume;
 use pollster::block_on;
+use std::sync::Arc;
 
 fn scene(n: usize, spacing: f64, pose: &AffineTransform) -> Volume<f64> {
     let g = Grid::new([n, n, n], [spacing; 3], [0.0; 3], IDENTITY3).unwrap();
@@ -456,4 +458,79 @@ fn a_level_without_usable_samples_is_skipped_alike_on_cpu_and_gpu() {
     }
     assert_eq!(cpu.levels[1].samples, gpu.levels[1].samples);
     assert_eq!(cpu.warnings("rigid"), gpu.warnings("rigid"));
+}
+
+fn level_with_moving_mask(n: usize, sigma: f64, shrink: u32) -> Level {
+    let plain = level(n, sigma, shrink);
+    let (s, c) = 0.2f64.sin_cos();
+    let mask_grid = Grid::new(
+        [30, 28, 26],
+        [1.7, 1.6, 1.8],
+        [-2.0, 3.0, -1.0],
+        [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]],
+    )
+    .unwrap();
+    let centre = [26.0, 22.0, 25.0];
+    let mask = MaskVolume::from_volume(
+        Volume::from_vec(
+            mask_grid,
+            (0..mask_grid.num_voxels())
+                .map(|lin| {
+                    let [i, j, k] = mask_grid.ijk(lin);
+                    let p = mask_grid.index_to_point([i as f64, j as f64, k as f64]);
+                    let q = [
+                        (p[0] - centre[0]) / 16.0,
+                        (p[1] - centre[1]) / 13.0,
+                        (p[2] - centre[2]) / 15.0,
+                    ];
+                    f64::from(u8::from(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] < 1.0))
+                })
+                .collect(),
+        )
+        .unwrap(),
+    );
+    let samples = prepare_samples_masked(
+        &plain.fixed,
+        &plain.moving,
+        &plain.samples.points,
+        32,
+        Some(Arc::new(mask)),
+    )
+    .unwrap();
+    Level { samples, ..plain }
+}
+
+#[test]
+fn a_moving_mask_matches_the_cpu_reference_on_the_gpu() {
+    let Some(be) = backend() else { return };
+    for (n, sigma, shrink) in [(48usize, 1.5, 2u32), (48, 0.0, 1)] {
+        let masked = level_with_moving_mask(n, sigma, shrink);
+        let plain = level(n, sigma, shrink);
+        let cpu = block_on(CpuLinearEngine.prepare_level(
+            masked.fixed.clone(),
+            masked.moving.clone(),
+            masked.samples.clone(),
+        ))
+        .unwrap();
+        let cpu_plain = block_on(CpuLinearEngine.prepare_level(
+            plain.fixed.clone(),
+            plain.moving.clone(),
+            plain.samples.clone(),
+        ))
+        .unwrap();
+        let gpu = block_on(be.prepare_level(
+            masked.fixed.clone(),
+            masked.moving.clone(),
+            masked.samples.clone(),
+        ))
+        .unwrap();
+        let t = rigid([0.02, -0.03, 0.04, 0.5, -0.7, 0.3]);
+        let masked_value = block_on(cpu.value(&t)).unwrap();
+        let plain_value = block_on(cpu_plain.value(&t)).unwrap();
+        eprintln!("n {n} sigma {sigma}: masked {masked_value} plain {plain_value}");
+        assert!((masked_value - plain_value).abs() > 1e-3);
+        compare(&rigid([0.0; 6]), &cpu, &gpu);
+        compare(&t, &cpu, &gpu);
+        compare(&affine(0.03), &cpu, &gpu);
+    }
 }

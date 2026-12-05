@@ -44,6 +44,10 @@ suite enforces. All are on synthetic images, not on brain scans.
 | Affine fit (`linear_session`) | five ANTs fits with different random seeds | `tests/test_linear.py` | within 0.5 mm of the median ANTs fit, within 0.5 mm of the true transform, and at most 0.15 mm further from it than the median ANTs fit |
 | Masked affine fit | three ANTs fits with the same fixed-image mask | `tests/test_linear.py` | at most 0.25 mm further from the true transform than the median ANTs fit |
 | Rigid fit, final metric value | `antsRegistration` 2.6.5 | `crates/fastwarp-reg/tests/coreg_metric.rs` | within 0.1 % (CPU reference engine) |
+| Mutual information of the rigid and affine stages with a moving-image mask | ITK's `MattesMutualInformationImageToImageMetricv4` (through ANTsPy) | `crates/fastwarp-reg/tests/mattes_linear_masks.rs` | within 2e-6 (relative) |
+| The same metric with a moving-image mask on the GPU | FastWarp's CPU reference engine | `crates/fastwarp-gpu/tests/mi_parity.rs` | value within 1e-5, derivative within 5e-4 (relative) |
+| Histogram matching (`-u 1`) | ITK's `HistogramMatchingImageFilter` (through ANTsPy) | `crates/fastwarp-reg/tests/histogram_matching_itk.rs` | within 1e-5 on intensities in [0, 1] |
+| Rigid and affine stages with moving masks and histogram matching | `antsRegistration` 2.6.5 | `crates/fastwarp-cli/tests/ants_mode.rs` | metric at the start within 2e-6 for each option; the final affine fit with both masks closer to ANTs' than a quarter of what the masks change in ANTs' fit, and with histogram matching closer than half of what it changes |
 | SyN on the GPU | FastWarp's CPU reference engine | `crates/fastwarp-gpu/tests/syn_parity.rs` | displacement fields within 5 % (RMS), similarity within 0.002 |
 | Full normalization (`register_syn`) | the known shift of a synthetic image | `tests/test_register.py` | translation within 0.3 mm |
 

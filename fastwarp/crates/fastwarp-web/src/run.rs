@@ -367,6 +367,7 @@ fn plan_json(plan: &StagePlan) -> Value {
     json!({
         "initial": "centre of mass",
         "winsorize": plan.winsorize.map(|(lo, hi)| [lo, hi]),
+        "histogram_matching": plan.histogram_matching,
         "linear": plan.linear.iter().map(|s| json!({
             "transform": format!("{:?}", s.kind).to_ascii_lowercase(),
             "gradient_step": s.gradient_step,

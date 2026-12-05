@@ -239,14 +239,8 @@ fn refusals_exit_2_before_reading_or_writing_anything() {
     let prefix = s(&out.join("o_"));
     let cases: Vec<(Vec<String>, &str)> = vec![
         (
-            [
-                com(&f, &m),
-                syn_stage(&f, &m),
-                argv(&["-o", &prefix, "-u", "1"]),
-            ]
-            .concat(),
-            "fastwarp: error: ants-registration: -u 1 is not supported: FastWarp has no \
-             histogram matching.",
+            [com(&f, &m), syn_stage(&f, &m), argv(&["-o", &prefix, "-u"])].concat(),
+            "fastwarp: error: ants-registration: -u needs a value, 0 or 1",
         ),
         (
             [
@@ -275,18 +269,6 @@ fn refusals_exit_2_before_reading_or_writing_anything() {
             ]
             .concat(),
             "fastwarp: error: ants-registration: fixed image",
-        ),
-        (
-            [
-                com(&f, &m),
-                linear_stages(&f, &m),
-                syn_stage(&f, &m),
-                argv(&["-o", &prefix, "-x", &format!("[{},{}]", s(&f), s(&m))]),
-            ]
-            .concat(),
-            "fastwarp: error: ants-registration: a moving-image mask on the Rigid stage \
-             (--masks) is not supported: FastWarp applies a moving-image mask to SyN stages \
-             only; give NULL as the moving mask of that stage.",
         ),
     ];
     for (i, (mut args, want)) in cases.into_iter().enumerate() {
@@ -1268,6 +1250,16 @@ fn syn_with_mattes_agrees_with_ants() {
 /// at the cavity, and the cavity's centre. ANTs reads masks as `unsigned char`, so both are 0 or 1.
 fn cavity_pair(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, [f64; 3]) {
     let (f, m) = moved_pair(dir, [24; 3], [2.0; 3]);
+    with_cavity(dir, f, m)
+}
+
+/// The cavity, the masks and the cavity's centre of [`cavity_pair`] for any pair on the grids of
+/// [`moved_pair`].
+fn with_cavity(
+    dir: &Path,
+    f: PathBuf,
+    m: PathBuf,
+) -> (PathBuf, PathBuf, PathBuf, PathBuf, [f64; 3]) {
     let fixed = load(&f);
     let object: Vec<f32> = fixed
         .data()
@@ -1411,6 +1403,227 @@ fn syn_masks_agree_with_ants() {
         (fastwarp_effect - ants_effect).abs() < 0.1 * ants_effect,
         "near the cavity the masks move FastWarp by {fastwarp_effect} mm, ANTs by {ants_effect} mm"
     );
+}
+
+/// The pair of [`moved_pair`] without the bend: the moving image shows the scene rotated and
+/// shifted only, so that one affine transform maps it exactly.
+fn rigidly_moved_pair(dir: &Path) -> (PathBuf, PathBuf) {
+    let g = Grid::new([24; 3], [2.0; 3], [0.0; 3], IDENTITY3).unwrap();
+    let c = [23.0, 23.0, 23.0];
+    let (sz, cz) = 8f64.to_radians().sin_cos();
+    let (sx, cx) = 5f64.to_radians().sin_cos();
+    let moved = |x: [f64; 3]| {
+        let v = [x[0] - c[0], x[1] - c[1], x[2] - c[2]];
+        let v = [cz * v[0] - sz * v[1], sz * v[0] + cz * v[1], v[2]];
+        let v = [v[0], cx * v[1] - sx * v[2], sx * v[1] + cx * v[2]];
+        [v[0] + c[0] + 4.0, v[1] + c[1] - 3.0, v[2] + c[2] + 2.5]
+    };
+    let mut out = Vec::new();
+    for (name, is_moving) in [("f.nii.gz", false), ("m.nii.gz", true)] {
+        let data: Vec<f32> = (0..g.num_voxels())
+            .map(|i| {
+                let [a, b, k] = g.ijk(i);
+                let p = g.index_to_point([a as f64, b as f64, k as f64]);
+                scene(if is_moving { moved(p) } else { p }) as f32
+            })
+            .collect();
+        let path = dir.join(name);
+        Volume::from_vec(g, data)
+            .unwrap()
+            .save_nifti(&path)
+            .unwrap();
+        out.push(path);
+    }
+    (out[0].clone(), out[1].clone())
+}
+
+/// `m` in another, monotone contrast, `0.1 + 3 v^2`, so that histogram matching has something to
+/// change.
+fn squared_contrast(dir: &Path, m: &Path) -> PathBuf {
+    let moving = load(m);
+    let other: Vec<f32> = moving
+        .data()
+        .iter()
+        .map(|v| (0.1 + 3.0 * v * v) as f32)
+        .collect();
+    let path = dir.join("m_squared.nii.gz");
+    Volume::from_vec(*moving.grid(), other)
+        .unwrap()
+        .save_nifti(&path)
+        .unwrap();
+    path
+}
+
+#[test]
+#[ignore = "runs antsRegistration and antsApplyTransforms from FASTWARP_ANTS_DIR and needs a GPU; \
+            run with --ignored"]
+fn linear_moving_masks_and_histogram_matching_agree_with_ants() {
+    let reg = ants_program("antsRegistration");
+    let apply = ants_program("antsApplyTransforms");
+    require_gpu();
+    let d = tmp("linear_masks");
+    let (f, m) = rigidly_moved_pair(&d);
+    let (f, m, fixed_mask, mask, centre) = with_cavity(&d, f, m);
+    let squared = squared_contrast(&d, &m);
+    let moving_only = argv(&["-x", &format!("[NULL,{}]", s(&mask))]);
+    let both = argv(&["-x", &format!("[{},{}]", s(&fixed_mask), s(&mask))]);
+    let cases: Vec<(&str, PathBuf, Vec<String>)> = vec![
+        ("unmasked", m.clone(), Vec::new()),
+        ("moving_mask", m.clone(), moving_only),
+        ("both_masks", m.clone(), both.clone()),
+        ("histogram_matching", squared.clone(), argv(&["-u", "1"])),
+        ("no_histogram_matching", squared.clone(), Vec::new()),
+        (
+            "both_masks_histogram_matching",
+            squared.clone(),
+            [both, argv(&["-u", "1"])].concat(),
+        ),
+    ];
+    for (name, moving, extra) in &cases {
+        let case = d.join(format!("{name}_first"));
+        let args = |out: &Path| {
+            let mut v = com(&f, moving);
+            v.extend(argv(&[
+                "-t",
+                "Affine[0.1]",
+                "-m",
+                &format!("MI[{},{},1,32,Regular,0.5]", s(&f), s(moving)),
+                "-c",
+                "[1,1e-6,10]",
+                "-f",
+                "1",
+                "-s",
+                "0vox",
+                "-v",
+                "1",
+            ]));
+            v.extend(extra.iter().cloned());
+            v.extend(["-o".to_string(), s(&out.join("o_"))]);
+            v
+        };
+        let (theirs, mine) = (case.join("ants"), case.join("fastwarp"));
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::create_dir_all(&mine).unwrap();
+        let ants = run_ants(
+            &reg,
+            &[argv(&["-d", "3", "--random-seed", "1"]), args(&theirs)].concat(),
+        );
+        ok(&ants, &format!("{name}: antsRegistration"));
+        let fw = run(&[
+            argv(&["ants-registration", "-d", "3", "--random-seed", "1"]),
+            args(&mine),
+        ]
+        .concat());
+        ok(&fw, &format!("{name}: fastwarp"));
+        let ants_value: f64 = text(&ants.stdout)
+            .lines()
+            .filter_map(|l| l.split_once("DIAGNOSTIC,").map(|(_, r)| r))
+            .find_map(|r| {
+                let mut it = r.split(',').map(str::trim);
+                (it.next() == Some("1")).then(|| it.next().unwrap().parse().unwrap())
+            })
+            .unwrap();
+        let fw_value: f64 = text(&fw.stdout)
+            .split("metric ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        eprintln!("{name}: metric at the start ANTs {ants_value:.9} FastWarp {fw_value:.6}");
+        assert!(
+            (ants_value - fw_value).abs() < 2e-6,
+            "{name}: metric at the start ANTs {ants_value} FastWarp {fw_value}"
+        );
+    }
+    let fixed = load(&f);
+    let inside = object_points(&fixed);
+    let box_corners = corners(fixed.grid());
+    let identity = TransformChain::new();
+    let mut maps_of = Vec::new();
+    for (name, moving, extra) in &cases {
+        let case = d.join(name);
+        let (theirs, mine) = run_both(&reg, &case, name, &|o| {
+            [
+                com(&f, moving),
+                stages(&f, moving, &["Rigid", "Affine"]),
+                extra.clone(),
+                both_outputs(o),
+            ]
+            .concat()
+        });
+        let (_, ants_linear) = maps(&theirs);
+        let (_, mine_linear) = maps(&mine);
+        let corner_err = max_dist(&mine_linear, &ants_linear, &box_corners);
+        let object_err = rms_dist(&mine_linear, &ants_linear, &inside);
+        let noop = rms_dist(&identity, &ants_linear, &inside);
+        eprintln!(
+            "{name}: affine RMS in the object {object_err:.3} mm, corners max {corner_err:.3} mm \
+             (identity {noop:.3} mm)"
+        );
+        assert!(
+            object_err < 0.15 * noop,
+            "{name}: affine {object_err} mm from ANTs', identity {noop} mm"
+        );
+        let check = mine.join("check.nii.gz");
+        let mut a = argv(&[
+            "-d",
+            "3",
+            "-i",
+            &s(moving),
+            "-r",
+            &s(&f),
+            "-o",
+            &s(&check),
+            "-n",
+            "Linear",
+        ]);
+        for t in forward_transforms(&mine, &files_in(&mine)) {
+            a.extend(["-t".to_string(), t]);
+        }
+        ok(
+            &run_ants(&apply, &a),
+            &format!("{name}: antsApplyTransforms"),
+        );
+        let diff = max_abs_diff(&load(&check), &load(&mine.join("W.nii.gz")));
+        assert!(
+            diff < 1e-4,
+            "{name}: ANTs reads FastWarp's transforms: {diff}"
+        );
+        maps_of.push((ants_linear, mine_linear));
+    }
+    let near: Vec<[f64; 3]> = inside
+        .iter()
+        .copied()
+        .filter(|p| dist(maps_of[2].0.apply(*p), centre) < 8.0)
+        .collect();
+    assert!(near.len() > 20, "{} points near the cavity", near.len());
+    for (with, without, what) in [
+        (1, 0, "moving mask"),
+        (2, 0, "both masks"),
+        (3, 4, "histogram matching"),
+    ] {
+        let ants_effect = rms_dist(&maps_of[with].0, &maps_of[without].0, &inside);
+        let fastwarp_effect = rms_dist(&maps_of[with].1, &maps_of[without].1, &inside);
+        let err = rms_dist(&maps_of[with].1, &maps_of[with].0, &inside);
+        let near_err = rms_dist(&maps_of[with].1, &maps_of[with].0, &near);
+        eprintln!(
+            "{what}: moves ANTs' affine by {ants_effect:.3} mm and FastWarp's by \
+             {fastwarp_effect:.3} mm RMS in the object; FastWarp is {err:.3} mm from ANTs \
+             ({near_err:.3} mm near the cavity)"
+        );
+    }
+    for (with, without, what, ratio) in [
+        (2, 0, "both masks", 0.25),
+        (3, 4, "histogram matching", 0.5),
+    ] {
+        let ants_effect = rms_dist(&maps_of[with].0, &maps_of[without].0, &inside);
+        let err = rms_dist(&maps_of[with].1, &maps_of[with].0, &inside);
+        assert!(
+            err < ratio * ants_effect,
+            "{what}: FastWarp {err} mm from ANTs, the option moves ANTs by {ants_effect} mm"
+        );
+    }
 }
 
 /// A binary mask on a grid of 1.7 mm whose origin is off the 2 mm grids of the images, so that

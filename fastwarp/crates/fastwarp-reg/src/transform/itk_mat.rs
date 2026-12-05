@@ -28,7 +28,9 @@
 //! `imag`, `name length` including the NUL), the NUL-terminated name, then `rows` values.
 //! `type` 0 is `f64`, 10 is `f32`. A transform is two variables: the parameters, named after
 //! the transform class (`AffineTransform_double_3_3`), and `fixed`. ANTs affine files are
-//! exactly 193 bytes: `(20 + 27 + 96) + (20 + 6 + 24)`.
+//! exactly 193 bytes: `(20 + 27 + 96) + (20 + 6 + 24)`. With `--float 1` ANTs writes the
+//! single-precision form instead ([`MatPrecision::Float`]): `AffineTransform_float_3_3` and
+//! `fixed` as `f32` vectors, 132 bytes.
 
 use std::path::Path;
 
@@ -132,8 +134,24 @@ pub fn parse_mat(bytes: &[u8]) -> Result<Vec<TransformElem>> {
     Ok(out)
 }
 
-fn push_variable(out: &mut Vec<u8>, name: &str, values: &[f64]) {
-    out.extend_from_slice(&0u32.to_le_bytes());
+/// The value type of the variables of a written `.mat` file, as ITK's transform writer chooses it
+/// from the precision of the transform (`antsRegistration` without and with `--float 1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatPrecision {
+    /// `f64` vectors (MATLAB v4 type 0), the parameters named `AffineTransform_double_3_3`.
+    #[default]
+    Double,
+    /// `f32` vectors (MATLAB v4 type 10), the parameters named `AffineTransform_float_3_3`;
+    /// every value, the fixed parameters included, is rounded to the nearest `f32`.
+    Float,
+}
+
+fn push_variable(out: &mut Vec<u8>, name: &str, values: &[f64], precision: MatPrecision) {
+    let code: u32 = match precision {
+        MatPrecision::Double => 0,
+        MatPrecision::Float => 10,
+    };
+    out.extend_from_slice(&code.to_le_bytes());
     out.extend_from_slice(&(values.len() as u32).to_le_bytes());
     out.extend_from_slice(&1u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
@@ -141,13 +159,23 @@ fn push_variable(out: &mut Vec<u8>, name: &str, values: &[f64]) {
     out.extend_from_slice(name.as_bytes());
     out.push(0);
     for v in values {
-        out.extend_from_slice(&v.to_le_bytes());
+        match precision {
+            MatPrecision::Double => out.extend_from_slice(&v.to_le_bytes()),
+            MatPrecision::Float => out.extend_from_slice(&(*v as f32).to_le_bytes()),
+        }
     }
 }
 
 /// Serialises affine transforms as `AffineTransform_double_3_3` / `fixed` variable pairs.
 /// Displacement fields cannot be stored in a `.mat` file.
 pub fn format_mat(elems: &[TransformElem]) -> Result<Vec<u8>> {
+    format_mat_as(elems, MatPrecision::Double)
+}
+
+/// [`format_mat`] with the value type chosen: [`MatPrecision::Float`] writes
+/// `AffineTransform_float_3_3` / `fixed` pairs of `f32` values, as `antsRegistration --float 1`
+/// does.
+pub fn format_mat_as(elems: &[TransformElem], precision: MatPrecision) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for e in elems {
         let rec = record_from_elem(e);
@@ -157,8 +185,12 @@ pub fn format_mat(elems: &[TransformElem]) -> Result<Vec<u8>> {
                 feature: format!("{} in a .mat file", rec.type_name),
             });
         }
-        push_variable(&mut out, &rec.type_name, &rec.parameters);
-        push_variable(&mut out, "fixed", &rec.fixed);
+        let name = match precision {
+            MatPrecision::Double => rec.type_name.clone(),
+            MatPrecision::Float => rec.type_name.replace("_double_", "_float_"),
+        };
+        push_variable(&mut out, &name, &rec.parameters, precision);
+        push_variable(&mut out, "fixed", &rec.fixed, precision);
     }
     Ok(out)
 }
@@ -174,7 +206,16 @@ pub fn read_mat_file(path: &Path) -> Result<Vec<TransformElem>> {
 
 /// Writes affine transforms to a `.mat` file.
 pub fn write_mat_file(path: &Path, elems: &[TransformElem]) -> Result<()> {
-    let bytes = format_mat(elems)?;
+    write_mat_file_as(path, elems, MatPrecision::Double)
+}
+
+/// [`write_mat_file`] with the value type chosen ([`format_mat_as`]).
+pub fn write_mat_file_as(
+    path: &Path,
+    elems: &[TransformElem],
+    precision: MatPrecision,
+) -> Result<()> {
+    let bytes = format_mat_as(elems, precision)?;
     std::fs::write(path, bytes).map_err(|source| RegError::Io {
         path: path.to_path_buf(),
         source,
@@ -236,11 +277,68 @@ mod tests {
     }
 
     #[test]
+    fn the_float_form_is_what_itk_writes_for_a_float_transform() {
+        let t = sample();
+        let bytes = format_mat_as(&[TransformElem::Affine(t)], MatPrecision::Float).unwrap();
+        assert_eq!(bytes.len(), (20 + 26 + 48) + (20 + 6 + 12));
+        assert_eq!(
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            10
+        );
+        assert_eq!(&bytes[20..45], b"AffineTransform_float_3_3");
+        assert_eq!(bytes[45], 0);
+        let first = f32::from_le_bytes([bytes[46], bytes[47], bytes[48], bytes[49]]);
+        assert_eq!(first, 0.9f32);
+        let mut expected = Vec::new();
+        for (name, vals) in [
+            ("AffineTransform_float_3_3", t.parameters().to_vec()),
+            ("fixed", t.fixed_parameters().to_vec()),
+        ] {
+            expected.extend_from_slice(&10u32.to_le_bytes());
+            expected.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+            expected.extend_from_slice(&1u32.to_le_bytes());
+            expected.extend_from_slice(&0u32.to_le_bytes());
+            expected.extend_from_slice(&(name.len() as u32 + 1).to_le_bytes());
+            expected.extend_from_slice(name.as_bytes());
+            expected.push(0);
+            for v in vals {
+                expected.extend_from_slice(&(v as f32).to_le_bytes());
+            }
+        }
+        assert_eq!(bytes, expected);
+        let parsed = parse_mat(&bytes).unwrap();
+        let TransformElem::Affine(back) = &parsed[0] else {
+            panic!("not affine")
+        };
+        for (a, b) in back.parameters().iter().zip(t.parameters()) {
+            assert_eq!(*a, f64::from(b as f32));
+        }
+        for (a, b) in back.fixed_parameters().iter().zip(t.fixed_parameters()) {
+            assert_eq!(*a, f64::from(b as f32));
+        }
+        assert_eq!(
+            format_mat_as(&[TransformElem::Affine(t)], MatPrecision::Double).unwrap(),
+            format_mat(&[TransformElem::Affine(t)]).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_float_file_written_by_ants_registration_is_reproduced_byte_for_byte() {
+        let ants = include_bytes!("../../tests/data/ants_float_affine.mat");
+        let parsed = parse_mat(ants).unwrap();
+        assert_eq!(
+            format_mat_as(&parsed, MatPrecision::Float).unwrap(),
+            ants.to_vec()
+        );
+    }
+
+    #[test]
     fn fields_are_refused() {
         let g = crate::grid::Grid::new([2, 2, 2], [1.0; 3], [0.0; 3], crate::linalg::IDENTITY3)
             .unwrap();
         let f =
             TransformElem::DisplacementField(crate::transform::field::DisplacementField::zeros(g));
-        assert!(format_mat(&[f]).is_err());
+        assert!(format_mat(std::slice::from_ref(&f)).is_err());
+        assert!(format_mat_as(&[f], MatPrecision::Float).is_err());
     }
 }
