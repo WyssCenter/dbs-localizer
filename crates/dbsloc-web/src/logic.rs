@@ -54,6 +54,7 @@ pub(crate) fn readiness_from_summary(
             Stage::Preprocess => r.has_preprocess_nifti = exists,
             Stage::Coregister => r.has_coreg_warped = exists,
             Stage::Normalize => r.has_norm_nifti = exists,
+            Stage::Brainshift => r.has_brainshift = exists,
             Stage::Reconstruct => r.has_reconstruction_json = exists,
             Stage::Orientation => r.has_orientation_json = exists,
             Stage::Vat => r.has_vat_preview = exists,

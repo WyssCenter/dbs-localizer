@@ -4578,6 +4578,14 @@ pub fn run_visualize(
         ));
     };
     let reco_json = sub.reconstruction_json();
+    if let Some(why) = crate::brainshift::reconstruction_matches_switch(sub).err() {
+        log(
+            tx,
+            format!(
+                "dbsloc: warning: visualize: the reconstruction was built with another brain-shift state than the subject has now ({why}); run reconstruct again"
+            ),
+        );
+    }
     match write_scene_manifest(sub, template, &reco_json, opts, cancel, tx)? {
         Some(manifest) => {
             log(

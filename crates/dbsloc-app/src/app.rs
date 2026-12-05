@@ -874,6 +874,7 @@ pub struct DbslocApp {
     screenshot_png: Option<PathBuf>,
     /// `DBSLOC_APP_SCREENSHOT_ACTION=run`: start a run before capturing.
     screenshot_action_run: bool,
+    screenshot_recompute: Option<dbsloc_ui::BrainshiftMaskChoice>,
     /// `DBSLOC_APP_SCREENSHOT_ACTION=focus`: put keyboard focus on the Run
     /// button before capturing, so the focus indicator can be seen in a still.
     screenshot_action_focus: bool,
@@ -1326,6 +1327,7 @@ fn pipeline_run_options(
     both_postop: bool,
 ) -> dbsloc_pipeline::options::RunOptions {
     let refine_normalization = req.stages.contains(&Stage::Refine);
+    let brainshift = req.stages.contains(&Stage::Brainshift);
     let postop_modality = if both_postop {
         crate::import_wizard::pipeline_postop_modality(req.postop_modality)
     } else {
@@ -1357,6 +1359,11 @@ fn pipeline_run_options(
         leaddbs_atlases_dir: req.leaddbs_atlases_dir,
         vat_labels: req.vat_labels,
         refine_normalization,
+        brainshift,
+        brainshift_mask: dbsloc_pipeline::options::BrainshiftMask::parse(
+            req.brainshift_mask.value(),
+        )
+        .unwrap_or_default(),
         ..dbsloc_pipeline::options::RunOptions::new(bids_dir, subject)
     }
 }
@@ -2054,6 +2061,10 @@ impl DbslocApp {
                 .map(PathBuf::from)
                 .filter(|p| !p.as_os_str().is_empty()),
             screenshot_action_run: screenshot_action == ScreenshotAction::Run,
+            screenshot_recompute: std::env::var("DBSLOC_APP_SCREENSHOT_RECOMPUTE")
+                .ok()
+                .and_then(|v| dbsloc_ui::BrainshiftMaskChoice::from_value(v.trim()))
+                .filter(|_| screenshot_action == ScreenshotAction::Run),
             screenshot_action_focus: screenshot_action == ScreenshotAction::Focus,
             screenshot_action_popout: screenshot_action == ScreenshotAction::ViewerPopout,
             screenshot_viewer_docked: screenshot_action == ScreenshotAction::Viewer,
@@ -3005,6 +3016,17 @@ impl DbslocApp {
         };
         self.frames += 1;
         ctx.request_repaint();
+        if self.frames == 2 && std::env::var_os("DBSLOC_APP_SCREENSHOT_FOLD_UNSELECTED").is_some() {
+            crate::panels::fold_unselected_cards(ctx, &self.state.stage);
+        }
+        if (3..30).contains(&self.frames) {
+            if let Some(stage) = std::env::var("DBSLOC_APP_SCREENSHOT_SCROLL_TO")
+                .ok()
+                .and_then(|s| Stage::parse(&s))
+            {
+                self.stage_panel.scroll_to_card = Some(stage);
+            }
+        }
         if self.screenshot_action_run && self.frames == 20 {
             self.run_now(ctx);
         }
@@ -3096,7 +3118,16 @@ impl DbslocApp {
         if timed_out && self.frames == POPOUT_SCENE_TIMEOUT_FRAMES {
             eprintln!("dbs-localizer: the scene did not load in time; capturing the main window");
         }
-        if self.screenshot_review.is_some()
+        if let Some(mask) = self.screenshot_recompute.filter(|_| {
+            self.review_panel.session_stage() == Some(Stage::Brainshift)
+                && self.review_panel.volumes_ready()
+        }) {
+            self.screenshot_recompute = None;
+            let out = self.review_panel.recompute_now(mask);
+            self.apply_review_output(out, ctx);
+        }
+        if (self.screenshot_review.is_some() || self.screenshot_action_run)
+            && self.screenshot_recompute.is_none()
             && self.review_ready_since.is_none()
             && self.review_panel.volumes_ready()
         {
@@ -3121,7 +3152,11 @@ impl DbslocApp {
         } else if self.screenshot_action_popout || self.screenshot_viewer_docked {
             timed_out || self.popout_since.is_some_and(|f| self.frames >= f + 60)
         } else {
-            !self.screenshot_action_run || (self.frames > 40 && !self.stage_panel.running)
+            !self.screenshot_action_run
+                || (self.frames > 40 && !self.stage_panel.running)
+                || self
+                    .review_ready_since
+                    .is_some_and(|f| self.frames >= f + REVIEW_READY_SETTLE_FRAMES)
         };
         if self.screenshot_stimulation
             && self.stimulation_scene_since.is_none()
@@ -3205,6 +3240,7 @@ impl DbslocApp {
             .screenshot_close_at
             .is_some_and(|at| Instant::now() >= at)
         {
+            self.quit_approved = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -4843,6 +4879,10 @@ impl DbslocApp {
                     });
                 }
             }
+            if stage == Stage::Brainshift && !approved {
+                self.log_panel
+                    .push(crate::review::BRAINSHIFT_REJECT_TEXT.to_owned());
+            }
             match out.reviewed_owner {
                 Some(owner) => self.finish_review_in_background(stage, owner, ctx),
                 None => self.log_panel.push_error(format!(
@@ -4858,6 +4898,14 @@ impl DbslocApp {
             };
             self.begin_norm_prepare(ctx, false, Some(owner), false);
         }
+        if let Some(mask) = out.recompute {
+            self.progress.on_review_answered(Stage::Brainshift);
+            self.state.stage.brainshift_mask = mask;
+            self.log_panel.push(format!(
+                "↻ brainshift: computing the correction again with the mask: {}",
+                mask.label()
+            ));
+        }
         if let Some((stage, approved)) = out.answered {
             self.progress.on_review_answered(stage);
             self.log_panel.push(format!(
@@ -4870,6 +4918,10 @@ impl DbslocApp {
                     "rejected, stopping the run"
                 }
             ));
+            if stage == Stage::Brainshift && !approved {
+                self.log_panel
+                    .push(crate::review::BRAINSHIFT_REJECT_TEXT.to_owned());
+            }
         }
     }
 
@@ -4914,7 +4966,12 @@ impl DbslocApp {
         }
         let readiness = self.readiness.get().clone();
         let runnable = self.state.stage.selected_runnable_stages(&readiness);
-        let blockers = self.state.stage.selection_blockers(&readiness, &runnable);
+        let mut blockers = self.state.stage.selection_blockers(&readiness, &runnable);
+        blockers.extend(crate::panels::brainshift_mask_blocker(
+            &self.state,
+            &readiness,
+            &runnable,
+        ));
         if let Some(first) = blockers.first() {
             self.push_error(
                 "Cannot start this run yet",

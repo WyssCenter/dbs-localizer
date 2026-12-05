@@ -11,6 +11,7 @@ use dbsloc_pipeline::{
     apply_decisions, slide_approved, slide_rejected, PngWriter, ReviewHook, ReviewOutcome,
     ReviewRequest,
 };
+use dbsloc_ui::{BrainshiftMaskChoice, BRAINSHIFT_MASK_HOVER, BRAINSHIFT_MASK_LABEL};
 use dbsloc_viz::checkreg_app::{CheckregReviewPanel, ReviewMode};
 use dbsloc_viz::checkreg_view::ReviewDecision;
 use eframe::egui;
@@ -18,6 +19,9 @@ use eframe::egui;
 use crate::panels::{callout, em, palette, popout_window, PopoutBar, STAGE_META};
 
 pub const REVIEW_CLOSED: &str = "the review window closed";
+
+pub const REVIEW_RUN_ENDED: &str =
+    "The run no longer waits for this review, so the correction was not computed again.";
 
 const VERDICT_POLL: Duration = Duration::from_millis(100);
 
@@ -82,6 +86,23 @@ pub const REVIEW_REFINE_LABEL: &str = "Refine…";
 pub const REVIEW_REFINE_HOVER: &str = "Open Refine normalization for this subject to correct the normalization by hand. The review stays open; after a save, review the normalization again";
 pub const REVIEW_REFINE_DURING_RUN: &str = "Available when the run has finished. Tick Refine by hand after Normalize to correct the normalization during a run";
 
+pub const BRAINSHIFT_REJECT_TEXT: &str =
+    "The correction is not applied. Approve a recomputed result, or run without the brain-shift step.";
+pub const BRAINSHIFT_SHIFT_HOVER: &str = "How far the correction moves the points inside the subcortical mask: the mean and the largest distance, in millimetres. A large shift deserves a close look at the slides";
+pub const BRAINSHIFT_RECOMPUTE_LABEL: &str = "Compute again with this mask";
+pub const BRAINSHIFT_RECOMPUTE_HOVER: &str = "Compute the brain-shift correction again with the chosen mask. The new result replaces the slides and the run waits for your decision again";
+pub const BRAINSHIFT_RECOMPUTE_AFTER_RUN: &str = "Available while a run waits at this review. To compute again now, choose the mask beside the Brain-shift correction step in the Pipeline tab and run that step again";
+pub const BRAINSHIFT_REJECT_HOVER: &str = "What Reject does for the brain-shift correction";
+
+pub fn brainshift_shift_text(
+    summary: Option<&dbsloc_pipeline::brainshift::ReviewSummary>,
+) -> String {
+    match summary.and_then(|s| s.shift_mean_mm.zip(s.shift_max_mm)) {
+        Some((mean, max)) => format!("Computed shift: mean {mean:.2} mm, largest {max:.2} mm"),
+        None => "Computed shift: not recorded".to_owned(),
+    }
+}
+
 pub fn review_header(stage: Stage, subj_id: &str) -> String {
     let title = STAGE_META
         .iter()
@@ -104,10 +125,10 @@ pub fn request_from_manifest(path: &std::path::Path) -> Result<ReviewRequest, St
         .slides
         .first()
         .ok_or_else(|| format!("manifest {} has no slides", path.display()))?;
-    let (stage, branch) = if first.branch == "coreg" {
-        (Stage::Coregister, "coreg")
-    } else {
-        (Stage::Normalize, "norm")
+    let (stage, branch) = match first.branch.as_str() {
+        "coreg" => (Stage::Coregister, "coreg"),
+        "brainshift" => (Stage::Brainshift, "brainshift"),
+        _ => (Stage::Normalize, "norm"),
     };
     let method_log = first
         .method_log
@@ -149,6 +170,7 @@ pub struct ReviewOutput {
     pub reviewed_owner: Option<ReviewOwner>,
     pub decided: bool,
     pub refine: Option<ReviewOwner>,
+    pub recompute: Option<BrainshiftMaskChoice>,
 }
 
 impl ReviewOutput {
@@ -164,6 +186,9 @@ impl ReviewOutput {
         self.decided |= other.decided;
         if other.refine.is_some() {
             self.refine = other.refine;
+        }
+        if other.recompute.is_some() {
+            self.recompute = other.recompute;
         }
     }
 }
@@ -200,6 +225,23 @@ struct Session {
     error: Option<String>,
     after_run: bool,
     owner: ReviewOwner,
+    brainshift: Option<BrainshiftReview>,
+}
+
+struct BrainshiftReview {
+    mask: BrainshiftMaskChoice,
+    summary: Option<dbsloc_pipeline::brainshift::ReviewSummary>,
+}
+
+impl BrainshiftReview {
+    fn read(method_log: &std::path::Path) -> BrainshiftReview {
+        let summary = dbsloc_pipeline::brainshift::review_summary(method_log);
+        let mask = summary
+            .and_then(|s| s.mask)
+            .and_then(|m| BrainshiftMaskChoice::from_value(m.as_str()))
+            .unwrap_or_default();
+        BrainshiftReview { mask, summary }
+    }
 }
 
 impl Session {
@@ -297,6 +339,7 @@ pub struct ReviewPanel {
     last_result: Option<String>,
     notice_error: Option<String>,
     popped_out: bool,
+    keep_popout: bool,
     refine_block: Option<&'static str>,
 }
 
@@ -342,6 +385,8 @@ impl ReviewPanel {
         inner.set_mode(mode);
         let n = inner.slide_count();
         inner.set_slide_states(vec![None; n]);
+        let brainshift = (request.stage == Stage::Brainshift)
+            .then(|| BrainshiftReview::read(&request.method_log));
         self.session = Some(Session {
             inner,
             request,
@@ -351,9 +396,11 @@ impl ReviewPanel {
             error: None,
             after_run: mode == ReviewMode::AfterRun,
             owner,
+            brainshift,
         });
         self.last_result = None;
         self.notice_error = None;
+        self.keep_popout = false;
     }
 
     pub fn volumes_ready(&self) -> bool {
@@ -373,6 +420,7 @@ impl ReviewPanel {
     pub fn end_run(&mut self) {
         self.session = None;
         self.popped_out = false;
+        self.keep_popout = false;
     }
 
     pub fn pop_out(&mut self) {
@@ -382,7 +430,9 @@ impl ReviewPanel {
     pub fn show(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> ReviewOutput {
         let mut out = ReviewOutput::default();
         if self.session.is_none() {
-            self.popped_out = false;
+            if !self.keep_popout {
+                self.popped_out = false;
+            }
             self.placeholder(ui);
             return out;
         }
@@ -412,8 +462,24 @@ impl ReviewPanel {
             return out;
         }
         if self.session.is_none() {
-            self.popped_out = false;
-            ctx.request_repaint();
+            if !self.keep_popout {
+                self.popped_out = false;
+                ctx.request_repaint();
+                return out;
+            }
+            let bring_back = popout_window(
+                ctx,
+                POPOUT_SALT,
+                POPOUT_TITLE,
+                POPOUT_NAME,
+                true,
+                |ui, _bar| self.placeholder(ui),
+            );
+            if bring_back {
+                self.popped_out = false;
+                self.keep_popout = false;
+                ctx.request_repaint();
+            }
             return out;
         }
         let bring_back = popout_window(
@@ -570,6 +636,13 @@ impl ReviewPanel {
                 pop = true;
             }
         });
+        let mut recompute = None;
+        if let Some(bs) = session.brainshift.as_mut() {
+            let waiting = session.verdict.is_some();
+            if brainshift_controls(ui, bs, waiting, &pal) {
+                recompute = Some(bs.mask);
+            }
+        }
         if let Some(err) = session.error.clone() {
             callout(ui, pal.err, "Decision not recorded", |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(err).monospace().small()).wrap());
@@ -590,10 +663,41 @@ impl ReviewPanel {
                 }
             }
         }
+        if let Some(mask) = recompute {
+            self.recompute(mask, out);
+        }
         if pop {
             self.popped_out = true;
             ui.ctx().request_repaint();
         }
+    }
+
+    pub fn recompute_now(&mut self, mask: BrainshiftMaskChoice) -> ReviewOutput {
+        let mut out = ReviewOutput::default();
+        self.recompute(mask, &mut out);
+        out
+    }
+
+    fn recompute(&mut self, mask: BrainshiftMaskChoice, out: &mut ReviewOutput) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let Some(verdict) = &session.verdict else {
+            self.session = Some(session);
+            return;
+        };
+        let value =
+            dbsloc_pipeline::options::BrainshiftMask::parse(mask.value()).unwrap_or_default();
+        if verdict.send(ReviewOutcome::Recompute(value)).is_err() {
+            self.notice_error = Some(REVIEW_RUN_ENDED.to_owned());
+            return;
+        }
+        self.keep_popout = self.popped_out;
+        self.last_result = Some(format!(
+            "brainshift: computing the correction again with the mask: {}.",
+            mask.label()
+        ));
+        out.recompute = Some(mask);
     }
 
     fn finish(&mut self, out: &mut ReviewOutput) {
@@ -610,11 +714,15 @@ impl ReviewPanel {
         if let Some(verdict) = &session.verdict {
             let _ = verdict.send(ReviewOutcome::Decided);
         }
-        self.last_result = Some(format!(
+        let mut result = format!(
             "{}: registration {}.",
             stage.label(),
             if approved { "approved" } else { "rejected" }
-        ));
+        );
+        if stage == Stage::Brainshift && !approved {
+            result = format!("{result} {BRAINSHIFT_REJECT_TEXT}");
+        }
+        self.last_result = Some(result);
         self.session = None;
         if after_run {
             out.reviewed = Some((stage, approved));
@@ -623,6 +731,51 @@ impl ReviewPanel {
             out.answered = Some((stage, approved));
         }
     }
+}
+
+fn brainshift_controls(
+    ui: &mut egui::Ui,
+    bs: &mut BrainshiftReview,
+    waiting: bool,
+    pal: &crate::app::tokens::Palette,
+) -> bool {
+    let mut clicked = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.add(egui::Label::new(brainshift_shift_text(bs.summary.as_ref())).selectable(false))
+            .on_hover_text(BRAINSHIFT_SHIFT_HOVER);
+        ui.separator();
+        ui.add(egui::Label::new(format!("{BRAINSHIFT_MASK_LABEL}:")).selectable(false))
+            .on_hover_text(BRAINSHIFT_MASK_HOVER);
+        ui.add_enabled_ui(waiting, |ui| {
+            egui::ComboBox::from_id_salt("review_brainshift_mask")
+                .selected_text(bs.mask.label())
+                .show_ui(ui, |ui| {
+                    for choice in BrainshiftMaskChoice::ALL {
+                        ui.selectable_value(&mut bs.mask, choice, choice.label())
+                            .on_hover_text(choice.hover());
+                    }
+                })
+                .response
+                .on_hover_text(BRAINSHIFT_MASK_HOVER)
+                .on_disabled_hover_text(BRAINSHIFT_RECOMPUTE_AFTER_RUN);
+        });
+        clicked = ui
+            .add_enabled(waiting, egui::Button::new(BRAINSHIFT_RECOMPUTE_LABEL))
+            .on_hover_text(BRAINSHIFT_RECOMPUTE_HOVER)
+            .on_disabled_hover_text(BRAINSHIFT_RECOMPUTE_AFTER_RUN)
+            .clicked();
+    });
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(format!("Reject: {BRAINSHIFT_REJECT_TEXT}"))
+                .small()
+                .color(pal.text_muted),
+        )
+        .wrap()
+        .selectable(false),
+    )
+    .on_hover_text(BRAINSHIFT_REJECT_HOVER);
+    clicked
 }
 
 #[cfg(test)]
@@ -1130,6 +1283,7 @@ mod tests {
             reviewed_owner: None,
             decided: false,
             refine: None,
+            recompute: None,
         };
         a.merge(ReviewOutput {
             errors: vec!["two".to_owned()],
@@ -1138,11 +1292,184 @@ mod tests {
             reviewed_owner: None,
             decided: true,
             refine: Some(owner()),
+            recompute: Some(BrainshiftMaskChoice::None),
         });
+        assert_eq!(a.recompute, Some(BrainshiftMaskChoice::None));
         assert_eq!(a.refine, Some(owner()));
         assert!(a.decided);
         assert_eq!(a.errors, vec!["one".to_owned(), "two".to_owned()]);
         assert_eq!(a.answered, Some((Stage::Coregister, true)));
         assert_eq!(a.reviewed, Some((Stage::Normalize, false)));
+    }
+
+    fn brainshift_panel(
+        log: &std::path::Path,
+        verdict: Option<mpsc::Sender<ReviewOutcome>>,
+    ) -> ReviewPanel {
+        let manifest = CheckregManifest {
+            manifest_version: 1,
+            subj_id: "01".to_owned(),
+            active: 0,
+            slides: ["pre", "post"]
+                .iter()
+                .map(|m| CheckregSlide {
+                    checkreg_png: PathBuf::from("a.png"),
+                    moving: PathBuf::from("m.nii"),
+                    fixed: PathBuf::from("f.nii"),
+                    branch: "brainshift".to_owned(),
+                    modality: Some((*m).to_owned()),
+                    method_log: Some(log.to_path_buf()),
+                    note: None,
+                })
+                .collect(),
+            subj_dir: None,
+        };
+        let mut req = request(Stage::Brainshift);
+        req.branch = "brainshift".to_owned();
+        req.method_log = log.to_path_buf();
+        let mode = if verdict.is_some() {
+            ReviewMode::DuringRun
+        } else {
+            ReviewMode::AfterRun
+        };
+        let mut panel = ReviewPanel::default();
+        panel.install(
+            req,
+            CheckregReviewPanel::from_manifest(manifest),
+            verdict,
+            mode,
+            owner(),
+        );
+        panel
+    }
+
+    #[test]
+    fn a_brainshift_manifest_becomes_a_brainshift_request() {
+        let dir = scratch("bs_manifest");
+        let path = dir.join("checkreg_manifest.json");
+        let text = r#"{"manifest_version":1,"subj_id":"07","active":0,"slides":[{"checkreg_png":"a.png","moving":"m.nii","fixed":"f.nii","branch":"brainshift","modality":"pre_scrf","method_log":"log.json"}]}"#;
+        std::fs::write(&path, text).expect("write");
+        let r = request_from_manifest(&path).expect("request");
+        assert_eq!(r.stage, Stage::Brainshift);
+        assert_eq!(r.branch, "brainshift");
+        assert_eq!(r.slides[0].branch, "brainshift");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_brainshift_review_starts_with_the_recorded_mask_and_shift() {
+        let dir = scratch("bs_summary");
+        let log = dir.join("brainshift.json");
+        std::fs::write(
+            &log,
+            r#"{"mask":"coarse_fine","shift_mm":{"mean":1.25,"max":2.5}}"#,
+        )
+        .expect("write");
+        let panel = brainshift_panel(&log, None);
+        let bs = panel
+            .session
+            .as_ref()
+            .and_then(|s| s.brainshift.as_ref())
+            .expect("brainshift controls");
+        assert_eq!(bs.mask, BrainshiftMaskChoice::CoarseFine);
+        assert_eq!(
+            brainshift_shift_text(bs.summary.as_ref()),
+            "Computed shift: mean 1.25 mm, largest 2.50 mm"
+        );
+        assert_eq!(brainshift_shift_text(None), "Computed shift: not recorded");
+        let other = brainshift_panel(&dir.join("missing.json"), None);
+        assert_eq!(
+            other
+                .session
+                .as_ref()
+                .and_then(|s| s.brainshift.as_ref())
+                .map(|b| b.mask),
+            Some(BrainshiftMaskChoice::Coarse)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_again_answers_the_gate_and_ends_the_session() {
+        let dir = scratch("bs_recompute");
+        let log = dir.join("brainshift.json");
+        let (tx, rx) = mpsc::channel();
+        let mut panel = brainshift_panel(&log, Some(tx));
+        let mut out = ReviewOutput::default();
+        panel.recompute(BrainshiftMaskChoice::None, &mut out);
+        assert_eq!(
+            rx.try_recv().expect("verdict"),
+            ReviewOutcome::Recompute(dbsloc_pipeline::options::BrainshiftMask::None)
+        );
+        assert_eq!(out.recompute, Some(BrainshiftMaskChoice::None));
+        assert!(out.answered.is_none());
+        assert!(panel.session_stage().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_again_does_nothing_after_the_run() {
+        let dir = scratch("bs_after");
+        let log = dir.join("brainshift.json");
+        let mut panel = brainshift_panel(&log, None);
+        let mut out = ReviewOutput::default();
+        panel.recompute(BrainshiftMaskChoice::None, &mut out);
+        assert!(out.recompute.is_none());
+        assert_eq!(panel.session_stage(), Some(Stage::Brainshift));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_brainshift_rejection_explains_what_happens() {
+        let dir = scratch("bs_reject");
+        let log = dir.join("brainshift.json");
+        let (tx, _rx) = mpsc::channel();
+        let mut panel = brainshift_panel(&log, Some(tx));
+        let session = panel.session.as_mut().expect("session");
+        session.decisions = vec![Some(false), Some(true)];
+        let mut out = ReviewOutput::default();
+        panel.finish(&mut out);
+        assert_eq!(out.answered, Some((Stage::Brainshift, false)));
+        assert!(panel
+            .last_result
+            .as_deref()
+            .is_some_and(|r| r.ends_with(BRAINSHIFT_REJECT_TEXT)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn compute_again_keeps_the_separate_window_for_the_next_review() {
+        let dir = scratch("bs_popout");
+        let log = dir.join("brainshift.json");
+        let (tx, rx) = mpsc::channel();
+        let mut panel = brainshift_panel(&log, Some(tx));
+        panel.pop_out();
+        let _ = panel.recompute_now(BrainshiftMaskChoice::CoarseFine);
+        assert!(rx.try_recv().is_ok());
+        assert!(panel.keep_popout && panel.popped_out);
+        let (tx2, _rx2) = mpsc::channel();
+        let next = brainshift_panel(&log, Some(tx2))
+            .session
+            .take()
+            .expect("session");
+        panel.session = Some(next);
+        panel.keep_popout = false;
+        assert!(panel.popped_out);
+        panel.end_run();
+        assert!(!panel.popped_out && !panel.keep_popout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_again_after_the_run_ended_changes_nothing() {
+        let dir = scratch("bs_ended");
+        let log = dir.join("brainshift.json");
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        let mut panel = brainshift_panel(&log, Some(tx));
+        let out = panel.recompute_now(BrainshiftMaskChoice::None);
+        assert!(out.recompute.is_none());
+        assert_eq!(panel.notice_error.as_deref(), Some(REVIEW_RUN_ENDED));
+        assert!(panel.session_stage().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

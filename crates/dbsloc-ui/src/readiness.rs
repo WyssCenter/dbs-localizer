@@ -149,6 +149,8 @@ pub struct PipelineReadiness {
     pub has_methods_text: bool,
     pub coreg_review: RegistrationReview,
     pub norm_review: RegistrationReview,
+    pub has_brainshift: bool,
+    pub brainshift_review: RegistrationReview,
     /// A directory scan hit its entry budget, so "not found" may be wrong.
     pub scan_truncated: bool,
     /// External programs the steps shell out to.
@@ -194,6 +196,7 @@ impl PipelineReadiness {
         match stage {
             Stage::Coregister => Some(self.coreg_review),
             Stage::Normalize => Some(self.norm_review),
+            Stage::Brainshift => Some(self.brainshift_review),
             _ => None,
         }
     }
@@ -215,7 +218,8 @@ impl PipelineReadiness {
             Stage::Orientation => self.has_orientation_json,
             Stage::Vat => !self.stimulation_computed.is_empty(),
             Stage::Visualize => self.has_scene_manifest,
-            Stage::Bids | Stage::Precoreg | Stage::Brainshift | Stage::Refine => false,
+            Stage::Brainshift => self.has_brainshift,
+            Stage::Bids | Stage::Precoreg | Stage::Refine => false,
         }
     }
 }
@@ -233,10 +237,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_registration_steps_have_a_review_state() {
+    fn only_the_registration_steps_have_a_review_state() {
         let r = PipelineReadiness {
             coreg_review: RegistrationReview::Approved,
             norm_review: RegistrationReview::Rejected,
+            brainshift_review: RegistrationReview::Approved,
+            has_brainshift: true,
             ..PipelineReadiness::default()
         };
         assert_eq!(
@@ -247,6 +253,11 @@ mod tests {
             r.registration_review(Stage::Normalize),
             Some(RegistrationReview::Rejected)
         );
+        assert_eq!(
+            r.registration_review(Stage::Brainshift),
+            Some(RegistrationReview::Approved)
+        );
+        assert!(r.stage_output_exists(Stage::Brainshift));
         assert_eq!(r.registration_review(Stage::Reconstruct), None);
         assert_eq!(
             PipelineReadiness::default().coreg_review,

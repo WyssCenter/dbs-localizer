@@ -120,8 +120,20 @@ post-op scans are written as `…_rec-brainshift_…` in `coregistration/anat/` 
 `normalization/anat/`. A correction of more than 5 mm logs a warning. Turning the step off again
 does not switch off a correction that is already in use: the `…_desc-scrf.mat` of the earlier run
 still applies, and a run with the step off says so in a note; reject the correction in the review
-or delete that file to stop using it. Selecting this step in the
-application and its review window come in a later version.
+or delete that file to stop using it.
+
+In the application, tick the *Brain-shift correction* card (between *Normalize to template* and
+*Reconstruct electrode*) and choose the *Mask* beside it; the masks are read from the *Lead-DBS
+atlases directory* shown on the same card (the setting is shared with *Write electrode image*).
+The review shows the two images, the computed shift (mean and largest, in millimetres) and the
+mask. While a run waits there, *Compute again with this mask* computes the correction again with
+the mask chosen in the review, replaces the two images and waits again; the chosen mask is also
+kept as the card's setting. A review opened later from the card cannot compute again: choose the
+mask on the card and run the step again. Rejecting means that the correction is not applied:
+approve a recomputed result, or run without the brain-shift step. When the correction changes
+after a reconstruction (switched on, off, or computed again), the 3D Viewer shows a warning above
+the scene until *Reconstruct electrode* runs again, and the `visualize` and `vat` steps and a
+`.mat` export after Refine normalization log one.
 Specification: [`specs/18_brainshift.md`](../../specs/18_brainshift.md).
 
 ## Refine normalization

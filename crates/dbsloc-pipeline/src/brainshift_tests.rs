@@ -850,3 +850,81 @@ fn the_off_note_names_a_switch_left_from_an_earlier_run() {
         .unwrap()
         .contains(&path.display().to_string()));
 }
+
+#[test]
+fn the_review_finds_the_post_op_images_and_the_recorded_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = subject(dir.path());
+    assert!(review_paths(&sub).is_none());
+    let mri = derivatives::brainshift_moving_mri(&sub);
+    std::fs::create_dir_all(mri.parent().unwrap()).unwrap();
+    std::fs::write(&mri, b"x").unwrap();
+    let p = review_paths(&sub).unwrap();
+    assert_eq!(p.anat_moving, mri);
+    assert_eq!(p.anat_scrf, Some(derivatives::brainshift_scrf_mri(&sub)));
+    let ct = derivatives::brainshift_moving_ct(&sub);
+    std::fs::write(&ct, b"x").unwrap();
+    let p = review_paths(&sub).unwrap();
+    assert_eq!(p.anat_moving, ct);
+    assert_eq!(p.anat_scrf, Some(derivatives::brainshift_scrf_ct(&sub)));
+    assert_eq!(p.anat_anchor, derivatives::brainshift_anchor_image(&sub));
+
+    let log = derivatives::brainshift_method_log(&sub);
+    assert!(review_summary(&log).is_none());
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(
+        &log,
+        r#"{"mask": "none", "shift_mm": {"mean": 0.25, "max": 0.5}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        review_summary(&log),
+        Some(ReviewSummary {
+            mask: Some(BrainshiftMask::None),
+            shift_mean_mm: Some(0.25),
+            shift_max_mm: Some(0.5),
+        })
+    );
+    std::fs::write(&log, r#"{"approval": 0}"#).unwrap();
+    let bare = review_summary(&log).unwrap();
+    assert_eq!(bare.shift_max_mm, None);
+}
+
+#[test]
+fn the_mask_check_names_the_first_missing_mask() {
+    let dir = tempfile::tempdir().unwrap();
+    let _own = subcortical_mask::test_resources_root(dir.path().join("no_resources"));
+    let lead = dir.path().join("leaddbs");
+    assert_eq!(missing_mask(Some(&lead), None, BrainshiftMask::None), None);
+    assert_eq!(
+        missing_mask(Some(&lead), None, BrainshiftMask::Coarse),
+        Some("coarse")
+    );
+    assert_eq!(
+        missing_mask(None, None, BrainshiftMask::CoarseFine),
+        Some("coarse")
+    );
+    let masks = lead
+        .join("templates")
+        .join("space")
+        .join(MASK_SPACE)
+        .join("subcortical");
+    std::fs::create_dir_all(&masks).unwrap();
+    std::fs::write(masks.join("secondstepmask.nii.gz"), b"x").unwrap();
+    std::fs::write(masks.join("thirdstepmask.nii.gz"), b"x").unwrap();
+    assert_eq!(
+        missing_mask(Some(&lead), None, BrainshiftMask::CoarseFine),
+        None
+    );
+}
+
+#[test]
+fn a_result_with_another_mask_gives_the_options_of_that_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = RunOptions::new(dir.path(), "1");
+    assert_eq!(opts.brainshift_mask, BrainshiftMask::Coarse);
+    let again = options_for_result(&opts, "ok:brainshift:none:1.0").unwrap();
+    assert_eq!(again.brainshift_mask, BrainshiftMask::None);
+    assert!(options_for_result(&opts, "ok:brainshift:coarse:1.0").is_none());
+    assert!(options_for_result(&opts, "skipped:brainshift").is_none());
+}

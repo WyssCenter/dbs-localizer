@@ -1,8 +1,8 @@
 # Checking registrations
 
 A wrong registration makes everything after it wrong, so the software asks you to look at each
-one. With *Review registrations* set to its default, the run pauses after *Coregister* and after
-*Normalize* and opens the *Registration review* tab (in the guided run, the review appears inside
+one. With *Review registrations* set to its default, the run pauses after *Coregister*, after
+*Normalize* and after the *Brain-shift correction* (when it is ticked) and opens the *Registration review* tab (in the guided run, the review appears inside
 the guide).
 
 Each image shows the moving scan over the fixed one, for example the post-op CT over the pre-op
@@ -16,6 +16,10 @@ MRI, or the patient's MRI over the template. Check that edges, ventricles and th
 - Arrow keys move between images, `Page Up` / `Page Down` between slices; `1`, `2`, `3` show one
   plane, `0` all three; `R` resets the zoom. *Window / level* offers presets for soft tissue and
   bone.
+
+The brain-shift review adds the computed shift, the mask and *Compute again with this mask*
+([Brain-shift correction](steps.md#brain-shift-correction)); there, rejecting means that the
+correction is not applied.
 
 You can review a finished registration later with *Review registration* on its card. The cards
 show *Reviewed ✔*, *Rejected* or *Not reviewed*. Later steps warn when they use a registration
