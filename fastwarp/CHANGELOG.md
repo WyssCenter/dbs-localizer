@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- New: for Rust callers, `fastwarp_gpu::GpuLandmarkEval` evaluates a landmark field on a grid on the
+  GPU. The tests require it to stay within 1e-5 mm of `LandmarkField::evaluate_grid`; it stayed
+  within 2.2e-6 mm, also for fields whose terms cancel to one part in 49 000. It works in double-single arithmetic
+  from tables of the Gaussian per axis; grids with sheared axes are evaluated on the CPU. On one
+  Intel Arc 140V, 500 landmarks of 15 mm fill a 2 mm template grid in 0.016 s (CPU 0.031 s) and an
+  oblique 512 × 512 plane in 0.021 s (CPU 0.055 s); with radii up to 50 mm the grid takes 0.048 to
+  0.059 s and the plane 0.037 to 0.049 s.
+
+- Fixed: the test `linear_moving_masks_and_histogram_matching_agree_with_ants` failed on some CI
+  runners. antsRegistration with two threads did not repeat itself (ten runs of one case gave
+  affines up to 0.5 mm apart); it now runs with one thread and gave the same result ten times.
+  FastWarp gave the same result in 20 runs on one GPU, but its 32-bit arithmetic rounds a little
+  differently on each GPU and driver, and the full rigid and affine runs of this test amplify that
+  to up to 0.30 of the start offset (Vulkan, DX12 and WARP on one machine). The test now compares
+  the effect of the masks and of histogram matching after five iterations, where all of them
+  agreed with ANTs to 0.03% of that effect, and keeps a looser check on the full runs.
+
+- New: for Rust callers, `fastwarp_reg::dense_field`. `invert_field` inverts a displacement field
+  until the largest residual is below a tolerance in millimetres (default 0.01 mm, at most 200
+  iterations), then gives the voxels still above it one Newton step, and reports the mean and
+  largest residual, the voxels left above 0.1 mm and a residual map; `jacobian_determinant` and
+  `jacobian_stats` measure `det(I + ∇u)` on the CPU, optionally inside a mask, with the folded and
+  strongly compressed voxels and their volumes. `TransformChain::prepend` and
+  `fastwarp_reg::transform::write_transform_file` (by file extension) are new.
+  `field_ops::invert_displacement_field` keeps its behaviour.
+
+- Changed: for Rust callers, `compose_field` moved from `fastwarp_cli::post` to
+  `fastwarp_reg::dense_field`. The command line and `fastwarp.compose_field` are unchanged.
+
+- New: for Rust callers, `fastwarp_reg::landmark` fits displacement fields to landmark pairs as
+  WarpDrive does for manual refinement of a normalization: Gaussian radial basis functions with a
+  radius per landmark and the analytic regulariser of Shusharina and Sharp (2012), fitted in
+  `f64` by Cholesky or by a pseudo-inverse with WarpDrive's singular-value cutoff, with a report of
+  the solver path, rank, dropped singular values and condition number. `LandmarkField` evaluates
+  the field at points or on a grid, with WarpDrive's cutoff at four radii and in parallel;
+  `interaction_grid` gives the grid WarpDrive edits. In a local measurement on one 8-thread
+  laptop CPU, 500 landmarks fit and fill a 2 mm template grid in 0.07 to 0.24 s. No Python or command-line interface yet.
+
 - New: moving-image masks in the rigid and affine stages. A rigid or affine stage that gets a
   moving mask counts a sample only when its transform maps the sample inside the mask, as
   `antsRegistration --masks [fixed,moving]` does. `fastwarp ants-registration -x [fixed,moving]` and

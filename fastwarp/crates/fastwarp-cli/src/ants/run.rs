@@ -295,9 +295,12 @@ fn fields_on(chain: &TransformChain, grid: &fastwarp_reg::Grid) -> Result<Transf
                 if f.grid().approx_eq(grid, 1e-9) {
                     return Ok(t.clone());
                 }
-                post::compose_field(&TransformChain::from_queue(vec![t.clone()]), grid)
-                    .map(TransformElem::DisplacementField)
-                    .map_err(engine::reg_err)
+                fastwarp_reg::dense_field::compose_field(
+                    &TransformChain::from_queue(vec![t.clone()]),
+                    grid,
+                )
+                .map(TransformElem::DisplacementField)
+                .map_err(engine::reg_err)
             }
         })
         .collect::<Result<Vec<_>, _>>()
@@ -582,7 +585,7 @@ fn run_apply(plan: &ApplyPlan, images: &mut Images) -> Result<(), CliError> {
     };
     let compose = |grid: &fastwarp_reg::Grid| -> Result<DisplacementField, CliError> {
         Ok(engine::guarded(|| {
-            post::compose_field(&chain, grid).map_err(engine::reg_err)
+            fastwarp_reg::dense_field::compose_field(&chain, grid).map_err(engine::reg_err)
         })?)
     };
     let write_err = |e: &dyn std::fmt::Display| {

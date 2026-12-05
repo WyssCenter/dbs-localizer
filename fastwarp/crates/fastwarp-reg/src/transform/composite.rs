@@ -75,6 +75,11 @@ impl TransformChain {
         self.queue.push(elem);
     }
 
+    /// Adds a transform to the front of the queue; it becomes the last one applied.
+    pub fn prepend(&mut self, elem: TransformElem) {
+        self.queue.insert(0, elem);
+    }
+
     /// Appends all of `other`'s queue after this chain's queue, as ANTs does for a composite
     /// file given after other transforms.
     pub fn extend(&mut self, other: TransformChain) {
@@ -146,6 +151,10 @@ mod tests {
         d.push(scale2());
         d.push(shift([1.0, 0.0, 0.0]));
         assert_eq!(d.apply([1.0, 1.0, 1.0]), [4.0, 2.0, 2.0]);
+        let mut e = TransformChain::new();
+        e.push(scale2());
+        e.prepend(shift([1.0, 0.0, 0.0]));
+        assert_eq!(e, c);
         assert_eq!(
             TransformChain::new().apply([5.0, 6.0, 7.0]),
             [5.0, 6.0, 7.0]

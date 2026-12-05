@@ -16,7 +16,10 @@ pub mod itk_txt;
 pub mod param;
 
 pub use affine::AffineTransform;
-pub use ants_io::{read_composite_pair, read_transform_file, write_composite_pair, CompositePair};
+pub use ants_io::{
+    read_composite_pair, read_transform_file, write_composite_pair, write_transform_file,
+    CompositePair,
+};
 pub use composite::{TransformChain, TransformElem};
 pub use field::DisplacementField;
 pub use param::{JacobianCtx, LinearMovingTransform, ParametricTransform, PreparedMoving};

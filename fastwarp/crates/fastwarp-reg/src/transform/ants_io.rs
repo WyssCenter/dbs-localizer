@@ -4,15 +4,16 @@
 //! ANTs-style transform sets: dispatch by file type and the `Composite.h5` /
 //! `InverseComposite.h5` pair.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::{unsupported, RegError, Result};
 use crate::transform::affine::AffineTransform;
 use crate::transform::composite::{TransformChain, TransformElem};
 use crate::transform::field::DisplacementField;
-use crate::transform::field_nifti::{parse_field_nifti, read_field_nifti};
+use crate::transform::field_nifti::{parse_field_nifti, read_field_nifti, write_field_nifti};
 use crate::transform::itk_h5::{parse_h5, read_h5_file, write_h5_file};
-use crate::transform::itk_mat::{parse_mat, read_mat_file};
+use crate::transform::itk_mat::{format_mat, parse_mat, read_mat_file};
 use crate::transform::itk_txt::{parse_text, read_text_file};
 
 /// Suffix of the forward composite, appended to an output prefix.
@@ -57,6 +58,47 @@ pub fn read_transform_file(path: &Path) -> Result<TransformChain> {
         Err(unsupported(
             "transform file",
             format!("file extension of {}", path.display()),
+        ))
+    }
+}
+
+/// Writes a chain to one transform file, choosing the writer from the extension: `.h5` /
+/// `.hdf5` / `.hdf` composite (any chain that is not empty), `.mat` (affine transforms only),
+/// `.nii` / `.nii.gz` (a chain of exactly one displacement field). ITK text files are not
+/// written.
+pub fn write_transform_file(path: &Path, chain: &TransformChain) -> Result<()> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.ends_with(".h5") || name.ends_with(".hdf5") || name.ends_with(".hdf") {
+        write_h5_file(path, chain)
+    } else if name.ends_with(".mat") {
+        if chain.is_empty() {
+            return Err(unsupported(
+                "transform file",
+                "an empty chain in a .mat file",
+            ));
+        }
+        let bytes = format_mat(chain.queue())?;
+        crate::fs_write::write_complete(path, |out| {
+            out.write_all(&bytes).map_err(|source| RegError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+        })
+    } else if name.ends_with(".nii") || name.ends_with(".nii.gz") {
+        match chain.queue() {
+            [TransformElem::DisplacementField(f)] => write_field_nifti(path, f),
+            _ => Err(unsupported(
+                "transform file",
+                "a NIfTI transform file holds exactly one displacement field",
+            )),
+        }
+    } else {
+        Err(unsupported(
+            "transform file",
+            format!("writing the file extension of {}", path.display()),
         ))
     }
 }

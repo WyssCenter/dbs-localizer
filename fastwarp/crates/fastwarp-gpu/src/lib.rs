@@ -14,6 +14,7 @@ pub mod gates;
 pub mod gpu_n4;
 pub mod jlf;
 pub mod kernels;
+pub mod landmark;
 pub mod n4_kernels;
 mod oneshot;
 pub mod parity;
@@ -35,6 +36,7 @@ pub use caps::{CapCheck, GpuCaps, Verdict};
 pub use device::{AdapterRecord, BackendChoice, BackendSelect, GpuContext};
 pub use error::{GpuError, GpuResult};
 pub use gpu_n4::{GpuN4, N4SelfTestRecord};
+pub use landmark::GpuLandmarkEval;
 pub use pool::BufferPool;
 pub use profiler::{Timing, TimingMethod};
 pub use wgpu_backend::{

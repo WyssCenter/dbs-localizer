@@ -22,13 +22,13 @@
 // Portions derived from ITK `itkWindowedSincInterpolateImageFunction.hxx` (`VRadius = 3`, the
 // `LanczosWindowFunction`, the weight table indexed from offset `1 - VRadius` and the exact-grid
 // special case) as `antsApplyTransforms -n LanczosWindowedSinc` runs it, taps outside the image
-// reading zero (measured against ANTsPy's antsApplyTransforms), and from `antsApplyTransforms --compose` (the displacement
-// `T(x) - x` sampled at every reference voxel). See `docs/THIRD_PARTY_PORTS.md`.
+// reading zero (measured against ANTsPy's antsApplyTransforms). See `docs/THIRD_PARTY_PORTS.md`.
 
 //! What a caller does with the transforms after the registration, in parallel Rust instead of
-//! single-threaded ITK: the composite as a dense displacement field on a reference grid
-//! (`antsApplyTransforms --compose`), and an image resampled through it with the linear, nearest
-//! or Lanczos windowed-sinc interpolator (`antsApplyTransforms -n ...`).
+//! single-threaded ITK: the composed displacement field written as `antsApplyTransforms --compose`
+//! writes it (the field itself comes from [`fastwarp_reg::dense_field::compose_field`]), and an
+//! image resampled through the transforms with the linear, nearest or Lanczos windowed-sinc
+//! interpolator (`antsApplyTransforms -n ...`).
 
 use std::f64::consts::PI;
 use std::path::Path;
@@ -60,21 +60,6 @@ impl Interp {
             _ => None,
         }
     }
-}
-
-/// `T(x) - x` at every voxel centre `x` of `reference` (LPS mm), as `antsApplyTransforms
-/// --compose` writes it.
-pub fn compose_field(chain: &TransformChain, reference: &Grid) -> Result<DisplacementField> {
-    let mut data = vec![0f32; reference.num_voxels() * 3];
-    data.par_chunks_mut(3).enumerate().for_each(|(idx, out)| {
-        let [i, j, k] = reference.ijk(idx);
-        let x = reference.index_to_point([i as f64, j as f64, k as f64]);
-        let p = chain.apply(x);
-        for a in 0..3 {
-            out[a] = (p[a] - x[a]) as f32;
-        }
-    });
-    DisplacementField::new(*reference, data)
 }
 
 /// [`fastwarp_reg::transform::field_nifti::write_field_nifti`] without its serial copy of the
@@ -416,25 +401,5 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn composed_field_is_the_point_map_minus_the_point() {
-        let g = grid(5);
-        let mut chain = TransformChain::new();
-        chain.push(TransformElem::Affine(AffineTransform::from_offset(
-            [[1.1, 0.1, 0.0], [0.0, 0.9, 0.0], [0.0, 0.0, 1.0]],
-            [1.0, -2.0, 0.5],
-        )));
-        let f = compose_field(&chain, &g).unwrap();
-        for idx in 0..g.num_voxels() {
-            let [i, j, k] = g.ijk(idx);
-            let x = g.index_to_point([i as f64, j as f64, k as f64]);
-            let p = chain.apply(x);
-            let u = f.get(i, j, k).unwrap();
-            for a in 0..3 {
-                assert!((u[a] - (p[a] - x[a])).abs() < 1e-5);
-            }
-        }
     }
 }
