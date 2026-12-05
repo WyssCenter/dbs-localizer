@@ -267,6 +267,7 @@ pub fn default_lock_input_paths(sub: &Subject) -> BTreeMap<String, Vec<PathBuf>>
     crate::bids::sort_paths(&mut coregistered);
     shift.extend(coregistered);
     shift.extend(sub.norm.transform_inverse.clone());
+    shift.extend(sub.norm.transform_forward.clone());
     if !shift.is_empty() {
         d.insert("brainshift".to_owned(), dedupe(shift));
     }

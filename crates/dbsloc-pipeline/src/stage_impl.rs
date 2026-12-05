@@ -4021,11 +4021,7 @@ fn reconstruct_template(
             Some(mr) => vec![crate::brainshift::traced_norm_image(sub, mr, &mut |l| {
                 log(tx, l)
             })],
-            None => sub
-                .norm_postop_images()
-                .into_iter()
-                .map(|p| crate::brainshift::traced_norm_image(sub, p, &mut |l| log(tx, l)))
-                .collect(),
+            None => sub.norm_postop_images(),
         }
     } else {
         Vec::new()

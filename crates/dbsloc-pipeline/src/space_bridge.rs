@@ -116,6 +116,18 @@ pub fn bridge_prefix(dir: &Path) -> PathBuf {
     dir.join(format!("from-{REFERENCE_SPACE}_"))
 }
 
+pub fn cached_composite(target_t1: &Path) -> Option<PathBuf> {
+    let target_space = infer_space(target_t1);
+    if target_space == REFERENCE_SPACE {
+        return None;
+    }
+    let data_root = user_data_dir()?;
+    let sha = sha_of(target_t1).ok()?;
+    let dir = bridges_root(&data_root).join(bridge_dir_name(&target_space, &sha));
+    let path = suffixed(&bridge_prefix(&dir), "Composite.h5");
+    path.is_file().then_some(path)
+}
+
 fn iso_utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;

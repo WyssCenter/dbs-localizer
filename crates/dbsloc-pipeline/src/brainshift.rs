@@ -407,6 +407,21 @@ fn identity_chain() -> TransformChain {
     )])
 }
 
+/// A post-op image resampled through the correction (`specs/18` §5): anchor grid, or template
+/// grid through the forward normalization composite, which acts first.
+fn corrected_image(
+    src: &Volume<f64>,
+    target: &Grid,
+    stored: &AffineTransform,
+    forward: Option<&TransformChain>,
+) -> Result<Volume<f64>, String> {
+    let mut queue = vec![TransformElem::Affine(*stored)];
+    if let Some(f) = forward {
+        queue.extend(f.queue().iter().cloned());
+    }
+    resample_linear(src, target, &TransformChain::from_queue(queue))
+}
+
 fn resample_linear(
     vol: &Volume<f64>,
     target: &Grid,
@@ -607,9 +622,18 @@ pub fn active(sub: &Subject) -> Result<Option<Correction>, String> {
 pub fn unapproved_note(sub: &Subject, correction: &Correction) -> Option<String> {
     let log = derivatives::brainshift_method_log(sub);
     (!crate::checkreg::method_log_allows_continue(&log)).then(|| {
+        let ours = std::fs::read_to_string(&log)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .is_some_and(|v| v.get("reg_backend").is_some());
         format!(
-            "dbsloc: note: brainshift: the correction in {} is applied although its method log does not record an approval (Lead-DBS automatic mode)",
-            correction.path.display()
+            "dbsloc: note: brainshift: the correction in {} is applied although its method log does not record an approval ({})",
+            correction.path.display(),
+            if ours {
+                "computed with the registration review off"
+            } else {
+                "Lead-DBS automatic mode"
+            }
         )
     })
 }
@@ -710,16 +734,20 @@ fn mask_files(
     }
 }
 
-pub fn lock_mask_inputs(opts: &RunOptions) -> Vec<PathBuf> {
+pub fn lock_extra_inputs(opts: &RunOptions) -> Vec<PathBuf> {
     let Some(template) = opts.normalization_template.as_deref() else {
         return Vec::new();
     };
     let space = crate::template_catalog::infer_space(template);
     let masks = subcortical_mask::resolve_installed(opts.leaddbs_atlases_dir.as_deref(), &space);
-    mask_files(&masks, opts.brainshift_mask)
+    let mut out: Vec<PathBuf> = mask_files(&masks, opts.brainshift_mask)
         .into_iter()
         .map(|(_, p)| p)
-        .collect()
+        .collect();
+    if space != MASK_SPACE {
+        out.extend(crate::space_bridge::cached_composite(template));
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1135,7 +1163,11 @@ fn register_ants(
     cancel: Option<&AtomicBool>,
     tx: Option<&mpsc::Sender<RunEvent>>,
 ) -> PipelineResult<Registered> {
-    let work = derivatives::brainshift_root(sub).join("work");
+    let work = derivatives::brainshift_root(sub).join(format!(
+        "{}work-{}",
+        crate::outputs::PARTIAL_PREFIX,
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
     let run = || -> PipelineResult<Registered> {
@@ -1259,6 +1291,17 @@ impl Default for Config {
             voxel_mm: BOX_VOXEL_MM,
         }
     }
+}
+
+/// The note of a run with the stage off while a switch of an earlier run stays active (`specs/18` §6).
+pub fn off_but_active_note(sub: &Subject) -> Option<String> {
+    let switch = derivatives::brainshift_transform(sub, "scrf");
+    switch.is_file().then(|| {
+        format!(
+            "dbsloc: note: brainshift: the step is off, but the correction {} of an earlier run stays active and reconstruct applies it; reject it in the brainshift review or delete the file to stop using it",
+            switch.display()
+        )
+    })
 }
 
 pub fn off_outcome() -> StageOutcome {
@@ -1552,14 +1595,8 @@ fn write_outputs(
                 "brainshift",
             )?;
             let target_grid = grid_of(&c.grid_of)?;
-            let mut queue = vec![TransformElem::Affine(*stored)];
-            if c.template {
-                if let Some(f) = &forward {
-                    queue.extend(f.queue().iter().cloned());
-                }
-            }
-            let out = resample_linear(&src, &target_grid, &TransformChain::from_queue(queue))
-                .map_err(fail)?;
+            let through = if c.template { forward.as_ref() } else { None };
+            let out = corrected_image(&src, &target_grid, stored, through).map_err(fail)?;
             save_f32(&out, &staged.tmp(&c.target))?;
         }
         Ok(())
@@ -1703,8 +1740,21 @@ pub fn subject_mask(sub: &Subject) -> Option<String> {
 pub fn sync_scrf_block(sub: &Subject, reco: &mut Value, log: &mut dyn FnMut(String)) {
     match active(sub) {
         Ok(c) => {
+            let changed = reconstruction_state_change(sub, reco);
+            let recorded = reco.pointer("/meta/brainshift").cloned();
             let mask = subject_mask(sub);
             set_scrf_block(reco, c.as_ref(), mask.as_deref());
+            if let Some(why) = changed {
+                if let Some(meta) = reco.get_mut("meta").and_then(Value::as_object_mut) {
+                    match recorded {
+                        Some(old) => meta.insert("brainshift".into(), old),
+                        None => meta.remove("brainshift"),
+                    };
+                }
+                log(format!(
+                    "dbsloc: warning: {why}; the template block is not rebuilt here; run reconstruct again"
+                ));
+            }
         }
         Err(e) => log(format!("dbsloc: warning: {e}; the scrf block is left out")),
     }

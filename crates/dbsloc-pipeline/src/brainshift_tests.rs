@@ -558,11 +558,18 @@ fn the_active_correction_comes_from_the_switch_file() {
         .contains("Lead-DBS automatic mode"));
     let log = derivatives::brainshift_method_log(&sub);
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, r#"{"approval": 0, "reg_backend": "wgpu"}"#).unwrap();
+    assert!(unapproved_note(&sub, &c)
+        .unwrap()
+        .contains("computed with the registration review off"));
     std::fs::write(&log, r#"{"approval": 1, "mask": "coarse_fine"}"#).unwrap();
     assert!(unapproved_note(&sub, &c).is_none());
     assert_eq!(subject_mask(&sub).as_deref(), Some("coarse_fine"));
 
-    let mut reco = json!({"native": {"1": side([1.0; 3], [1.0, 1.0, 5.0])}, "meta": {}});
+    let mut reco = json!({
+        "native": {"1": side([1.0; 3], [1.0, 1.0, 5.0])},
+        "meta": {"brainshift": {"active": true, "transform_sha256": c.sha256.clone()}}
+    });
     sync_scrf_block(&sub, &mut reco, &mut |_| {});
     assert_eq!(reco["scrf"]["1"]["markers"]["head"], json!([1.5, 1.0, 1.0]));
     assert!(stale_state_warning(&sub, &reco, "vat").is_none());
@@ -644,4 +651,198 @@ fn the_stage_is_off_by_default_and_skips_without_a_post_op_image() {
     let opts = RunOptions::new(dir.path(), "1");
     assert!(!opts.brainshift);
     assert!(resolve_inputs(&sub, &opts).unwrap().is_none());
+}
+
+fn peak_lps(v: &Volume<f64>) -> [f64; 3] {
+    let (lin, _) =
+        v.data().iter().enumerate().fold(
+            (0, f64::MIN),
+            |b, (i, x)| if *x > b.1 { (i, *x) } else { b },
+        );
+    let [i, j, k] = v.grid().ijk(lin);
+    v.grid().index_to_point([i as f64, j as f64, k as f64])
+}
+
+#[test]
+fn corrected_images_move_the_post_op_content_back_onto_the_anchor_and_template() {
+    let g = grid([30, 30, 30], 1.0, [-15.0; 3]);
+    let postop = blob(&g, [2.0, -3.0, 1.0], 2.0);
+    let stored = AffineTransform::from_translation([2.0, -3.0, 1.0]);
+    let anchor = corrected_image(&postop, &g, &stored, None).unwrap();
+    let p = peak_lps(&anchor);
+    assert!(
+        (0..3).all(|a| close(p[a], [0.0, 0.0, 0.0][a], 0.51)),
+        "{p:?}"
+    );
+    let forward = TransformChain::from_queue(vec![TransformElem::Affine(
+        AffineTransform::from_translation([-4.0, 0.0, 2.0]),
+    )]);
+    let template = corrected_image(&postop, &g, &stored, Some(&forward)).unwrap();
+    let q = peak_lps(&template);
+    assert!(
+        (0..3).all(|a| close(q[a], [4.0, 0.0, -2.0][a], 0.51)),
+        "{q:?}"
+    );
+}
+
+#[test]
+fn the_box_and_masks_follow_an_inverse_composite_read_from_disk() {
+    use fastwarp_reg::transform::{write_composite_pair, CompositePair};
+    let dir = tempfile::tempdir().unwrap();
+    let to_template = AffineTransform::from_translation([0.0, 0.0, 10.0]);
+    let pair = CompositePair {
+        forward: TransformChain::from_queue(vec![TransformElem::Affine(
+            to_template.inverse().unwrap(),
+        )]),
+        inverse: TransformChain::from_queue(vec![TransformElem::Affine(to_template)]),
+    };
+    let prefix = dir.path().join("sub-1_");
+    write_composite_pair(&prefix, &pair).unwrap();
+    let inverse = std::sync::Arc::new(
+        read_chain(&crate::stage_impl::suffixed(&prefix, "InverseComposite.h5")).unwrap(),
+    );
+    let to_box = to_space(&inverse, None);
+    let anchor = grid([61, 61, 61], 2.0, [-60.0, -60.0, -60.0]);
+    let b = box_from_anchor(&anchor, to_box.as_ref(), BOX_VOXEL_MM).unwrap();
+    assert_eq!(b.origin_ras[2], -36.0);
+
+    let mg = grid([21, 21, 21], 1.0, [-10.0, -10.0, 0.0]);
+    let mut data = vec![0.0; mg.num_voxels()];
+    data[mg.linear_index(10, 10, 10)] = 1.0;
+    let mask = MaskVolume::new(mg, data).unwrap();
+    let target = grid([21, 21, 21], 1.0, [-10.0, -10.0, -10.0]);
+    let sampled = sample_mask(&mask, &target, to_box.as_ref());
+    assert_eq!(sampled.iter().sum::<f64>(), 1.0);
+    assert_eq!(sampled[target.linear_index(10, 10, 10)], 1.0);
+}
+
+#[test]
+fn the_masked_stages_ignore_a_distractor_outside_the_mask() {
+    let g = grid([36, 36, 36], 1.5, [-27.0; 3]);
+    let gauss = |p: Vec3, c: [f64; 3], s: f64| {
+        let d2: f64 = (0..3).map(|a| (p[a] - c[a]).powi(2)).sum();
+        (-d2 / (2.0 * s * s)).exp()
+    };
+    let centre = [-10.0, 0.0, 0.0];
+    let cluster = [
+        ([0.0, 0.0, 0.0], 1.0),
+        ([4.0, 0.0, 0.0], 0.6),
+        ([0.0, 4.0, 0.0], 0.8),
+        ([0.0, 0.0, 4.0], 0.4),
+        ([-3.0, -3.0, 0.0], 0.7),
+        ([0.0, -3.0, -3.0], 0.5),
+    ];
+    let distractors = [
+        [12.0, 0.0, 0.0],
+        [5.0, 16.0, 0.0],
+        [5.0, -16.0, 0.0],
+        [5.0, 0.0, 16.0],
+        [5.0, 0.0, -16.0],
+    ];
+    let shift = [3.0, -2.0, 1.0];
+    let scene = |t: [f64; 3]| {
+        let data = (0..g.num_voxels())
+            .map(|lin| {
+                let p = g.index_to_point(g.ijk(lin).map(|v| v as f64));
+                let inside: f64 = cluster
+                    .iter()
+                    .map(|(o, w)| {
+                        let c = [0, 1, 2].map(|a| centre[a] + o[a] + t[a]);
+                        w * gauss(p, c, 2.0)
+                    })
+                    .sum();
+                let outside: f64 = distractors.iter().map(|c| gauss(p, *c, 3.0)).sum();
+                100.0 * (inside + outside)
+            })
+            .collect();
+        Volume::from_vec(g, data).unwrap()
+    };
+    let mask: Vec<f64> = (0..g.num_voxels())
+        .map(|lin| {
+            let p = g.index_to_point(g.ijk(lin).map(|v| v as f64));
+            let d2: f64 = (0..3).map(|a| (p[a] - centre[a]).powi(2)).sum();
+            if d2 <= 100.0 {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let prepared = Prepared {
+        box_grid: BoxGrid {
+            size: g.size(),
+            voxel_mm: 1.5,
+            origin_ras: [27.0, 27.0, -27.0],
+        },
+        grid: g,
+        fixed: scene([0.0; 3]),
+        moving: scene(shift),
+        masks: vec![("coarse", mask)],
+        mask_source: None,
+        mask_paths: Vec::new(),
+    };
+    let r = register_native(
+        &crate::reg_backend::CpuReferenceEngine,
+        &prepared,
+        &Schedule::for_box(g.size()),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    for (o, _) in cluster {
+        let c = [0, 1, 2].map(|a| centre[a] + o[a]);
+        let q = r.total.apply(c);
+        assert!(
+            (0..3).all(|a| close(q[a], c[a] + shift[a], 0.75)),
+            "{c:?} -> {q:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reader_refresh_keeps_the_recorded_state_when_the_switch_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = subject(dir.path());
+    let path = derivatives::brainshift_transform(&sub, "scrf");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        matrix_mat_bytes(&translation([1.0, 0.0, 0.0]).matrix).unwrap(),
+    )
+    .unwrap();
+    let mut reco = json!({
+        "native": {"1": side([1.0; 3], [1.0, 1.0, 5.0])},
+        "meta": {"brainshift": {"active": false}}
+    });
+    let mut lines = Vec::new();
+    sync_scrf_block(&sub, &mut reco, &mut |l| lines.push(l));
+    assert_eq!(reco["scrf"]["1"]["markers"]["head"], json!([2.0, 1.0, 1.0]));
+    assert_eq!(reco["meta"]["brainshift"], json!({"active": false}));
+    assert!(lines[0].contains("run reconstruct again"), "{lines:?}");
+    assert!(reconstruction_state_change(&sub, &reco).is_some());
+
+    let sha = active(&sub).unwrap().unwrap().sha256;
+    let mut same = json!({
+        "native": {"1": side([1.0; 3], [1.0, 1.0, 5.0])},
+        "meta": {"brainshift": {"active": true, "transform_sha256": sha}}
+    });
+    let mut quiet = Vec::new();
+    sync_scrf_block(&sub, &mut same, &mut |l| quiet.push(l));
+    assert!(quiet.is_empty(), "{quiet:?}");
+    assert_eq!(same["meta"]["brainshift"]["transform_sha256"], json!(sha));
+    assert!(same.get("scrf").is_some());
+}
+
+#[test]
+fn the_off_note_names_a_switch_left_from_an_earlier_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = subject(dir.path());
+    assert!(off_but_active_note(&sub).is_none());
+    let path = derivatives::brainshift_transform(&sub, "scrf");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"M").unwrap();
+    assert!(off_but_active_note(&sub)
+        .unwrap()
+        .contains(&path.display().to_string()));
 }

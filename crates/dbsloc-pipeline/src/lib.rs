@@ -222,7 +222,7 @@ pub fn plan_run(opts: &RunOptions) -> Result<RunPlan, BidsError> {
 fn lock_inputs(sub: &Subject, opts: &RunOptions) -> BTreeMap<String, Vec<PathBuf>> {
     let mut d = default_lock_input_paths(sub);
     if let Some(shift) = d.get_mut("brainshift") {
-        shift.extend(brainshift::lock_mask_inputs(opts));
+        shift.extend(brainshift::lock_extra_inputs(opts));
     }
     if let (Some(mask), Some(norm)) = (
         stage_impl::scrf_lock_input(sub, opts),
@@ -529,7 +529,10 @@ fn run_pipeline_with_runner<F: FnMut(&RunEvent)>(
         });
         let mut attempt: Option<Attempt> = None;
         let outcome = match &plan {
-            Ok(_) if stage == Stage::Brainshift && !opts.brainshift && !opts.plan_only => {
+            Ok(p) if stage == Stage::Brainshift && !opts.brainshift && !opts.plan_only => {
+                if let Some(line) = brainshift::off_but_active_note(&p.subject) {
+                    sink(&RunEvent::LogLine { line });
+                }
                 Ok(brainshift::off_outcome())
             }
             Ok(p) => {

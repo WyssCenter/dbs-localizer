@@ -139,7 +139,7 @@ def test_brainshift_correction_on_the_synthetic_head(tmp_path: Path) -> None:
     assert next(sub.glob("coregistration/anat/*_rec-brainshift_desc-preproc_CT.nii.gz"))
     assert next(sub.glob(f"normalization/anat/*_space-{_SPACE}_rec-brainshift_desc-preproc_CT.nii.gz"))
     assert not list(anat.glob(".partial-*"))
-    assert not (bs / "work").exists()
+    assert not list(bs.glob(".partial-work-*"))
 
     rec = json.loads(
         (bs / "log" / "sub-01_desc-brainshiftmethod.json").read_text(encoding="utf-8")

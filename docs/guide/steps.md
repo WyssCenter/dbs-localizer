@@ -116,7 +116,10 @@ switches it on, and rejecting removes that file. With `--no-checkreg` it is used
 unreviewed. While it is on, the reconstruction keeps the uncorrected positions in `native`, adds
 the corrected ones as `scrf` and maps the template positions from the corrected ones; corrected
 post-op scans are written as `…_rec-brainshift_…` in `coregistration/anat/` and
-`normalization/anat/`. A correction of more than 5 mm logs a warning. Selecting this step in the
+`normalization/anat/`. A correction of more than 5 mm logs a warning. Turning the step off again
+does not switch off a correction that is already in use: the `…_desc-scrf.mat` of the earlier run
+still applies, and a run with the step off says so in a note; reject the correction in the review
+or delete that file to stop using it. Selecting this step in the
 application and its review window come in a later version.
 Specification: [`specs/18_brainshift.md`](../../specs/18_brainshift.md).
 
