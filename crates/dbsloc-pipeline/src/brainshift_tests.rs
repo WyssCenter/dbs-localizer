@@ -667,7 +667,11 @@ fn peak_lps(v: &Volume<f64>) -> [f64; 3] {
 fn corrected_images_move_the_post_op_content_back_onto_the_anchor_and_template() {
     let g = grid([30, 30, 30], 1.0, [-15.0; 3]);
     let postop = blob(&g, [2.0, -3.0, 1.0], 2.0);
-    let stored = AffineTransform::from_translation([2.0, -3.0, 1.0]);
+    let stored = AffineTransform::new(
+        [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+        [2.0, -3.0, 1.0],
+        [0.0; 3],
+    );
     let anchor = corrected_image(&postop, &g, &stored, None).unwrap();
     let p = peak_lps(&anchor);
     assert!(

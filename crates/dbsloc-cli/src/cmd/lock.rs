@@ -96,6 +96,16 @@ fn approve(a: &ApproveArgs) -> CmdResult {
             }
             dbsloc_pipeline::checkreg::apply_approval(&log, "brainshift", None, true)
                 .map_err(|e| Fail::new(1, format!("dbsloc: error: {}: {e}", log.display())))?;
+            let switch = dbsloc_pipeline::derivatives::brainshift_transform(&sub, "scrf");
+            if !switch.is_file() {
+                return Err(Fail::new(
+                    1,
+                    format!(
+                        "dbsloc: error: brainshift: the approval was recorded but {} was not written; run brainshift again",
+                        switch.display()
+                    ),
+                ));
+            }
         }
     }
     write_approval(&p, true, a.method.as_deref(), &a.input, None)

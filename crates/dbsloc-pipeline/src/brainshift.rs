@@ -745,7 +745,7 @@ pub fn lock_extra_inputs(opts: &RunOptions) -> Vec<PathBuf> {
         .map(|(_, p)| p)
         .collect();
     if space != MASK_SPACE {
-        out.extend(crate::space_bridge::cached_composite(template));
+        out.push(template.to_path_buf());
     }
     out
 }

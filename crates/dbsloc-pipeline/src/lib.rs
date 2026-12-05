@@ -2295,6 +2295,45 @@ mod driver_tests {
     }
 
     #[test]
+    fn an_approved_brainshift_with_fingerprints_is_not_stale_on_the_next_run() {
+        let root = scratch("bs_fingerprint");
+        let tpl = root.join("tpl").join("t1.nii.gz");
+        std::fs::create_dir_all(tpl.parent().unwrap()).unwrap();
+        std::fs::write(&tpl, b"x").unwrap();
+        let opts = RunOptions {
+            stages: vec![Stage::Brainshift],
+            plan_only: true,
+            fingerprint_locks: true,
+            brainshift: true,
+            normalization_template: Some(tpl.clone()),
+            ..RunOptions::new(&root, "1")
+        };
+        let inputs = |o: &RunOptions| -> Vec<PathBuf> {
+            plan_run(o).unwrap().to_json(o)["lock_input_paths"]["brainshift"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| PathBuf::from(v.as_str().unwrap()))
+                .collect()
+        };
+        let first = inputs(&opts);
+        assert!(
+            first.iter().any(|p| p.ends_with("tpl/t1.nii.gz")),
+            "{first:?}"
+        );
+        let lock = root.join("derivatives/leaddbs/sub-1/locks/brainshift.json");
+        locks::write_approval(&lock, true, None, &first, None).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                outcomes(&run_pipeline_collect(&opts).1)[0].1,
+                "skip:approved"
+            );
+        }
+        assert_eq!(inputs(&opts), first);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn stale_fingerprint_does_not_skip() {
         let root = scratch("stale");
         let anchor = root.join("rawdata/sub-1/ses-preop/anat/sub-1_ses-preop_T1w.nii.gz");
