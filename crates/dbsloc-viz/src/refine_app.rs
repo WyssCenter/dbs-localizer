@@ -12,8 +12,9 @@ use crate::gesture_zoom::{
     adjust_zoom, adjust_zoom_pinch, adjust_zoom_right_drag, wheel_delta_points,
     SliceScrollAccumulator, ZOOM_MAX, ZOOM_MIN,
 };
+use crate::pane_view::{fit_zoom_and_pan, paint_frame_labels, PaneGeo};
 use crate::refine_lead::{
-    add, azimuth_of, azimuth_y, caption, catalogue_spacing_mm, closeup_frame, cross, lead_frame,
+    add, azimuth_of, azimuth_y, catalogue_spacing_mm, closeup_frame, cross, lead_frame,
     live_spacing_mm, norm, pivot_keep_length, project_unit, roll_of, roll_y, sample_frame, scale,
     sub, unit, window_rgba, wrap_deg, LeadView, PlaneFrame, SAMPLE_STEP_MM, SLAB_OFFSETS_MM, V3,
 };
@@ -41,9 +42,6 @@ const CLOSEUP_WIDTH_SHARE: f32 = 0.34;
 const MODEL_DIAGRAM_MIN_EM: f32 = 8.0;
 const MODEL_DIAGRAM_MAX_EM: f32 = 16.0;
 const MODEL_DIAGRAM_SHAFT_MM: f64 = 3.0;
-const TITLE_INSET_EM: f32 = 0.45;
-const TITLE_PAD_EM: f32 = 0.3;
-const TITLE_CORNER_EM: f32 = 0.2;
 const FIT_EXTENT_MM: f64 = 50.0;
 const PAN_DRAG_GAIN: f32 = 1.35;
 const NEAR_SLICE_MM: f64 = 2.0;
@@ -542,66 +540,6 @@ impl ObliqueGeo {
 const KEEP_LENGTH_ALONG: &str = "Keep lead length is on, so a move along the lead does nothing. Turn it off to stretch the lead, or move the whole lead along its axis with Alt + Page Up / Page Down.";
 const KEEP_LENGTH_CLAMPED: &str =
     "Keep lead length: the move was longer than the lead, so the marker stopped at the lead length.";
-
-#[derive(Clone, Copy)]
-struct PaneGeo {
-    img: egui::Rect,
-    pts_per_mm: f32,
-}
-
-impl PaneGeo {
-    fn new(
-        rect: egui::Rect,
-        tex: egui::Vec2,
-        zoom: f32,
-        pan: egui::Vec2,
-        extent: (f64, f64),
-    ) -> Self {
-        let avail = rect.size();
-        let fit = if avail.x < 1.0 || avail.y < 1.0 || tex.x < 1.0 || tex.y < 1.0 {
-            0.0
-        } else {
-            (avail.x / tex.x).min(avail.y / tex.y)
-        };
-        let mut disp = tex * fit * zoom;
-        disp.x = disp.x.max(1.0);
-        disp.y = disp.y.max(1.0);
-        let top_left = rect.min + (avail - disp) * 0.5 + pan;
-        Self {
-            img: egui::Rect::from_min_size(top_left, disp),
-            pts_per_mm: disp.x / extent.0.max(1e-6) as f32,
-        }
-    }
-
-    fn screen_pos(&self, u: f64, v: f64) -> egui::Pos2 {
-        egui::pos2(
-            self.img.min.x + u as f32 * self.img.width(),
-            self.img.max.y - v as f32 * self.img.height(),
-        )
-    }
-
-    fn uv_of(&self, p: egui::Pos2) -> (f64, f64) {
-        (
-            f64::from((p.x - self.img.min.x) / self.img.width().max(1e-6)),
-            f64::from((self.img.max.y - p.y) / self.img.height().max(1e-6)),
-        )
-    }
-}
-
-fn fit_zoom_and_pan(
-    rect: egui::Rect,
-    tex: egui::Vec2,
-    extent: (f64, f64),
-    centre_uv: (f64, f64),
-) -> (f32, egui::Vec2) {
-    let base = PaneGeo::new(rect, tex, 1.0, egui::Vec2::ZERO, extent);
-    let short = rect.width().min(rect.height());
-    let zoom =
-        (short / (FIT_EXTENT_MM as f32 * base.pts_per_mm.max(1e-6))).clamp(ZOOM_MIN, ZOOM_MAX);
-    let geo = PaneGeo::new(rect, tex, zoom, egui::Vec2::ZERO, extent);
-    let c = geo.screen_pos(centre_uv.0, centre_uv.1);
-    (zoom, rect.center() - c)
-}
 
 fn segment_distance(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
     let ab = b - a;
@@ -1834,94 +1772,6 @@ impl RefinePanel {
         );
     }
 
-    fn paint_tag(
-        &self,
-        painter: &egui::Painter,
-        ui: &egui::Ui,
-        pal: &Palette,
-        anchor: egui::Pos2,
-        align: egui::Align2,
-        text: String,
-    ) {
-        let galley =
-            painter.layout_no_wrap(text, egui::TextStyle::Small.resolve(ui.style()), pal.text);
-        let pad = TITLE_PAD_EM * self.em;
-        let size = galley.size() + egui::vec2(2.0 * pad, 2.0 * pad);
-        let rect = align.anchor_size(anchor, size);
-        painter.rect_filled(
-            rect,
-            TITLE_CORNER_EM * self.em,
-            pal.canvas.gamma_multiply(0.75),
-        );
-        painter.galley(rect.min + egui::vec2(pad, pad), galley, pal.text);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_frame_labels(
-        &self,
-        painter: &egui::Painter,
-        ui: &egui::Ui,
-        pal: &Palette,
-        rect: egui::Rect,
-        img: egui::Rect,
-        title: String,
-        right: V3,
-        up: Option<V3>,
-    ) {
-        let inset = TITLE_INSET_EM * self.em;
-        self.paint_tag(
-            painter,
-            ui,
-            pal,
-            rect.min + egui::vec2(inset, inset),
-            egui::Align2::LEFT_TOP,
-            title,
-        );
-        let line = ui.text_style_height(&egui::TextStyle::Small) + 2.0 * TITLE_PAD_EM * self.em;
-        let pane_top = rect.min.y + 2.0 * inset + line;
-        let inner = img.intersect(rect);
-        let rect = if inner.width() > 4.0 * line && inner.height() > 4.0 * line {
-            inner
-        } else {
-            rect
-        };
-        let top = (rect.min.y + inset).max(pane_top);
-        let mid = rect.center();
-        let up = up.unwrap_or([0.0; 3]);
-        let tags = [
-            (
-                egui::pos2(rect.min.x + inset, mid.y),
-                egui::Align2::LEFT_CENTER,
-                caption(scale(right, -1.0)),
-            ),
-            (
-                egui::pos2(rect.max.x - inset, mid.y),
-                egui::Align2::RIGHT_CENTER,
-                caption(right),
-            ),
-            (
-                egui::pos2(mid.x, top),
-                egui::Align2::CENTER_TOP,
-                caption(up),
-            ),
-            (
-                egui::pos2(mid.x, rect.max.y - inset),
-                egui::Align2::CENTER_BOTTOM,
-                caption(scale(up, -1.0)),
-            ),
-        ];
-        for (pos, align, text) in tags {
-            if norm(up) > 0.0
-                || matches!(
-                    align,
-                    egui::Align2::LEFT_CENTER | egui::Align2::RIGHT_CENTER
-                )
-            {
-                self.paint_tag(painter, ui, pal, pos, align, text.to_owned());
-            }
-        }
-    }
-
     fn pane(&mut self, ui: &mut egui::Ui, rect: egui::Rect, plane: RefinePlane) {
         let ctx = ui.ctx().clone();
         self.ensure_texture(&ctx, plane);
@@ -1941,7 +1791,8 @@ impl RefinePanel {
             let dims = self.vol.dims();
             let cu = (self.slice[ua] as f64 + 0.5) / dims[ua] as f64;
             let cv = (self.slice[va] as f64 + 0.5) / dims[va] as f64;
-            let (zoom, pan) = fit_zoom_and_pan(rect, tex.size_vec2(), extent, (cu, cv));
+            let (zoom, pan) =
+                fit_zoom_and_pan(rect, tex.size_vec2(), extent, (cu, cv), FIT_EXTENT_MM);
             self.zoom[pi] = zoom;
             self.pan[pi] = pan;
         }
@@ -1969,10 +1820,11 @@ impl RefinePanel {
             self.vol.dims()[ta]
         );
         let g = self.vol.geometry();
-        self.paint_frame_labels(
+        paint_frame_labels(
             &painter,
             ui,
             &pal,
+            self.em,
             rect,
             geo.img,
             title,
@@ -2204,7 +2056,17 @@ impl RefinePanel {
         }
         let title = self.oblique_title(idx);
         let up = (!matches!(OBLIQUE_PANES[idx], PaneKind::Lead(_))).then_some(frame.up);
-        self.paint_frame_labels(&painter, ui, &pal, rect, geo.img, title, frame.right, up);
+        paint_frame_labels(
+            &painter,
+            ui,
+            &pal,
+            self.em,
+            rect,
+            geo.img,
+            title,
+            frame.right,
+            up,
+        );
     }
 
     fn lead_layout(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
@@ -2793,7 +2655,7 @@ impl RefinePanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::refine_lead::{a_ref, azimuth_of, dot};
+    use crate::refine_lead::{a_ref, azimuth_of, caption, dot};
     use crate::refine_volume::Affine;
     use dbsloc_reconstruct::orientation::roll_from_anterior_deg;
 
@@ -3538,13 +3400,13 @@ mod tests {
     fn fit_zoom_shows_fifty_millimetres_and_centres_the_crosshair() {
         let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(800.0, 600.0));
         let tex = egui::vec2(100.0, 100.0);
-        let (zoom, pan) = fit_zoom_and_pan(rect, tex, (150.0, 150.0), (0.3, 0.6));
+        let (zoom, pan) = fit_zoom_and_pan(rect, tex, (150.0, 150.0), (0.3, 0.6), FIT_EXTENT_MM);
         assert!((zoom - 3.0).abs() < 1e-4);
         let geo = PaneGeo::new(rect, tex, zoom, pan, (150.0, 150.0));
         let c = geo.screen_pos(0.3, 0.6);
         assert!((c - rect.center()).length() < 1e-3);
         assert!((geo.pts_per_mm * 50.0 - 600.0).abs() < 1e-2);
-        let (clamped, _) = fit_zoom_and_pan(rect, tex, (20.0, 20.0), (0.5, 0.5));
+        let (clamped, _) = fit_zoom_and_pan(rect, tex, (20.0, 20.0), (0.5, 0.5), FIT_EXTENT_MM);
         assert!(clamped <= ZOOM_MAX);
     }
 

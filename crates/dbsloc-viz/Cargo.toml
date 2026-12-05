@@ -31,6 +31,12 @@ checkreg = ["data-mni", "dbsloc-checkreg/pair"]
 checkreg-embed = ["checkreg", "interactive-eframe"]
 # Embeddable expert correction view of the lead markers and roll (`specs/08` §11.1.6); library only.
 refine-embed = ["interactive-eframe", "data-mni", "dep:dbsloc-reconstruct"]
+# Embeddable Refine normalization view (`specs/19` §9, `specs/08` §11.1.10); library only.
+warp-refine-embed = ["refine-embed", "scene-viewer", "dep:fastwarp-reg"]
+# `dbs-localizer refine-normalization` mode: the embeddable view in its own window.
+warp-refine-viewer = ["warp-refine-embed"]
+# Synthetic Refine normalization data for tests of this crate and of the application.
+test-support = []
 # `dbs-localizer checkreg` mode: the embeddable panel plus the command-line parser.
 checkreg-viewer = ["checkreg-embed", "dep:clap"]
 # Shared eframe stack (wgpu backend — same as egui custom 3D path).
@@ -77,6 +83,7 @@ wgpu = { version = "30", optional = true }
 # NIfTI-1 I/O (data-mni feature).
 nifti = { version = "0.18", optional = true }
 fastwarp-core = { path = "../../fastwarp/crates/fastwarp-core", optional = true, features = ["nifti"] }
+fastwarp-reg = { path = "../../fastwarp/crates/fastwarp-reg", optional = true }
 dbsloc-checkreg = { path = "../dbsloc-checkreg", optional = true }
 # Electrode catalogue geometry for procedural lead meshes (`scene-viewer`). Geometry from `specs/09_electrode_models.md` and the catalogue data only.
 dbsloc-reconstruct = { path = "../dbsloc-reconstruct", optional = true }
