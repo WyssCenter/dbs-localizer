@@ -1,6 +1,6 @@
 # Spec 06 — Directional Lead Orientation (Wyss DBS Localizer)
 
-**Status:** Implemented and experimental for Boston Scientific and Abbott directional leads on post-op CT (§10); orientation of Medtronic SenSight B33005 / B33015 is implemented as the opt-in methods `roll_fusion_v1` (2026-12-03) and `roll_fusion_v2` (2026-12-04) of `20` ( experimental, simulation-checked only; `auto` still reports `unsupported_model`, §10.9).
+**Status:** Implemented and experimental for Boston Scientific and Abbott directional leads on post-op CT (§10); orientation of Medtronic SenSight B33005 / B33015 is implemented as the opt-in methods `roll_fusion_v1` (2026-12-03) and `roll_fusion_v2` (2026-12-04) of `20` ( experimental, simulation-checked only; `auto` still reports `unsupported_model`, §10.9); `roll_fusion_v2` also estimates the Boston Scientific and Abbott leads below as an explicit method (`20` §7.8, 2026-12-05; `auto` keeps this section's method for them).
 **Superseded in part by `20` (2026-12-03; detector core and the SenSight method implemented 2026-12-03 as an explicit `orientation_method`, `20` §17 WP3 / WP4; the estimator below stays the `auto` method for Boston Scientific and Abbott until `20` WP5):** `specs/20_rotation_detection.md` specifies a training-free roll detector (Medtronic SenSight first, then Boston Scientific and Abbott; its lead model, the metal parts of every directional lead in the catalogue, is implemented since 2026-12-03, `20` §5) that, when implemented, replaces the estimator of §10.3a–§10.5, extends the statuses and fields of §10.6(c) and closes §10.9; §10.1–§10.3 and §10.6(a)(b)(d) stay the stage contract.
 **Depends on:** `00` (stage contract, invalidation), `01` (raw post-op CT, transform file names), `03` (CT → anchor transform), `04` (point warp to template space), `05` (reconstruction file, markers, contacts, manual correction), `09` (electrode catalogue), `12` §11.5 (roll convention).
 
@@ -72,8 +72,8 @@ Method `diode_marker_v1`. Estimator: `crates/dbsloc-reconstruct/src/orientation.
 
 | Family | Models | Status |
 | --- | --- | --- |
-| Boston Scientific | Vercise Directed, Vercise Cartesia HX, Vercise Cartesia X | supported (experimental) |
-| Abbott | Directed 6172, Directed 6173 | supported (experimental) |
+| Boston Scientific | Vercise Directed, Vercise Cartesia HX, Vercise Cartesia X | supported (experimental); also the explicit method `roll_fusion_v2` (`20` §7.8, 2026-12-05) |
+| Abbott | Directed 6172, Directed 6173 | supported (experimental); also the explicit method `roll_fusion_v2` (`20` §7.8, 2026-12-05) |
 | Medtronic SenSight | B33005, B33015 | `unsupported_model` under `orientation_method = auto`; estimated by the explicit methods `roll_fusion_v1` (`20` §7.5, implemented 2026-12-03, §10.9) and `roll_fusion_v2` (`20` §7.7, 2026-12-04) |
 | other directional models | e.g. Aleva directSTIM Directed | `unsupported_model` |
 | `isdirected = 0` | ring leads | `not_directed` |

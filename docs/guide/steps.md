@@ -149,10 +149,14 @@ metal parts of the lead model, at every roll angle. Each lead gets one of these 
 - **low_signal**: the roll cannot be determined from this image (for example thick slices or a
   lead tilted strongly against the slices); the markers are left as they were.
 
-A next version, `roll_fusion_v2` (also experimental, same leads, not chosen automatically), follows
+A next version, `roll_fusion_v2` (also experimental, not chosen automatically), follows
 a slightly bent lead axis, ignores a pattern of the segmented contacts that comes from the lead's
 tilt against the CT slices, and widens the 95 % interval when its separate pieces of evidence
-disagree. To try it, set `orientation_method` to `roll_fusion_v2` (or
+disagree. Since its version `roll_fusion_v2.1` it also estimates the Boston Scientific and Abbott
+leads listed above: it allows for an orientation marker of uncertain width, and it reports
+`low_signal` instead of `ambiguous` when only the segmented contacts show a direction (they fit
+three rolls 120° apart, and only the marker tells them apart). For these leads the default method
+stays the DiODe approach. To try it, set `orientation_method` to `roll_fusion_v2` (or
 `DBSLOC_ORIENTATION_METHOD=roll_fusion_v2`); `roll_fusion_v1` stays available.
 
 Specification: [`specs/06_orientation.md`](../../specs/06_orientation.md) and

@@ -112,13 +112,12 @@ impl OrientationMethod {
     pub fn supports(self, model: &ElectrodeGeometry) -> bool {
         match self {
             OrientationMethod::DiodeMarkerV1 => support(model) == Support::Supported,
-            OrientationMethod::RollFusionV1 | OrientationMethod::RollFusionV2 => {
-                match crate::roll::roll_family(model) {
-                    Some(crate::roll::RollFamily::SenSight) => true,
-                    Some(_) => roll_fusion_all_families(),
-                    None => false,
-                }
-            }
+            OrientationMethod::RollFusionV1 => match crate::roll::roll_family(model) {
+                Some(crate::roll::RollFamily::SenSight) => true,
+                Some(_) => roll_fusion_all_families(),
+                None => false,
+            },
+            OrientationMethod::RollFusionV2 => crate::roll::roll_family(model).is_some(),
             OrientationMethod::RollModelV1 => false,
         }
     }
@@ -798,10 +797,14 @@ mod tests {
         assert!(OrientationMethod::RollFusionV1.supports(by_name("Medtronic B33015").unwrap()));
         assert!(!OrientationMethod::RollFusionV1.supports(aleva));
         assert!(!OrientationMethod::RollFusionV1.supports(ring));
-        for model in [boston, abbott, aleva, ring] {
+        for model in [aleva, ring] {
             assert!(!OrientationMethod::RollFusionV2.supports(model));
         }
-        assert!(OrientationMethod::RollFusionV2.supports(sensight));
+        for model in [boston, abbott, sensight] {
+            assert!(OrientationMethod::RollFusionV2.supports(model));
+        }
+        assert!(OrientationMethod::RollFusionV2
+            .supports(by_name("Abbott Directed 6173 (long)").unwrap()));
         assert_eq!(
             OrientationMethod::RollFusionV2.fusion_version(),
             Some(crate::roll::FusionVersion::V2)

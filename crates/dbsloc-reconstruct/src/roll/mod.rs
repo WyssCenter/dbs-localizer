@@ -38,7 +38,8 @@ use slice_model::{
 pub const METHOD: &str = "roll_fusion_v1";
 pub const METHOD_VERSION: &str = "roll_fusion_v1.3";
 pub const METHOD_V2: &str = "roll_fusion_v2";
-pub const METHOD_VERSION_V2: &str = "roll_fusion_v2.0";
+pub const METHOD_VERSION_V2: &str = "roll_fusion_v2.1";
+pub const WINDOW_MARKER_ARCS_DEG: [f64; 5] = [60.0, 90.0, 120.0, 150.0, 180.0];
 pub const TILT_NUISANCE_HARMONICS: [usize; 2] = [2, 4];
 pub const TILT_NUISANCE_MIN_POLAR_DEG: f64 = 1.0;
 pub const SYSTEMATIC_SCALE: f64 = 0.5;
@@ -451,6 +452,20 @@ fn marginalise_direction(ell: &[f64], sd_deg: f64) -> Vec<f64> {
             log_sum_exp(&terms) - norm
         })
         .collect()
+}
+
+pub(crate) fn with_marker_arc(part: &MetalPart, width_deg: f64) -> MetalPart {
+    if part.kind != MetalPartKind::Marker || part.is_full_circle() {
+        return part.clone();
+    }
+    let centre = 0.5 * (part.arc0_deg[0] + part.arc0_deg[1]);
+    let start = (centre - 0.5 * width_deg).rem_euclid(360.0);
+    MetalPart {
+        arc0_deg: [start, start + width_deg],
+        arc1_deg: [start, start + width_deg],
+        knots: Vec::new(),
+        ..part.clone()
+    }
 }
 
 fn log_sum_exp(values: &[f64]) -> f64 {
@@ -940,7 +955,33 @@ pub fn estimate_roll_fusion(
                 .collect()
         }
     };
-    let centre_shift = shifts.len() / 2;
+    let window_v2 = v2 && family == RollFamily::Window;
+    let arc_widths: Vec<Option<f64>> = if window_v2 {
+        WINDOW_MARKER_ARCS_DEG.iter().map(|w| Some(*w)).collect()
+    } else {
+        vec![None]
+    };
+    let arc_parts: Vec<Vec<MetalPart>> = arc_widths
+        .iter()
+        .map(|w| match w {
+            Some(w) => lm.parts.iter().map(|p| with_marker_arc(p, *w)).collect(),
+            None => lm.parts.to_vec(),
+        })
+        .collect();
+    let arc_models: Vec<LeadModel<'_>> = arc_parts
+        .iter()
+        .map(|parts| LeadModel {
+            parts,
+            z_first: lm.z_first,
+            r_out: lm.r_out,
+            conductor_weight: lm.conductor_weight,
+        })
+        .collect();
+    let variants: Vec<(f64, usize)> = shifts
+        .iter()
+        .flat_map(|&s| (0..arc_models.len()).map(move |a| (s, a)))
+        .collect();
+    let centre_shift = variants.len() / 2;
     let grid_n = (360.0 / THETA_GRID_STEP_DEG).round() as usize;
     let cue_idx: Vec<usize> = (0..slices.len())
         .filter(|&i| slices[i].group.is_some())
@@ -951,7 +992,7 @@ pub fn estimate_roll_fusion(
             let n_shift = if slices[i].group == Some(segment_group) {
                 1
             } else {
-                shifts.len()
+                variants.len()
             };
             (0..n_shift).flat_map(move |sh| (0..grid_n).map(move |g| (i, sh, g)))
         })
@@ -959,14 +1000,18 @@ pub fn estimate_roll_fusion(
     let computed: Vec<(Harmonics, Harmonics, Harmonics)> = jobs
         .par_iter()
         .map(|&(i, sh, g)| {
-            let shift = if slices[i].group == Some(segment_group) {
-                axial.shift_mm
+            let (model_v, shift) = if slices[i].group == Some(segment_group) {
+                (&lm, axial.shift_mm)
             } else {
-                shifts[sh]
+                (&arc_models[variants[sh].1], variants[sh].0)
             };
-            slices[i]
-                .model
-                .template(&lm, g as f64 * THETA_GRID_STEP_DEG, shift, &params, &kernel)
+            slices[i].model.template(
+                model_v,
+                g as f64 * THETA_GRID_STEP_DEG,
+                shift,
+                &params,
+                &kernel,
+            )
         })
         .collect();
     let templates_of = |i: usize, sh: usize| -> SliceTemplates {
@@ -1062,6 +1107,13 @@ pub fn estimate_roll_fusion(
         c: axial.c,
         hu_max: ct.hu_max,
     };
+    let offset_at = |plane: &LeadFrame, s: f64| -> Option<[f64; 2]> {
+        if window_v2 {
+            cues::moment_offset(&ct, plane, s)
+        } else {
+            cues::observed_offset(&ct, plane, s, &settings)
+        }
+    };
     let reference: Vec<[f64; 2]> = lm
         .invariant_contacts()
         .flat_map(|p| {
@@ -1070,9 +1122,7 @@ pub fn estimate_roll_fusion(
                 lm.s_of(p.z1_mm, axial.shift_mm),
             )
         })
-        .filter_map(|s| {
-            cues::observed_offset(&ct, &axis_offset.plane_frame(&frame, s), s, &settings)
-        })
+        .filter_map(|s| offset_at(&axis_offset.plane_frame(&frame, s), s))
         .collect();
     let (v_ref, sigma_v) = if reference.len() >= 2 {
         let (mean, sd) = stats(&reference);
@@ -1089,18 +1139,24 @@ pub fn estimate_roll_fusion(
         let seen: Vec<(f64, [f64; 2])> = planes
             .iter()
             .filter_map(|&s| {
-                cues::observed_offset(&ct, &axis_offset.plane_frame(&frame, s), s, &settings)
+                offset_at(&axis_offset.plane_frame(&frame, s), s)
                     .map(|v| (s, [v[0] - v_ref[0], v[1] - v_ref[1]]))
             })
             .collect();
         let observed: Vec<[f64; 2]> = seen.iter().map(|x| x.1).collect();
         let n_eff = cues::effective_planes(part.z1_mm - part.z0_mm, axial.sigma_a_mm);
-        let mut results: Vec<CueResult> = shifts
+        let mut results: Vec<CueResult> = variants
             .par_iter()
-            .map(|&shift| {
+            .map(|&(shift, a)| {
                 let predicted: Vec<[f64; 2]> = seen
                     .iter()
-                    .map(|x| cues::predicted_offset(&lm, x.0, shift, &render, &settings))
+                    .map(|x| {
+                        if window_v2 {
+                            cues::predicted_moment(&arc_models[a], x.0, shift, &render)
+                        } else {
+                            cues::predicted_offset(&arc_models[a], x.0, shift, &render, &settings)
+                        }
+                    })
                     .collect();
                 cues::com_cue(&observed, &predicted, sigma_v, n_eff)
             })
@@ -1120,13 +1176,12 @@ pub fn estimate_roll_fusion(
     };
 
     let r_hat = block_dependence(
-        &ct,
         &frame,
         &axis_offset,
         &slices,
         &groups,
         &env,
-        &settings,
+        &offset_at,
         v_ref,
         &templates_of,
         centre_shift,
@@ -1145,16 +1200,16 @@ pub fn estimate_roll_fusion(
             RollFamily::SenSight => fold_period(&scaled, 60),
         }
     };
-    let mut per_shift: Vec<Vec<f64>> = vec![segment_scaled.clone(); shifts.len()];
+    let mut per_shift: Vec<Vec<f64>> = vec![segment_scaled.clone(); variants.len()];
     let mut block_logs: Vec<Value> = Vec::new();
     let mut cue_logs: Vec<CueLog> = Vec::new();
     let mut marker_cues: Vec<(Vec<CueResult>, Vec<CueResult>, f64)> = Vec::new();
-    let mut piece_blocks: Vec<Vec<Vec<f64>>> = vec![Vec::new(); shifts.len()];
+    let mut piece_blocks: Vec<Vec<Vec<f64>>> = vec![Vec::new(); variants.len()];
     for (g, group) in groups.iter().enumerate() {
         let Some(part) = group.marker else {
             continue;
         };
-        let (profile, n_slices) = profile_over_shifts(g, shifts.len());
+        let (profile, n_slices) = profile_over_shifts(g, variants.len());
         let (com, n_planes) = com_over_shifts(part);
         let dependence = r_hat[g];
         for (sh, total) in per_shift.iter_mut().enumerate() {
@@ -1206,9 +1261,9 @@ pub fn estimate_roll_fusion(
 
     let prior_sd = axial.sigma_shift_mm.max(SHIFT_PRIOR_FLOOR_MM);
     let log_prior: Vec<f64> = {
-        let raw: Vec<f64> = shifts
+        let raw: Vec<f64> = variants
             .iter()
-            .map(|s| -0.5 * ((s - axial.shift_mm) / prior_sd).powi(2))
+            .map(|(s, _)| -0.5 * ((s - axial.shift_mm) / prior_sd).powi(2))
             .collect();
         let norm = log_sum_exp(&raw);
         raw.iter().map(|v| v - norm).collect()
@@ -1216,7 +1271,7 @@ pub fn estimate_roll_fusion(
     let temperature = family.temperature();
     let log_likelihood: Vec<f64> = (0..THETA_STEPS)
         .map(|t| {
-            let terms: Vec<f64> = (0..shifts.len())
+            let terms: Vec<f64> = (0..variants.len())
                 .map(|sh| per_shift[sh][t] + log_prior[sh])
                 .collect();
             log_sum_exp(&terms) / temperature
@@ -1311,7 +1366,17 @@ pub fn estimate_roll_fusion(
     if calibration_limited {
         flags.push(FLAG_CALIBRATION_LIMITED);
     }
-    let status = posterior::status_of(&post, disagreement || inconsistent);
+    let marker_signal = estimates
+        .iter()
+        .filter(|e| e.period_deg == 360.0)
+        .map(|e| e.signal)
+        .fold(0.0, f64::max);
+    let mut status = posterior::status_of(&post, disagreement || inconsistent);
+    let marker_limited =
+        window_v2 && status == RollStatus::Ambiguous && marker_signal < posterior::LAMBDA_MIN;
+    if marker_limited {
+        status = RollStatus::LowSignal;
+    }
     let finished = started.elapsed().as_secs_f64();
 
     let roll_free = slices.iter().filter(|r| r.group.is_none()).count();
@@ -1393,7 +1458,7 @@ pub fn estimate_roll_fusion(
         }).collect::<Vec<_>>(),
         "cues": cue_logs.iter().map(cue_json).collect::<Vec<_>>(),
         "axial_shift_grid_mm": shifts,
-        "axial_shift_mm": shifts[best_shift],
+        "axial_shift_mm": variants[best_shift].0,
         "posterior": {
             "theta_deg": (0..THETA_STEPS).collect::<Vec<_>>(),
             "log_likelihood": widened,
@@ -1471,12 +1536,52 @@ pub fn estimate_roll_fusion(
         );
     }
 
+    if let (true, Some(obj)) = (window_v2, log.as_object_mut()) {
+        obj.insert(
+            "window_marker".into(),
+            json!({
+                "marker_signal": marker_signal,
+                "min_signal": posterior::LAMBDA_MIN,
+                "ambiguous_to_low_signal": marker_limited,
+                "centre_of_mass": "first_moment",
+            }),
+        );
+    }
+    if let (true, Some(obj)) = (arc_widths.len() > 1, log.as_object_mut()) {
+        let per_variant: Vec<f64> = per_shift
+            .iter()
+            .zip(&log_prior)
+            .map(|(row, p)| log_sum_exp(row) + p)
+            .collect();
+        let evidence: Vec<f64> = (0..arc_widths.len())
+            .map(|a| {
+                let terms: Vec<f64> = per_variant
+                    .iter()
+                    .zip(&variants)
+                    .filter(|(_, v)| v.1 == a)
+                    .map(|(e, _)| *e)
+                    .collect();
+                log_sum_exp(&terms)
+            })
+            .collect();
+        let norm = log_sum_exp(&evidence);
+        obj.insert(
+            "marker_arc".into(),
+            json!({
+                "widths_deg": arc_widths,
+                "weights": evidence.iter().map(|e| (e - norm).exp()).collect::<Vec<_>>(),
+                "best_width_deg": arc_widths[variants[best_shift].1],
+                "catalogue_width_deg": markers.first().map(|m| model::arc_width(m.arc0_deg)),
+            }),
+        );
+    }
+
     Ok(RollEstimate {
         status,
         theta_deg: post.best_deg,
         candidates: post.candidates.clone(),
         signal: post.signal,
-        axial_shift_mm: shifts[best_shift],
+        axial_shift_mm: variants[best_shift].0,
         polar_angle_deg,
         flags,
         log_likelihood: widened,
@@ -1488,13 +1593,12 @@ pub fn estimate_roll_fusion(
 
 #[allow(clippy::too_many_arguments)]
 fn block_dependence(
-    ct: &Ct<'_>,
     frame: &LeadFrame,
     axis_offset: &axis::AxisOffset,
     slices: &[SliceRec],
     groups: &[Group<'_>],
     env: &Environment,
-    settings: &cues::ComSettings,
+    offset_at: &dyn Fn(&LeadFrame, f64) -> Option<[f64; 2]>,
     v_ref: [f64; 2],
     templates_of: &dyn Fn(usize, usize) -> SliceTemplates,
     shift_index: usize,
@@ -1552,9 +1656,7 @@ fn block_dependence(
                 let s_hi = slices[block[block.len() - 1]].s;
                 let offsets: Vec<[f64; 2]> = cues::plane_positions(s_lo, s_hi)
                     .into_iter()
-                    .filter_map(|s| {
-                        cues::observed_offset(ct, &axis_offset.plane_frame(frame, s), s, settings)
-                    })
+                    .filter_map(|s| offset_at(&axis_offset.plane_frame(frame, s), s))
                     .collect();
                 if offsets.is_empty() {
                     continue;
@@ -1813,5 +1915,98 @@ mod tests {
         };
         let expected = (4.0f64.powi(2) + 10.0f64.powi(2)).sqrt();
         assert!((sd(&wide) - expected).abs() < 0.3, "{}", sd(&wide));
+    }
+    #[test]
+    fn a_marker_arc_variant_keeps_the_centre_and_sets_the_width() {
+        let Some(model) = crate::electrode_catalog::by_name("Boston Scientific Vercise Directed")
+        else {
+            panic!("catalogue model missing");
+        };
+        let Some(lm) = LeadModel::new(model) else {
+            panic!("no metal parts");
+        };
+        let markers = lm.directional_markers();
+        let Some(marker) = markers.first() else {
+            panic!("no directional marker");
+        };
+        let centre = 0.5 * (marker.arc0_deg[0] + marker.arc0_deg[1]);
+        for width in WINDOW_MARKER_ARCS_DEG {
+            let narrow = with_marker_arc(marker, width);
+            assert_eq!(model::arc_width(narrow.arc0_deg), width);
+            assert_eq!(model::arc_width(narrow.arc1_deg), width);
+            let mid = 0.5 * (narrow.arc0_deg[0] + narrow.arc0_deg[1]);
+            assert!(geom::wrap180(mid - centre).abs() < 1e-9, "{mid} {centre}");
+            assert_eq!(narrow.z0_mm, marker.z0_mm);
+            assert_eq!(narrow.z1_mm, marker.z1_mm);
+        }
+        let mut wrapped = (*marker).clone();
+        wrapped.arc0_deg = [340.0, 400.0];
+        wrapped.arc1_deg = [340.0, 400.0];
+        assert_eq!(with_marker_arc(&wrapped, 120.0).arc0_deg, [310.0, 430.0]);
+        let mut ring = (*marker).clone();
+        ring.arc0_deg = [0.0, 360.0];
+        ring.arc1_deg = [0.0, 360.0];
+        assert_eq!(with_marker_arc(&ring, 60.0).arc0_deg, [0.0, 360.0]);
+        for part in lm.parts.iter().filter(|p| p.kind != MetalPartKind::Marker) {
+            let same = with_marker_arc(part, 60.0);
+            assert_eq!(same.arc0_deg, part.arc0_deg);
+            assert_eq!(same.arc1_deg, part.arc1_deg);
+        }
+    }
+
+    #[test]
+    fn v2_resolves_a_rendered_window_marker_lead_and_logs_the_marker_arc() {
+        let Some(model) = crate::electrode_catalog::by_name("Boston Scientific Vercise Directed")
+        else {
+            panic!("catalogue model missing");
+        };
+        let Some(lm) = LeadModel::new(model) else {
+            panic!("no metal parts");
+        };
+        let tilt = 20f64.to_radians();
+        let u = [0.0, tilt.sin(), tilt.cos()];
+        let frame = LeadFrame::new([0.0, -2.0, 0.0], u);
+        let (data, aff) =
+            calib::tests::rendered_lead(&lm, &frame, 0.0, 0.5, 0.5, 6000.0, f64::INFINITY);
+        let tail = crate::math::add3(frame.h, scale3(u, 10.0));
+        let meta = ScanMeta {
+            slice_thickness_mm: Some(0.5),
+        };
+        let v1 = estimate_roll_fusion(&data, &aff, frame.h, tail, model, &meta, FusionVersion::V1);
+        let v2 = estimate_roll_fusion(&data, &aff, frame.h, tail, model, &meta, FusionVersion::V2);
+        let (Ok(v1), Ok(v2)) = (v1, v2) else {
+            panic!("estimation failed");
+        };
+        assert!(v1.log.get("marker_arc").is_none());
+        assert!(v1.log.get("window_marker").is_none());
+        assert_eq!(v2.log["method_version"], METHOD_VERSION_V2);
+        let arc = &v2.log["marker_arc"];
+        let weights: Vec<f64> = arc["weights"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_f64)
+            .collect();
+        assert_eq!(weights.len(), WINDOW_MARKER_ARCS_DEG.len(), "{arc}");
+        assert!((weights.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{arc}");
+        let window = &v2.log["window_marker"];
+        assert!(
+            window["marker_signal"].as_f64().unwrap_or(0.0) >= posterior::LAMBDA_MIN,
+            "{window}"
+        );
+        assert_eq!(window["ambiguous_to_low_signal"], false);
+        assert_eq!(arc["catalogue_width_deg"], 152.0, "{arc}");
+        assert_eq!(v2.status, RollStatus::Resolved);
+        assert!(
+            geom::wrap180(v2.theta_deg - 90.0).abs() < 5.0,
+            "{}",
+            v2.theta_deg
+        );
+        assert!(
+            geom::wrap180(v2.theta_deg - v1.theta_deg).abs() < 5.0,
+            "v1 {} v2 {}",
+            v1.theta_deg,
+            v2.theta_deg
+        );
     }
 }

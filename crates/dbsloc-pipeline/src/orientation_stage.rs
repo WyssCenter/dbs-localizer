@@ -2412,9 +2412,14 @@ mod tests {
             format!("unsupported:method roll_fusion_v1 does not support {BOSTON}")
         );
         assert_eq!(planned(SENSIGHT, "roll_fusion_v2"), "fusion:roll_fusion_v2");
+        assert_eq!(planned(BOSTON, "roll_fusion_v2"), "fusion:roll_fusion_v2");
         assert_eq!(
-            planned(BOSTON, "roll_fusion_v2"),
-            format!("unsupported:method roll_fusion_v2 does not support {BOSTON}")
+            planned("Abbott Directed 6172 (short)", "roll_fusion_v2"),
+            "fusion:roll_fusion_v2"
+        );
+        assert_eq!(
+            planned("Aleva directSTIM Directed", "roll_fusion_v2"),
+            "unsupported:method roll_fusion_v2 does not support Aleva directSTIM Directed"
         );
         assert_eq!(
             planned(SENSIGHT, "diode_marker_v1"),
