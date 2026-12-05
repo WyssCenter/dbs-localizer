@@ -457,6 +457,9 @@ pub(crate) fn remap(
     dbsloc_reconstruct::tail_fiducial::mark_tail_fiducial(&mut reco);
     let text = serde_json::to_string_pretty(&reco).map_err(|e| e.to_string())? + "\n";
     write_replacing(&path, text.as_bytes()).map_err(|e| e.to_string())?;
+    if let Some(w) = crate::brainshift::stale_state_warning(sub, &reco, ".mat export") {
+        log(w);
+    }
     crate::reco_mat::export_beside_json(&path, &reco, log);
     for stage in &before.locks_current {
         refresh_lock(sub, *stage, log);

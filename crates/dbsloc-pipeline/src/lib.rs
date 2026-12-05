@@ -639,13 +639,16 @@ fn run_pipeline_with_runner<F: FnMut(&RunEvent)>(
         match outcome {
             Ok(StageOutcome::Completed(result)) => {
                 ok += 1;
+                let recomputed = (stage == Stage::Brainshift)
+                    .then(|| brainshift::options_for_result(opts, &result))
+                    .flatten();
                 sink(&RunEvent::StageCompleted {
                     stage: stage.label().to_owned(),
                     result: Some(result),
                 });
                 if let (Some(a), Ok(p)) = (&attempt, &plan) {
                     if a.reviewed(&p.subject, opts) {
-                        let inputs = fresh_lock_inputs(opts, stage);
+                        let inputs = fresh_lock_inputs(recomputed.as_ref().unwrap_or(opts), stage);
                         a.restore(
                             "the new result was approved in its review during this run",
                             inputs.as_deref(),

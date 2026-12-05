@@ -400,6 +400,62 @@ impl PostopModality {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrainshiftMaskChoice {
+    #[default]
+    Coarse,
+    CoarseFine,
+    None,
+}
+
+impl BrainshiftMaskChoice {
+    pub const ALL: [BrainshiftMaskChoice; 3] = [Self::Coarse, Self::CoarseFine, Self::None];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Coarse => "Coarse subcortical mask (recommended)",
+            Self::CoarseFine => "Coarse, then fine subcortical mask",
+            Self::None => "No mask (whole box)",
+        }
+    }
+
+    pub fn hover(self) -> &'static str {
+        match self {
+            Self::Coarse => {
+                "Only the region inside a coarse mask around the deep brain structures drives the \
+                 registration (Lead-DBS's default)."
+            }
+            Self::CoarseFine => {
+                "A last stage is driven only by a finer mask around the subthalamic nucleus and \
+                 the pallidum."
+            }
+            Self::None => {
+                "The whole box around the deep brain structures drives the registration, without \
+                 a mask."
+            }
+        }
+    }
+
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::Coarse => "coarse",
+            Self::CoarseFine => "coarse_fine",
+            Self::None => "none",
+        }
+    }
+
+    pub fn from_value(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.value() == value)
+    }
+}
+
+pub const BRAINSHIFT_MASK_LABEL: &str = "Mask";
+pub const BRAINSHIFT_MASK_HOVER: &str = "Which part of the box around the deep brain structures \
+     drives the registration of the post-operative image to the pre-operative anchor. Until the \
+     program's own masks ship, the masks come from a Lead-DBS folder (the Lead-DBS atlases folder \
+     below).";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MetalContrast {
     Dark,
@@ -436,6 +492,8 @@ pub struct StageSettings {
     pub run_preprocess: bool,
     pub run_coreg: bool,
     pub run_norm: bool,
+    pub run_brainshift: bool,
+    pub brainshift_mask: BrainshiftMaskChoice,
     pub run_reconstruct: bool,
     pub run_orientation: bool,
     pub run_vat: bool,
@@ -510,6 +568,8 @@ impl Default for StageSettings {
             run_preprocess: true,
             run_coreg: true,
             run_norm: true,
+            run_brainshift: false,
+            brainshift_mask: BrainshiftMaskChoice::Coarse,
             run_reconstruct: true,
             run_orientation: true,
             run_vat: true,
@@ -574,11 +634,12 @@ impl StageSettings {
             Stage::Preprocess => self.run_preprocess,
             Stage::Coregister => self.run_coreg,
             Stage::Normalize => self.run_norm,
+            Stage::Brainshift => self.run_brainshift,
             Stage::Reconstruct => self.run_reconstruct,
             Stage::Orientation => self.run_orientation,
             Stage::Vat => self.run_vat,
             Stage::Visualize => self.run_visualize,
-            Stage::Bids | Stage::Precoreg | Stage::Brainshift | Stage::Refine => false,
+            Stage::Bids | Stage::Precoreg | Stage::Refine => false,
         }
     }
 
@@ -587,11 +648,12 @@ impl StageSettings {
             Stage::Preprocess => self.run_preprocess = on,
             Stage::Coregister => self.run_coreg = on,
             Stage::Normalize => self.run_norm = on,
+            Stage::Brainshift => self.run_brainshift = on,
             Stage::Reconstruct => self.run_reconstruct = on,
             Stage::Orientation => self.run_orientation = on,
             Stage::Vat => self.run_vat = on,
             Stage::Visualize => self.run_visualize = on,
-            Stage::Bids | Stage::Precoreg | Stage::Brainshift | Stage::Refine => {}
+            Stage::Bids | Stage::Precoreg | Stage::Refine => {}
         }
     }
 
@@ -607,6 +669,9 @@ impl StageSettings {
 
     pub fn set_all(&mut self, on: bool) {
         for stage in Stage::work_sequence() {
+            if on && *stage == Stage::Brainshift {
+                continue;
+            }
             self.set_selected(*stage, on);
         }
     }
@@ -637,6 +702,9 @@ impl StageSettings {
         }
         if self.run_norm && !r.has_norm_nifti && (!r.template_exists || !reach.norm_inputs) {
             out.push(Stage::Normalize);
+        }
+        if self.run_brainshift && !r.has_brainshift && !reach.norm_postop {
+            out.push(Stage::Brainshift);
         }
         if self.run_reconstruct && !reach.norm_postop && !r.has_reconstruction_json {
             out.push(Stage::Reconstruct);
@@ -702,6 +770,10 @@ impl StageSettings {
                 Stage::Normalize => "Normalize needs the coregistered post-operative image — \
                      also tick Coregister, or run it first."
                     .to_owned(),
+                Stage::Brainshift => "The brain-shift correction needs the coregistered \
+                     post-operative image and the normalization — also tick Coregister and \
+                     Normalize, or run them first."
+                    .to_owned(),
                 Stage::Reconstruct => {
                     "Reconstruction needs a normalized post-operative image — also tick \
                      Normalize, or run it first."
@@ -720,7 +792,7 @@ impl StageSettings {
                 Stage::Preprocess => {
                     "Preprocessing needs a raw anatomy image in this subject.".to_owned()
                 }
-                Stage::Bids | Stage::Precoreg | Stage::Brainshift | Stage::Refine => continue,
+                Stage::Bids | Stage::Precoreg | Stage::Refine => continue,
             };
             blockers.push(msg);
         }
@@ -845,6 +917,7 @@ impl StageSettings {
             review_mode: self.review_mode,
             postop_modality: self.postop_modality,
             leaddbs_atlases_dir: self.leaddbs_atlases_dir.clone(),
+            brainshift_mask: self.brainshift_mask,
             vat_labels: Vec::new(),
         })
     }
@@ -876,6 +949,7 @@ pub struct RunRequest {
     pub review_mode: ReviewMode,
     pub postop_modality: PostopModality,
     pub leaddbs_atlases_dir: Option<PathBuf>,
+    pub brainshift_mask: BrainshiftMaskChoice,
     /// Stimulation labels the volume of activated tissue step computes; empty = every label.
     pub vat_labels: Vec<String>,
 }
@@ -913,9 +987,9 @@ impl UpstreamReviewWarning {
 }
 
 pub const REVIEW_REGISTRATIONS_LABEL: &str = "Review registrations during the run";
-pub const REVIEW_REGISTRATIONS_HOVER: &str = "After Coregister and after Normalize the result is shown for review and the run waits. Approve to continue, reject to stop the run and mark the step for rework.";
+pub const REVIEW_REGISTRATIONS_HOVER: &str = "After Coregister, after Normalize and after the brain-shift correction (when it is ticked) the result is shown for review and the run waits. Approve to continue, reject to stop the run and mark the step for rework.";
 pub const REVIEW_MODE_LABEL: &str = "Review registrations";
-pub const REVIEW_MODE_HOVER: &str = "When the results of Coregister and Normalize are shown for review. During the run: the run waits for your verdict, subject by subject. After all subjects (runs of several subjects): a subject stops at its first registration that needs review, the other subjects run on, and the reviews open one after another at the end; approving one runs that subject's remaining steps. Off: no review.";
+pub const REVIEW_MODE_HOVER: &str = "When the results of Coregister, Normalize and the brain-shift correction (when it is ticked) are shown for review. During the run: the run waits for your verdict, subject by subject. After all subjects (runs of several subjects): a subject stops at its first registration that needs review, the other subjects run on, and the reviews open one after another at the end; approving one runs that subject's remaining steps. Off: no review.";
 pub const EL_MODEL_FROM_SUBJECT_LABEL: &str = "From each subject's settings";
 pub const EL_MODEL_FROM_SUBJECT_HOVER: &str = "Use the electrode model stored in each subject's settings file (prefs/sub-<id>_desc-uiprefs.mat). A subject without one fails its reconstruction with a message.";
 
@@ -926,7 +1000,7 @@ pub struct StageMeta {
     pub description: &'static str,
 }
 
-pub const STAGE_META: [StageMeta; 7] = [
+pub const STAGE_META: [StageMeta; 8] = [
     StageMeta {
         stage: Stage::Preprocess,
         id: "preprocess",
@@ -944,6 +1018,12 @@ pub const STAGE_META: [StageMeta; 7] = [
         id: "normalize",
         title: "Normalize to template",
         description: "Warp the anatomy into template (MNI) space.",
+    },
+    StageMeta {
+        stage: Stage::Brainshift,
+        id: "brainshift",
+        title: "Brain-shift correction",
+        description: "Correct the post-operative image for brain shift near the deep brain structures (Lead-DBS's subcortical refine). Off unless ticked; the result is reviewed before it is used.",
     },
     StageMeta {
         stage: Stage::Reconstruct,
@@ -1134,9 +1214,24 @@ pub fn stage_status(
                 (StageState::NeedsUpstream, "Needs normalized anatomy")
             }
         }
-        Stage::Bids | Stage::Precoreg | Stage::Brainshift | Stage::Refine => {
-            (StageState::Ready, "")
+        Stage::Brainshift => {
+            if r.has_brainshift {
+                (StageState::Ready, "Output already present")
+            } else if let Some(why) = coregister_engine_blocker(s.coregister_engine, r) {
+                (StageState::Blocked, why)
+            } else if reach.norm_postop {
+                (
+                    StageState::Ready,
+                    "Corrects the post-operative image for brain shift near the deep brain structures",
+                )
+            } else {
+                (
+                    StageState::NeedsUpstream,
+                    "Needs the coregistered post-operative image and the normalization",
+                )
+            }
         }
+        Stage::Bids | Stage::Precoreg | Stage::Refine => (StageState::Ready, ""),
         Stage::Visualize => {
             if r.has_scene_manifest {
                 (StageState::Ready, "Scene manifest already present")
@@ -1203,7 +1298,14 @@ mod tests {
     #[test]
     fn default_settings_select_the_work_sequence() {
         let s = StageSettings::default();
-        assert_eq!(s.selected_stages(), Stage::work_sequence().to_vec());
+        let want: Vec<Stage> = Stage::work_sequence()
+            .iter()
+            .copied()
+            .filter(|s| *s != Stage::Brainshift)
+            .collect();
+        assert_eq!(s.selected_stages(), want);
+        assert!(!s.run_brainshift);
+        assert_eq!(s.brainshift_mask, BrainshiftMaskChoice::Coarse);
         assert!(s.norm_multispectral);
         assert_eq!(s.review_mode, ReviewMode::DuringRun);
         assert!(!s.el_model_from_subject);
@@ -1934,5 +2036,44 @@ mod tests {
         s.overwrite_results = true;
         let runnable = s.selected_runnable_stages(&r);
         assert!(s.selection_blockers(&r, &runnable).is_empty());
+    }
+    #[test]
+    fn the_brainshift_step_is_opt_in_and_needs_the_normalization() {
+        let mut s = StageSettings::default();
+        s.set_all(true);
+        assert!(!s.selected(Stage::Brainshift));
+        s.set_selected(Stage::Brainshift, true);
+        assert!(s.run_brainshift);
+        assert!(s.selected_stages().contains(&Stage::Brainshift));
+        let empty = PipelineReadiness::default();
+        assert!(s
+            .only(Stage::Brainshift)
+            .unreachable_stages(&empty)
+            .contains(&Stage::Brainshift));
+        let subject = PipelineReadiness {
+            has_bids_dir: true,
+            has_subject: true,
+            template_exists: true,
+            ..PipelineReadiness::default()
+        };
+        let (state, _) =
+            stage_status_detail(Stage::Brainshift, &s.only(Stage::Brainshift), &subject);
+        assert_eq!(state, StageState::NeedsUpstream);
+        let done = PipelineReadiness {
+            has_brainshift: true,
+            ..subject.clone()
+        };
+        let (_, text) = stage_status_detail(Stage::Brainshift, &s.only(Stage::Brainshift), &done);
+        assert_eq!(text, "Output already present");
+        s.brainshift_mask = BrainshiftMaskChoice::CoarseFine;
+        let req = s.run_request(&[Stage::Brainshift], None).expect("request");
+        assert_eq!(req.brainshift_mask, BrainshiftMaskChoice::CoarseFine);
+        assert_eq!(
+            BrainshiftMaskChoice::from_value("none"),
+            Some(BrainshiftMaskChoice::None)
+        );
+        assert_eq!(BrainshiftMaskChoice::from_value("fine"), None);
+        s.set_all(false);
+        assert!(!s.selected(Stage::Brainshift));
     }
 }

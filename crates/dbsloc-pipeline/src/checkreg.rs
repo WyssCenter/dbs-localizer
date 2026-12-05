@@ -29,6 +29,7 @@ pub const SKIP_NO_DISPLAY_ENV: &str = "DBSLOC_CHECKREG_SKIP_NO_DISPLAY";
 pub enum GateError {
     QcPending { stage: String, manifest: String },
     Message(String),
+    Recompute(crate::options::BrainshiftMask),
 }
 
 impl std::fmt::Display for GateError {
@@ -38,6 +39,11 @@ impl std::fmt::Display for GateError {
                 write!(f, "{stage}: qc not approved — {manifest}")
             }
             GateError::Message(m) => f.write_str(m),
+            GateError::Recompute(mask) => write!(
+                f,
+                "brainshift: the review asked to compute the correction again with the mask {}",
+                mask.as_str()
+            ),
         }
     }
 }
@@ -49,6 +55,9 @@ impl From<GateError> for crate::error::PipelineError {
                 crate::error::PipelineError::QcPending { stage, manifest }
             }
             GateError::Message(m) => crate::error::PipelineError::Message(m),
+            other @ GateError::Recompute(_) => {
+                crate::error::PipelineError::Message(other.to_string())
+            }
         }
     }
 }
@@ -78,6 +87,7 @@ pub enum ReviewOutcome {
     Decided,
     Cancelled,
     Failed(String),
+    Recompute(crate::options::BrainshiftMask),
 }
 
 pub type ReviewHook = dyn Fn(&ReviewRequest, Option<&AtomicBool>) -> ReviewOutcome + Send + Sync;
@@ -496,6 +506,14 @@ pub fn viewer_and_gate_slides(
                     "{err_prefix}: review failed: {msg}"
                 )));
             }
+            ReviewOutcome::Recompute(mask) if stage == Stage::Brainshift => {
+                return Err(GateError::Recompute(mask));
+            }
+            ReviewOutcome::Recompute(_) => {
+                return Err(GateError::Message(format!(
+                    "{err_prefix}: review failed: computing again is offered only for the brain-shift correction"
+                )));
+            }
         }
     } else {
         external_gate(sub, err_prefix, interactive, env, cancel, tx)?;
@@ -872,6 +890,17 @@ pub fn prepare_review(
             let dir = derivatives::checkreg_dir(&normalization_root(sub));
             ("norm", mlog, specs, dir)
         }
+        Stage::Brainshift => {
+            let paths = crate::brainshift::review_paths(sub)
+                .filter(|p| p.anat_anchor.is_file())
+                .ok_or_else(|| {
+                    "brainshift: checkreg: no brain-shift images on disk; run the brain-shift step first"
+                        .to_owned()
+                })?;
+            let specs = brainshift_slide_specs(&paths);
+            let dir = derivatives::checkreg_dir(&brainshift_root(sub));
+            ("brainshift", paths.log_method, specs, dir)
+        }
         other => {
             return Err(format!(
                 "{}: no registration review for this stage",
@@ -915,6 +944,25 @@ pub fn run_brainshift_checkreg(
         return Ok(());
     }
     let mlog = bs.log_method.clone();
+    let specs = brainshift_slide_specs(bs);
+    let dir = derivatives::checkreg_dir(&brainshift_root(sub));
+    let env = GateEnv::from_setup(review);
+    build_slides_with(sub, &specs, &dir, &env.png)
+        .map_err(|e| GateError::Message(prefixed(e, "brainshift")))?;
+    viewer_and_gate_slides(
+        sub,
+        "brainshift",
+        &mlog,
+        !opts.headless,
+        &env,
+        &specs,
+        cancel,
+        tx,
+    )
+}
+
+fn brainshift_slide_specs(bs: &BrainshiftPaths) -> Vec<SlideSpec> {
+    let mlog = bs.log_method.clone();
     let mut specs = vec![SlideSpec {
         moving: absolute(&bs.anat_moving),
         fixed: absolute(&bs.anat_anchor),
@@ -933,20 +981,7 @@ pub fn run_brainshift_checkreg(
             preproc: false,
         });
     }
-    let dir = derivatives::checkreg_dir(&brainshift_root(sub));
-    let env = GateEnv::from_setup(review);
-    build_slides_with(sub, &specs, &dir, &env.png)
-        .map_err(|e| GateError::Message(prefixed(e, "brainshift")))?;
-    viewer_and_gate_slides(
-        sub,
-        "brainshift",
-        &mlog,
-        !opts.headless,
-        &env,
-        &specs,
-        cancel,
-        tx,
-    )
+    specs
 }
 
 #[cfg(test)]
@@ -991,6 +1026,30 @@ mod tests {
             review: None,
             png: PngWriter::Viz,
         }
+    }
+
+    #[test]
+    fn a_recompute_answer_reaches_only_the_brainshift_gate() {
+        let (root, sub) = gate_subject("recompute");
+        let log = root.join("log.json");
+        std::fs::write(&log, r#"{"approval": 0}"#).unwrap();
+        let mut e = env(true, false, None);
+        e.review = Some(Arc::new(|_r: &ReviewRequest, _c: Option<&AtomicBool>| {
+            ReviewOutcome::Recompute(crate::options::BrainshiftMask::None)
+        }));
+        let got = viewer_and_gate_slides(&sub, "brainshift", &log, true, &e, &[], None, None);
+        assert_eq!(
+            got,
+            Err(GateError::Recompute(crate::options::BrainshiftMask::None))
+        );
+        let err = crate::error::PipelineError::from(got.unwrap_err()).to_string();
+        assert!(err.contains("again with the mask none"), "{err}");
+        let got = viewer_and_gate_slides(&sub, "coreg", &log, true, &e, &[], None, None);
+        assert!(
+            matches!(&got, Err(GateError::Message(m)) if m.contains("only for the brain-shift")),
+            "{got:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

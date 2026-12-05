@@ -734,6 +734,31 @@ fn mask_files(
     }
 }
 
+pub fn missing_mask(
+    leaddbs_dir: Option<&Path>,
+    template: Option<&Path>,
+    mask: BrainshiftMask,
+) -> Option<&'static str> {
+    let space = template.map_or_else(
+        || MASK_SPACE.to_owned(),
+        crate::template_catalog::infer_space,
+    );
+    let masks = subcortical_mask::resolve_installed(leaddbs_dir, &space);
+    mask_files(&masks, mask)
+        .into_iter()
+        .find(|(_, p)| !p.is_file())
+        .map(|(name, _)| name)
+}
+
+pub fn options_for_result(opts: &RunOptions, result: &str) -> Option<RunOptions> {
+    let mask = result.strip_prefix("ok:brainshift:")?.split(':').next()?;
+    let mask = BrainshiftMask::parse(mask).ok()?;
+    (mask != opts.brainshift_mask).then(|| RunOptions {
+        brainshift_mask: mask,
+        ..opts.clone()
+    })
+}
+
 pub fn lock_extra_inputs(opts: &RunOptions) -> Vec<PathBuf> {
     let Some(template) = opts.normalization_template.as_deref() else {
         return Vec::new();
@@ -1347,6 +1372,37 @@ fn run_with(
     cancel: Option<&AtomicBool>,
     tx: Option<&mpsc::Sender<RunEvent>>,
 ) -> PipelineResult<StageOutcome> {
+    let mut current = opts.clone();
+    while let Some(mask) =
+        compute_once(sub, &current, inputs, &mut reg, config, review, cancel, tx)?
+    {
+        log(
+            tx,
+            format!(
+                "dbsloc: note: brainshift: computing the correction again with the mask {}, as asked in the review",
+                mask.as_str()
+            ),
+        );
+        current.brainshift_mask = mask;
+    }
+    Ok(StageOutcome::done(format!(
+        "ok:brainshift:{}:{}",
+        current.brainshift_mask.as_str(),
+        reg.resolution.as_str()
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_once(
+    sub: &Subject,
+    opts: &RunOptions,
+    inputs: &Inputs,
+    reg: &mut RegChoice,
+    config: &Config,
+    review: Option<&crate::checkreg::ReviewSetup>,
+    cancel: Option<&AtomicBool>,
+    tx: Option<&mpsc::Sender<RunEvent>>,
+) -> PipelineResult<Option<BrainshiftMask>> {
     let ants = match reg.engine {
         None => Some(crate::stage_impl::require_binary(
             "antsRegistration",
@@ -1373,7 +1429,7 @@ fn run_with(
                         .map_err(|_| PipelineError::Message(e.to_string()))?;
                     let note = format!("{e}; the step runs on ANTs");
                     log(tx, format!("dbsloc: note: {note}"));
-                    reg = RegChoice {
+                    *reg = RegChoice {
                         requested: reg.requested,
                         resolution: Resolution::Ants { reason: Some(note) },
                         engine: None,
@@ -1400,7 +1456,7 @@ fn run_with(
         &instore,
         &converted,
         &matrix,
-        &reg,
+        reg,
         registered.extra,
         &schedule,
         cancel,
@@ -1414,6 +1470,10 @@ fn run_with(
             log_method: derivatives::brainshift_method_log(sub),
         };
         let gate = crate::checkreg::run_brainshift_checkreg(sub, opts, &paths, review, cancel, tx);
+        if let Err(crate::checkreg::GateError::Recompute(mask)) = gate {
+            crate::checkreg::set_approval(&paths.log_method, "brainshift", None, false, false)?;
+            return Ok(Some(mask));
+        }
         let synced = sync_switch(
             &paths.log_method,
             crate::checkreg::method_log_allows_continue(&paths.log_method),
@@ -1421,11 +1481,37 @@ fn run_with(
         gate.map_err(PipelineError::from)?;
         synced?;
     }
-    Ok(StageOutcome::done(format!(
-        "ok:brainshift:{}:{}",
-        opts.brainshift_mask.as_str(),
-        reg.resolution.as_str()
-    )))
+    Ok(None)
+}
+
+pub fn review_paths(sub: &Subject) -> Option<crate::checkreg::BrainshiftPaths> {
+    let postop = [Postop::Ct, Postop::Mri]
+        .into_iter()
+        .find(|p| moving_image(sub, *p).is_file())?;
+    Some(crate::checkreg::BrainshiftPaths {
+        anat_moving: moving_image(sub, postop),
+        anat_anchor: derivatives::brainshift_anchor_image(sub),
+        anat_scrf: Some(scrf_image(sub, postop)),
+        log_method: derivatives::brainshift_method_log(sub),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReviewSummary {
+    pub mask: Option<BrainshiftMask>,
+    pub shift_mean_mm: Option<f64>,
+    pub shift_max_mm: Option<f64>,
+}
+
+pub fn review_summary(method_log: &Path) -> Option<ReviewSummary> {
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(method_log).ok()?).ok()?;
+    let shift = rec.get("shift_mm");
+    let read = |k: &str| shift.and_then(|s| s.get(k)).and_then(Value::as_f64);
+    Some(ReviewSummary {
+        mask: recorded_mask(&rec),
+        shift_mean_mm: read("mean"),
+        shift_max_mm: read("max"),
+    })
 }
 
 fn moving_image(sub: &Subject, postop: Postop) -> PathBuf {

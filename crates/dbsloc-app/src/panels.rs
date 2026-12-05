@@ -35,12 +35,13 @@ use crate::app::{tokens, DbslocAppState, RunProgress, StageRunStatus};
 pub use dbsloc_ui::{
     ants_programs_needed, finer_disabled_hover, finer_selection_warning, finer_than_voxel,
     grid_size_text, norm_custom_range, precoreg_needed, registration_method_label,
-    stage_status_detail, stages_with_precoreg, stepped_grid_text, ImageKind, ImageRow, LeadReview,
-    MetalContrast, NormResolution, PipelineReadiness, RecoSideSummary, ReconMethod,
-    RegistrationEngine, RegistrationReview, ReviewMode, RunRequest, StageMeta, StageSettings,
-    StageState, SubjectResult, UpstreamReviewWarning, EL_MODEL_FROM_SUBJECT_HOVER,
-    EL_MODEL_FROM_SUBJECT_LABEL, REVIEW_MODE_HOVER, REVIEW_MODE_LABEL, REVIEW_REGISTRATIONS_HOVER,
-    REVIEW_REGISTRATIONS_LABEL, STAGE_META,
+    stage_status_detail, stages_with_precoreg, stepped_grid_text, BrainshiftMaskChoice, ImageKind,
+    ImageRow, LeadReview, MetalContrast, NormResolution, PipelineReadiness, RecoSideSummary,
+    ReconMethod, RegistrationEngine, RegistrationReview, ReviewMode, RunRequest, StageMeta,
+    StageSettings, StageState, SubjectResult, UpstreamReviewWarning, BRAINSHIFT_MASK_HOVER,
+    BRAINSHIFT_MASK_LABEL, EL_MODEL_FROM_SUBJECT_HOVER, EL_MODEL_FROM_SUBJECT_LABEL,
+    REVIEW_MODE_HOVER, REVIEW_MODE_LABEL, REVIEW_REGISTRATIONS_HOVER, REVIEW_REGISTRATIONS_LABEL,
+    STAGE_META,
 };
 
 /// One body-text line height — the layout unit for this GUI.
@@ -759,6 +760,15 @@ pub(crate) fn scan_readiness(
             .is_some_and(|s| dbsloc_pipeline::derivatives::methods_log(s).is_file()),
         coreg_review: reviews.0,
         norm_review: reviews.1,
+        has_brainshift: resolved.as_ref().is_some_and(|s| {
+            dbsloc_pipeline::derivatives::brainshift_method_log(s).is_file()
+                && dbsloc_pipeline::derivatives::brainshift_transform(s, "converted").is_file()
+        }),
+        brainshift_review: resolved
+            .as_ref()
+            .map_or(RegistrationReview::NotReviewed, |s| {
+                review_of(s, Stage::Brainshift)
+            }),
         images: resolved.as_ref().map(subject_images).unwrap_or_default(),
         auto_postop_is_ct: resolved
             .as_ref()
@@ -1241,6 +1251,7 @@ pub struct StagePanel {
     pub refine_activity: RefineActivity,
     pub norm_refine_activity: RefineActivity,
     pub run_wait: Option<&'static str>,
+    pub scroll_to_card: Option<Stage>,
     /// Graphics status and the driver notice, shared with the start screen.
     pub gpu_help: crate::gpu_status::GpuHelp,
     pub batch: BatchInfo,
@@ -1279,7 +1290,8 @@ impl StagePanel {
             )
         } else {
             let runnable = state.stage.selected_runnable_stages(readiness);
-            let blockers = state.stage.selection_blockers(readiness, &runnable);
+            let mut blockers = state.stage.selection_blockers(readiness, &runnable);
+            blockers.extend(brainshift_mask_blocker(state, readiness, &runnable));
             (
                 runnable,
                 blockers,
@@ -1432,6 +1444,7 @@ impl StagePanel {
                 self.running,
                 self.norm_refine_activity,
             );
+            let card_top = ui.cursor().top();
             let card = stage_card(
                 ui,
                 meta,
@@ -1471,6 +1484,14 @@ impl StagePanel {
             );
             if card != CardAction::None {
                 *action = card_to_panel_action(card, meta.stage);
+            }
+            if self.scroll_to_card == Some(meta.stage) {
+                let rect = egui::Rect::from_x_y_ranges(
+                    ui.min_rect().x_range(),
+                    card_top..=ui.cursor().top(),
+                );
+                ui.scroll_to_rect(rect, Some(egui::Align::Max));
+                self.scroll_to_card = None;
             }
 
             state.stage.set_selected(meta.stage, selected);
@@ -1662,9 +1683,15 @@ impl StagePanel {
         if !blockers.is_empty() {
             ui.add_space(unit * 0.3);
             callout(ui, pal.warn, "Before this run can start", |ui| {
-                for b in blockers {
-                    status_chip(ui, "⚠", b, pal.warn);
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("pipeline_blockers")
+                    .max_height(unit * BLOCKERS_MAX_LINES)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for b in blockers {
+                            status_chip(ui, "⚠", b, pal.warn);
+                        }
+                    });
                 if !unreachable.is_empty() {
                     ui.add_space(unit * 0.2);
                     if ui
@@ -1999,9 +2026,116 @@ pub(crate) fn stage_options(
             );
             atlases_dir_row(ui, state);
         }
-        Stage::Bids | Stage::Precoreg | Stage::Brainshift | Stage::Refine => {}
+        Stage::Brainshift => brainshift_options(ui, state),
+        Stage::Bids | Stage::Precoreg | Stage::Refine => {}
     }
     browse
+}
+
+const BLOCKERS_MAX_LINES: f32 = 8.0;
+
+fn screenshot_open_options() -> bool {
+    crate::app::screenshot_mode()
+        && std::env::var_os("DBSLOC_APP_SCREENSHOT_FOLD_UNSELECTED").is_some()
+}
+
+pub(crate) fn fold_unselected_cards(ctx: &egui::Context, settings: &StageSettings) {
+    for meta in &STAGE_META {
+        let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ctx,
+            egui::Id::new(("step_card", meta.id)),
+            true,
+        );
+        fold.set_open(settings.selected(meta.stage));
+        fold.store(ctx);
+    }
+}
+
+const SCENE_BRAINSHIFT_STALE_HOVER: &str = "The reconstruction file was built with another brain-shift correction state than the subject has now (switched on, switched off or computed again). The leads are drawn as the file has them until Reconstruct runs again.";
+
+const BRAINSHIFT_MASKS_NOTE: &str = "The subcortical masks are read from the Lead-DBS folder below, the same setting as in the Visualize step.";
+
+type MaskCheckKey = (Option<PathBuf>, Option<String>, BrainshiftMaskChoice);
+
+type MaskCheck = (MaskCheckKey, Option<&'static str>, std::time::Instant);
+
+static MASK_CHECK: std::sync::Mutex<Option<MaskCheck>> = std::sync::Mutex::new(None);
+
+const MASK_CHECK_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn brainshift_missing_mask(state: &DbslocAppState) -> Option<&'static str> {
+    let key: MaskCheckKey = (
+        state.stage.leaddbs_atlases_dir.clone(),
+        state.normalization_template.clone(),
+        state.stage.brainshift_mask,
+    );
+    let mut cache = MASK_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, missing, at)) = cache.as_ref() {
+        if *k == key && at.elapsed() < MASK_CHECK_MAX_AGE {
+            return *missing;
+        }
+    }
+    let mask = dbsloc_pipeline::options::BrainshiftMask::parse(key.2.value()).unwrap_or_default();
+    let missing = dbsloc_pipeline::brainshift::missing_mask(
+        key.0.as_deref(),
+        key.1.as_deref().map(Path::new),
+        mask,
+    );
+    *cache = Some((key, missing, std::time::Instant::now()));
+    missing
+}
+
+fn brainshift_mask_text(name: &str) -> String {
+    format!(
+        "The brain-shift correction needs the {name} subcortical mask of a Lead-DBS installation: choose the Lead-DBS atlases directory below, or the mask {}.",
+        BrainshiftMaskChoice::None.label()
+    )
+}
+
+pub(crate) fn brainshift_mask_blocker(
+    state: &DbslocAppState,
+    readiness: &PipelineReadiness,
+    runnable: &[Stage],
+) -> Option<String> {
+    if !runnable.contains(&Stage::Brainshift) || readiness.has_brainshift {
+        return None;
+    }
+    brainshift_missing_mask(state).map(brainshift_mask_text)
+}
+
+fn brainshift_options(ui: &mut egui::Ui, state: &mut DbslocAppState) {
+    ui.horizontal(|ui| {
+        ui.add(egui::Label::new(format!("{BRAINSHIFT_MASK_LABEL}:")).selectable(false))
+            .on_hover_text(BRAINSHIFT_MASK_HOVER);
+        let current = state.stage.brainshift_mask;
+        egui::ComboBox::from_id_salt("brainshift_mask")
+            .selected_text(current.label())
+            .show_ui(ui, |ui| {
+                for choice in BrainshiftMaskChoice::ALL {
+                    ui.selectable_value(&mut state.stage.brainshift_mask, choice, choice.label())
+                        .on_hover_text(choice.hover());
+                }
+            })
+            .response
+            .on_hover_text(BRAINSHIFT_MASK_HOVER);
+    });
+    let pal = palette(ui);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(BRAINSHIFT_MASKS_NOTE)
+                .small()
+                .color(pal.text_muted),
+        )
+        .wrap(),
+    )
+    .on_hover_text(BRAINSHIFT_MASK_HOVER);
+    if let Some(name) = brainshift_missing_mask(state) {
+        ui.add(
+            egui::Label::new(egui::RichText::new(brainshift_mask_text(name)).color(pal.warn))
+                .wrap(),
+        );
+    }
+    atlases_dir_row(ui, state);
 }
 
 pub(crate) const POSTOP_MODALITY_HOVER: &str = "Used only when the subject has both a post-op      CT and a post-op MRI: which of them localizes the leads. A subject with only one of them      always uses that one. Automatic takes the CT unless the subject's Lead-DBS settings choose      the MRI.";
@@ -2853,6 +2987,7 @@ pub(crate) fn stage_output_folder(stage: Stage) -> Option<&'static str> {
         Stage::Preprocess => Some("preprocessing"),
         Stage::Coregister => Some("coregistration"),
         Stage::Normalize => Some("normalization"),
+        Stage::Brainshift => Some("brainshift"),
         Stage::Reconstruct | Stage::Orientation => Some("reconstruction"),
         Stage::Vat => Some("stimulations"),
         _ => None,
@@ -2885,6 +3020,9 @@ pub(crate) fn stage_folder_hover(stage: Stage) -> &'static str {
         }
         Stage::Normalize => {
             "Open the folder with the normalized images and the normalization transforms (affine .mat and warp fields) in the file manager"
+        }
+        Stage::Brainshift => {
+            "Open the folder with the brain-shift corrected images, the review slides and the correction transform in the file manager"
         }
         Stage::Reconstruct | Stage::Orientation => {
             "Open the folder with the electrode reconstruction (.json and the Lead-DBS compatible .mat) in the file manager"
@@ -3389,7 +3527,7 @@ pub(crate) fn stage_card(
             if is_selected && meta.stage != Stage::Vat {
                 ui.add_space(unit * 0.2);
                 let (salt, open) = match mode {
-                    CardMode::Selectable => (meta.id.to_owned(), false),
+                    CardMode::Selectable => (meta.id.to_owned(), screenshot_open_options()),
                     CardMode::Guided { open_options } => (format!("{}_guided", meta.id), open_options),
                 };
                 egui::CollapsingHeader::new("Options")
@@ -4284,7 +4422,31 @@ fn source_choices(src: &BackdropSource, persisted_id: Option<&str>) -> Vec<Backd
     backdrop_choices(&src.options, &entries, persisted_id)
 }
 
-type LoadedScene = (String, Scene3DPayload, BackdropSource, Vec<BackdropChoice>);
+type LoadedScene = (
+    String,
+    Scene3DPayload,
+    BackdropSource,
+    Vec<BackdropChoice>,
+    Option<String>,
+);
+
+fn scene_brainshift_warning(
+    bids_root: &str,
+    output_dir: Option<&Path>,
+    subject: Option<&str>,
+    manifest: &SceneManifestV1,
+) -> Option<String> {
+    let sub = subject
+        .filter(|s| !s.is_empty() && !bids_root.is_empty())
+        .and_then(|s| {
+            dbsloc_pipeline::bids::resolve_subject_in(Path::new(bids_root), output_dir, s, true)
+                .ok()
+        })
+        .filter(|sub| same_subject(&sub.subj_id, &manifest.subj_id))?;
+    dbsloc_pipeline::brainshift::reconstruction_matches_switch(&sub)
+        .err()
+        .map(|why| format!("The leads shown are out of date: {why}. Run Reconstruct again."))
+}
 type ManifestLoadMsg = (u64, Result<LoadedScene, String>);
 type ManifestLoadRx = mpsc::Receiver<ManifestLoadMsg>;
 
@@ -4306,6 +4468,7 @@ pub struct ScenePanel {
     loaded_manifest: Option<PathBuf>,
     loading_manifest: Option<PathBuf>,
     last_error: Option<String>,
+    stale_warning: Option<String>,
     loading: bool,
     load_generation: u64,
     pending: Option<ManifestLoadRx>,
@@ -4679,7 +4842,8 @@ impl ScenePanel {
                     return;
                 }
                 match res {
-                    Ok((sid, payload, source, choices)) => {
+                    Ok((sid, payload, source, choices, stale)) => {
+                        self.stale_warning = stale;
                         let title = format!("Scene — {sid}");
                         let saved_layers =
                             self.embedded.as_ref().map(|a| a.payload.layer_settings());
@@ -4772,8 +4936,14 @@ impl ScenePanel {
                             ),
                         };
                         let choices = source_choices(&source, persisted.as_deref());
+                        let stale = scene_brainshift_warning(
+                            &bids,
+                            output.as_deref(),
+                            subject.as_deref(),
+                            &m,
+                        );
                         Scene3DPayload::from_manifest_fast(&m)
-                            .map(|p| (sid, p, source, choices))
+                            .map(|p| (sid, p, source, choices, stale))
                             .map_err(|e| e.to_string())
                     });
             let _ = tx.send((generation, res));
@@ -4931,6 +5101,16 @@ impl ScenePanel {
                 ui.add(egui::Spinner::new().size(unit));
                 ui.label("Reading the scene manifest and the template volume…");
             });
+        }
+        if let Some(stale) = self
+            .stale_warning
+            .as_deref()
+            .filter(|_| self.embedded.is_some())
+        {
+            ui.add(
+                egui::Label::new(egui::RichText::new(format!("⚠ {stale}")).color(pal.warn)).wrap(),
+            )
+            .on_hover_text(SCENE_BRAINSHIFT_STALE_HOVER);
         }
         if let Some(err) = self.last_error.clone() {
             callout(ui, pal.err, "✖  The scene could not be loaded", |ui| {

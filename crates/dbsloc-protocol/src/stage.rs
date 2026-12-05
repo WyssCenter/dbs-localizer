@@ -41,10 +41,11 @@ const ALL: [Stage; 11] = [
     Stage::Visualize,
 ];
 
-const WORK: [Stage; 7] = [
+const WORK: [Stage; 8] = [
     Stage::Preprocess,
     Stage::Coregister,
     Stage::Normalize,
+    Stage::Brainshift,
     Stage::Reconstruct,
     Stage::Orientation,
     Stage::Vat,
