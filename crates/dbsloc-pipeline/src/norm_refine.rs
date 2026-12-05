@@ -57,6 +57,198 @@ pub fn stage_outcome(opts: &RunOptions) -> StageOutcome {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateRequest {
+    pub bids_dir: PathBuf,
+    pub output_dir: Option<PathBuf>,
+    pub subj_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GateOutcome {
+    Saved { corrections: usize, frame: Frame },
+    NoChange,
+    Deferred,
+    Cancelled,
+    Failed(String),
+}
+
+pub type RefineHook =
+    dyn Fn(&GateRequest, Option<&std::sync::atomic::AtomicBool>) -> GateOutcome + Send + Sync;
+
+pub const NO_CHANGE_RESULT: &str = "skip:refine: no change";
+pub const DEFERRED_RESULT: &str =
+    "skip:refine: review after all subjects (open Refine normalization for this subject when the run has finished)";
+
+pub fn saved_result(corrections: usize, frame: Frame) -> String {
+    format!("ok:refine:{corrections}:{}", frame.as_str())
+}
+
+pub fn run_stage(
+    sub: &Subject,
+    opts: &RunOptions,
+    hook: Option<&RefineHook>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> PipelineResult<StageOutcome> {
+    if !opts.refine_normalization {
+        return Ok(off_outcome());
+    }
+    let Some(hook) = hook else {
+        return Ok(stage_outcome(opts));
+    };
+    norm_files(sub, opts)?;
+    let request = GateRequest {
+        bids_dir: opts.bids_dir.clone(),
+        output_dir: opts.output_dir.clone(),
+        subj_id: sub.subj_id.clone(),
+    };
+    match hook(&request, cancel) {
+        GateOutcome::Saved { corrections, frame } => {
+            Ok(StageOutcome::done(saved_result(corrections, frame)))
+        }
+        GateOutcome::NoChange => Ok(StageOutcome::skipped_as(
+            "Refine normalization was closed without changes",
+            NO_CHANGE_RESULT,
+        )),
+        GateOutcome::Deferred => Ok(StageOutcome::skipped_as(
+            "Refine normalization waits until the run of several subjects has finished",
+            DEFERRED_RESULT,
+        )),
+        GateOutcome::Cancelled => Err(PipelineError::Cancelled),
+        GateOutcome::Failed(msg) => Err(fail(format!("refine: {msg}"))),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ViewImage {
+    pub key: String,
+    pub label: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ViewRequest {
+    pub subj_id: String,
+    pub dataset_root: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<PathBuf>,
+    pub space: String,
+    pub frame: Frame,
+    pub forward_xfm: PathBuf,
+    pub inverse_xfm: PathBuf,
+    pub template_nii: PathBuf,
+    pub anchor_nii: Option<PathBuf>,
+    pub record: Option<Record>,
+    pub subject_images: Vec<ViewImage>,
+    pub template_images: Vec<ViewImage>,
+    pub atlas_sets: Vec<Value>,
+}
+
+fn view_image(key: &str, label: String, path: &Path) -> Option<ViewImage> {
+    path.is_file().then(|| ViewImage {
+        key: key.to_owned(),
+        label,
+        path: path.to_path_buf(),
+    })
+}
+
+pub fn view_request(sub: &Subject, opts: &RunOptions) -> PipelineResult<ViewRequest> {
+    let files = norm_files(sub, opts)?;
+    let record = read_record(&derivatives::refinement_record(sub))?;
+    let (forward_xfm, inverse_xfm) = if files.refined() {
+        (files.auto_forward.clone(), files.auto_inverse.clone())
+    } else {
+        (files.forward.clone(), files.inverse.clone())
+    };
+    let anchor = sub.anchor_in_use().filter(|p| p.is_file());
+    let mut subject_images = Vec::new();
+    if let Some(a) = anchor.as_deref() {
+        subject_images.extend(view_image(
+            &sub.anchor_modality,
+            format!("{} (pre-op)", sub.anchor_modality),
+            a,
+        ));
+    }
+    for (key, path) in sub.coreg.anat_preop.iter() {
+        if key != &sub.anchor_modality {
+            subject_images.extend(view_image(key, format!("{key} (pre-op)"), path));
+        }
+    }
+    for (key, path) in sub.coreg.anat_postop.iter() {
+        subject_images.extend(view_image(key, format!("{key} (post-op)"), path));
+    }
+    if subject_images.is_empty() {
+        return Err(fail(
+            "refine: E_REFINE_norm: the subject has no pre-op anchor image to show".to_owned(),
+        ));
+    }
+    let mut template_images = vec![ViewImage {
+        key: "T1w".to_owned(),
+        label: "Template T1w".to_owned(),
+        path: files.template.clone(),
+    }];
+    let t2 = crate::stage_impl::read_norm_channels(sub)
+        .and_then(|rec| crate::stage_impl::recorded_template(&rec, 1))
+        .filter(|p| p.is_file() && p != &files.template)
+        .or_else(|| {
+            files
+                .template
+                .parent()
+                .map(|d| d.join("t2.nii.gz"))
+                .filter(|p| p.is_file())
+        });
+    if let Some(t2) = t2 {
+        template_images.push(ViewImage {
+            key: "T2w".to_owned(),
+            label: "Template T2w".to_owned(),
+            path: t2,
+        });
+    }
+    let atlas_sets =
+        crate::atlas_catalog::atlas_lead_sets_json(&crate::atlas_catalog::discover_atlas_sets(
+            opts.leaddbs_atlases_dir.as_deref(),
+            &mut |_| {},
+        ));
+    Ok(ViewRequest {
+        subj_id: sub.subj_id.clone(),
+        dataset_root: opts.bids_dir.clone(),
+        output_dir: opts.output_dir.clone(),
+        space: files.space.clone(),
+        frame: record.as_ref().map_or(Frame::Template, |r| r.frame),
+        forward_xfm,
+        inverse_xfm,
+        template_nii: files.template.clone(),
+        anchor_nii: anchor,
+        record,
+        subject_images,
+        template_images,
+        atlas_sets,
+    })
+}
+
+pub fn convert_changes(
+    sub: &Subject,
+    opts: &RunOptions,
+    changes: &RecordChanges,
+    to: Frame,
+) -> PipelineResult<RecordChanges> {
+    let files = norm_files(sub, opts)?;
+    let (forward, inverse) = if files.refined() {
+        (&files.auto_forward, &files.auto_inverse)
+    } else {
+        (&files.forward, &files.inverse)
+    };
+    let record = merge_changes(None, changes, &files.space);
+    let converted = convert_frame(&record, to, &read_chain(forward)?, &read_chain(inverse)?)?;
+    Ok(RecordChanges {
+        frame: converted.frame,
+        stiffness: converted.stiffness,
+        field_spacing_mm: converted.field_spacing_mm,
+        corrections: converted.corrections,
+        converted_from: (changes.frame != to).then_some(changes.frame),
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefineState {
@@ -1261,6 +1453,7 @@ pub struct RecordChanges {
     pub stiffness: f64,
     pub field_spacing_mm: f64,
     pub corrections: Vec<Correction>,
+    pub converted_from: Option<Frame>,
 }
 
 pub fn merge_changes(existing: Option<&Record>, changes: &RecordChanges, space: &str) -> Record {
@@ -1340,10 +1533,11 @@ pub fn save_changes(
     let files = norm_files(sub, opts)?;
     let record_path = derivatives::refinement_record(sub);
     let existing = read_record(&record_path)?;
-    if let Some(r) = existing
-        .as_ref()
-        .filter(|r| r.frame != changes.frame && !r.corrections.is_empty())
-    {
+    if let Some(r) = existing.as_ref().filter(|r| {
+        r.frame != changes.frame
+            && !r.corrections.is_empty()
+            && changes.converted_from != Some(r.frame)
+    }) {
         return Err(fail(format!(
             "refine: E_REFINE_record: the record holds corrections in the {} frame but the view saved the {} frame; switch the frame first",
             r.frame.as_str(),

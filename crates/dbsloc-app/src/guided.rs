@@ -461,13 +461,19 @@ pub fn show(ui: &mut egui::Ui, inputs: GuidedInputs<'_>) -> GuidedOutput {
                     }
                 });
                 let text: &str = detail.as_deref().unwrap_or(text);
-                let card_review = card_review(
+                let mut card_review = card_review(
                     readiness,
                     &state.stage.only(stage),
                     stage,
                     panel.running,
                     panel.review_preparing,
                     panel.refine_activity,
+                );
+                card_review.norm_refine = crate::panels::card_norm_refine(
+                    readiness,
+                    stage,
+                    panel.running,
+                    panel.norm_refine_activity,
                 );
                 let (browse, card) = stage_body(
                     ui,

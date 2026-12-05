@@ -236,6 +236,18 @@ pub struct WarpRefineOutput {
     pub approve: bool,
     pub revert: bool,
     pub cancelled: bool,
+    pub switch_frame: Option<(RefineFrame, RecordEdit)>,
+    pub applied: Option<HostApplied>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostApplied {
+    Saved {
+        corrections: usize,
+        frame: RefineFrame,
+        approved: bool,
+    },
+    Reverted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -251,8 +263,6 @@ pub trait WarpRefineHost: Send + Sync {
     fn revert(&self) -> Result<String, String>;
 }
 
-pub type HostFactory = Box<dyn Fn(&WarpRefineRequest) -> Option<Arc<dyn WarpRefineHost>> + Send>;
-
 enum HostJob {
     Check(RecordEdit, bool),
     Save(RecordEdit, bool),
@@ -261,7 +271,7 @@ enum HostJob {
 
 enum HostDone {
     Checked(RecordEdit, bool, Option<FoldWarning>),
-    Saved(RecordEdit, String),
+    Saved(RecordEdit, bool, String),
     Reverted(String),
     Failed(&'static str, String),
 }
@@ -273,7 +283,7 @@ fn run_host_job(host: &dyn WarpRefineHost, job: HostJob) -> HostDone {
             Err(e) => HostDone::Failed("The corrections could not be checked", e),
         },
         HostJob::Save(record, approve) => match host.save(&record, approve) {
-            Ok(msg) => HostDone::Saved(record, msg),
+            Ok(msg) => HostDone::Saved(record, approve, msg),
             Err(e) => HostDone::Failed("The corrections could not be saved", e),
         },
         HostJob::Revert => match host.revert() {
@@ -903,6 +913,8 @@ pub struct WarpRefinePanel {
     table_note: Option<String>,
     tool_note: Option<String>,
     host: Option<Arc<dyn WarpRefineHost>>,
+    frame_switch: bool,
+    locked: Option<String>,
     job: Option<Receiver<HostDone>>,
     job_label: &'static str,
     job_title: &'static str,
@@ -1092,6 +1104,8 @@ impl WarpRefinePanel {
             table_note: None,
             tool_note: None,
             host: None,
+            frame_switch: false,
+            locked: None,
             job: None,
             job_label: "",
             job_title: "",
@@ -1109,6 +1123,44 @@ impl WarpRefinePanel {
 
     pub fn has_host(&self) -> bool {
         self.host.is_some()
+    }
+
+    pub fn set_frame_switch(&mut self, on: bool) {
+        self.frame_switch = on;
+    }
+
+    pub fn set_locked(&mut self, reason: Option<String>) {
+        if reason.is_some() && self.locked.is_none() {
+            self.cancel_pending();
+            self.tool = Tool::Crosshair;
+        }
+        self.locked = reason;
+    }
+
+    pub fn locked(&self) -> Option<&str> {
+        self.locked.as_deref()
+    }
+
+    pub fn can_switch_frame(&self) -> bool {
+        self.frame_switch
+            && self.locked.is_none()
+            && self.host.is_some()
+            && self.job.is_none()
+            && !self.worker.busy()
+            && self.queued.is_empty()
+    }
+
+    pub fn request_frame_switch(&mut self, to: RefineFrame) -> bool {
+        if to == self.frame || !self.can_switch_frame() {
+            return false;
+        }
+        self.cancel_pending();
+        self.out.switch_frame = Some((to, self.editor.record().clone()));
+        true
+    }
+
+    pub fn mark_unsaved(&mut self) {
+        self.editor.mark_unsaved();
     }
 
     pub fn tool(&self) -> Tool {
@@ -1365,6 +1417,9 @@ impl WarpRefinePanel {
     }
 
     pub fn undo(&mut self) -> bool {
+        if self.locked.is_some() {
+            return false;
+        }
         self.cancel_pending();
         if self.queued.pop_back().is_some() {
             return true;
@@ -1377,6 +1432,9 @@ impl WarpRefinePanel {
     }
 
     pub fn redo(&mut self) -> bool {
+        if self.locked.is_some() {
+            return false;
+        }
         self.cancel_pending();
         let done = self.editor.redo();
         if done {
@@ -1420,7 +1478,7 @@ impl WarpRefinePanel {
     }
 
     pub fn request_save(&mut self, approve: bool) {
-        if self.job.is_some() || (!approve && !self.editor.dirty()) {
+        if self.locked.is_some() || self.job.is_some() || (!approve && !self.editor.dirty()) {
             return;
         }
         self.cancel_pending();
@@ -1435,6 +1493,10 @@ impl WarpRefinePanel {
     }
 
     pub fn confirm_fold(&mut self, save: bool) {
+        if self.locked.is_some() {
+            self.fold_ask = None;
+            return;
+        }
         if let Some((_, record, approve)) = self.fold_ask.take() {
             if save {
                 self.spawn_job(HostJob::Save(record, approve), "Saving the corrections…");
@@ -1447,13 +1509,13 @@ impl WarpRefinePanel {
     }
 
     pub fn request_revert(&mut self) {
-        if self.job.is_none() {
+        if self.job.is_none() && self.locked.is_none() {
             self.revert_ask = true;
         }
     }
 
     pub fn confirm_revert(&mut self, revert: bool) {
-        if !std::mem::take(&mut self.revert_ask) || !revert {
+        if !std::mem::take(&mut self.revert_ask) || !revert || self.locked.is_some() {
             return;
         }
         if self.host.is_some() {
@@ -1516,11 +1578,17 @@ impl WarpRefinePanel {
             HostDone::Checked(record, approve, None) => {
                 self.spawn_job(HostJob::Save(record, approve), "Saving the corrections…");
             }
-            HostDone::Saved(record, msg) => {
+            HostDone::Saved(record, approved, msg) => {
                 self.editor.mark_saved_as(&record);
                 self.host_note = Some(msg);
+                self.out.applied = Some(HostApplied::Saved {
+                    corrections: record.corrections.iter().filter(|c| c.include).count(),
+                    frame: record.frame,
+                    approved,
+                });
             }
             HostDone::Reverted(msg) => {
+                self.out.applied = Some(HostApplied::Reverted);
                 self.editor.mark_unsaved();
                 self.host_note = Some(format!(
                     "{msg} The view still shows the corrections; Save applies them again."
@@ -2667,13 +2735,37 @@ impl WarpRefinePanel {
                 RefineFrame::Template => "The panes show the template grid; the subject image is pulled through the corrected normalization.",
                 RefineFrame::Native => "The panes show the subject's anchor image; the template and the atlas are pulled through the corrected inverse normalization.",
             };
-            ui.label(egui::RichText::new(self.frame.label()).strong())
-                .on_hover_text(hover);
+            if self.frame_switch && self.host.is_some() {
+                let idle = self.can_switch_frame();
+                let mut chosen = self.frame;
+                ui.add_enabled_ui(idle, |ui| {
+                    egui::ComboBox::from_id_salt("warp_refine_frame")
+                        .selected_text(self.frame.label())
+                        .show_ui(ui, |ui| {
+                            for f in [RefineFrame::Template, RefineFrame::Native] {
+                                ui.selectable_value(&mut chosen, f, f.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text(hover)
+                        .on_disabled_hover_text("Wait until the current fit or save has finished.");
+                });
+                if chosen != self.frame {
+                    self.request_frame_switch(chosen);
+                }
+            } else {
+                ui.label(egui::RichText::new(self.frame.label()).strong())
+                    .on_hover_text(hover);
+            }
         });
         ui.separator();
-        self.tools_ui(ui);
+        if let Some(why) = self.locked.clone() {
+            ui.add(egui::Label::new(egui::RichText::new(why).color(pal.warn)).wrap());
+        }
+        let unlocked = self.locked.is_none();
+        ui.add_enabled_ui(unlocked, |ui| self.tools_ui(ui));
         ui.separator();
-        self.corrections_ui(ui, &pal);
+        ui.add_enabled_ui(unlocked, |ui| self.corrections_ui(ui, &pal));
         ui.separator();
         ui.label(egui::RichText::new("Subject image").strong());
         let mut sel = self.subj_sel;
@@ -2857,7 +2949,7 @@ impl WarpRefinePanel {
             }
         }
         ui.separator();
-        self.advanced_ui(ui);
+        ui.add_enabled_ui(self.locked.is_none(), |ui| self.advanced_ui(ui));
         ui.separator();
         egui::CollapsingHeader::new("Keys and mouse")
             .default_open(false)
@@ -2873,10 +2965,7 @@ impl WarpRefinePanel {
                         }
                     });
             });
-        widgets::info_icon(
-            ui,
-            "Snap and the switch between the template and the native frame are not part of this view yet.",
-        );
+        widgets::info_icon(ui, "Snap is not part of this view yet.");
     }
 
     fn tools_ui(&mut self, ui: &mut egui::Ui) {
@@ -3149,8 +3238,17 @@ impl WarpRefinePanel {
 
     fn save_row(&mut self, ui: &mut egui::Ui) {
         let pal = ui_tokens::palette_for(ui);
-        let idle = self.job.is_none();
+        let idle = self.job.is_none() && self.locked.is_none();
         let dirty = self.editor.dirty();
+        let busy_why = self
+            .locked
+            .clone()
+            .unwrap_or_else(|| "Wait until the current check or save has finished.".to_owned());
+        let clean_why = if idle {
+            "There are no unsaved changes.".to_owned()
+        } else {
+            busy_why.clone()
+        };
         let h = ui.text_style_height(&egui::TextStyle::Button) * 1.8;
         let gap = ui.spacing().item_spacing.x;
         let w = ui.available_width();
@@ -3167,6 +3265,7 @@ impl WarpRefinePanel {
                 .on_hover_text(
                     "Save the corrections and apply them to the normalization (Ctrl + Enter).",
                 )
+                .on_disabled_hover_text(&clean_why)
                 .clicked()
             {
                 self.request_save(false);
@@ -3177,6 +3276,7 @@ impl WarpRefinePanel {
                     egui::Button::new("Save and approve").min_size(egui::vec2((w - gap) * 0.5, h)),
                 )
                 .on_hover_text("Save the corrections and approve the normalization.")
+                .on_disabled_hover_text(&busy_why)
                 .clicked()
             {
                 self.request_save(true);
@@ -3186,6 +3286,7 @@ impl WarpRefinePanel {
             if ui
                 .add_enabled(idle && dirty, egui::Button::new("Discard"))
                 .on_hover_text("Drop the changes since the last save.")
+                .on_disabled_hover_text(&clean_why)
                 .clicked()
             {
                 self.discard();
@@ -3193,6 +3294,7 @@ impl WarpRefinePanel {
             if ui
                 .add_enabled(idle, egui::Button::new("Revert to automatic normalization"))
                 .on_hover_text("Remove the saved correction from the normalization; asks first.")
+                .on_disabled_hover_text(&busy_why)
                 .clicked()
             {
                 self.request_revert();
@@ -3382,6 +3484,7 @@ mod tests {
         p: WarpRefinePanel,
         ctx: egui::Context,
         frame: u32,
+        applied: Vec<HostApplied>,
     }
 
     impl Session {
@@ -3394,6 +3497,7 @@ mod tests {
                 p,
                 ctx: egui::Context::default(),
                 frame: 0,
+                applied: Vec::new(),
             };
             s.settle();
             s
@@ -3407,7 +3511,8 @@ mod tests {
 
         fn settle(&mut self) {
             for _ in 0..800 {
-                let out = self.step(Vec::new());
+                let mut out = self.step(Vec::new());
+                self.applied.extend(out.applied.take());
                 assert_eq!(out, WarpRefineOutput::default());
                 if !self.p.is_busy() && self.frame > 2 {
                     return;
@@ -3687,6 +3792,14 @@ mod tests {
         assert_eq!(*host.calls.lock().unwrap(), vec!["check 2", "save 2 false"]);
         assert!(!s.p.is_dirty());
         assert_eq!(s.p.host_note(), Some("Saved 2 corrections."));
+        assert_eq!(
+            s.applied,
+            vec![HostApplied::Saved {
+                corrections: 2,
+                frame: RefineFrame::Template,
+                approved: false
+            }]
+        );
         s.p.request_save(true);
         s.settle();
         s.p.confirm_fold(false);
@@ -3732,6 +3845,7 @@ mod tests {
         s.p.confirm_revert(true);
         s.settle();
         assert!(s.p.is_dirty());
+        assert_eq!(s.applied.last(), Some(&HostApplied::Reverted));
         assert!(s
             .p
             .host_note()
@@ -3750,6 +3864,53 @@ mod tests {
             ]
         );
         assert!(!s.p.is_dirty());
+    }
+
+    #[test]
+    fn the_frame_switch_hands_the_record_to_the_application() {
+        let mut s = Session::new();
+        assert!(!s.p.request_frame_switch(RefineFrame::Native));
+        s.p.set_host(Some(Arc::new(Mock {
+            fold: false,
+            calls: Mutex::new(Vec::new()),
+        })));
+        assert!(!s.p.request_frame_switch(RefineFrame::Native));
+        s.p.set_frame_switch(true);
+        assert!(s.p.can_switch_frame());
+        assert!(!s.p.request_frame_switch(RefineFrame::Template));
+        let record = s.p.record().clone();
+        assert!(s.p.request_frame_switch(RefineFrame::Native));
+        let out = s.step(Vec::new());
+        assert_eq!(out.switch_frame, Some((RefineFrame::Native, record)));
+        s.settle();
+        assert!(!s.p.is_dirty());
+        s.p.mark_unsaved();
+        assert!(s.p.is_dirty());
+    }
+
+    #[test]
+    fn a_locked_view_changes_and_saves_nothing() {
+        let mut s = Session::new();
+        s.p.set_tool(Tool::FixedPoint);
+        s.click(s.at(5.0, -20.0));
+        s.settle();
+        let before = s.p.record().clone();
+        s.p.set_locked(Some("A run is in progress.".into()));
+        assert_eq!(s.p.locked(), Some("A run is in progress."));
+        assert_eq!(s.p.tool(), Tool::Crosshair);
+        s.p.set_frame_switch(true);
+        assert!(!s.p.can_switch_frame());
+        assert!(!s.p.undo());
+        s.click(s.at(10.0, -20.0));
+        s.settle();
+        s.p.request_save(true);
+        s.p.request_revert();
+        s.p.confirm_revert(true);
+        let out = s.step(Vec::new());
+        assert!(out.save.is_none() && !out.revert);
+        assert_eq!(s.p.record(), &before);
+        s.p.set_locked(None);
+        assert!(s.p.undo());
     }
 
     #[test]

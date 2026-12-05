@@ -460,6 +460,7 @@ pub struct StageSettings {
     /// Register T1w + T2w against the template together when the subject has a
     /// non-anchor T2w and a T2 template resolves. Default on, matching the CLI.
     pub norm_multispectral: bool,
+    pub refine_after_normalize: bool,
     /// Most processor threads the registration steps may use; `None` means all cores.
     #[serde(deserialize_with = "deserialize_threads")]
     pub ants_threads: Option<u32>,
@@ -526,6 +527,7 @@ impl Default for StageSettings {
             normalize_engine: RegistrationEngine::Auto,
             legacy_registration_engine: None,
             norm_multispectral: true,
+            refine_after_normalize: false,
             ants_threads: None,
             metal_contrast: MetalContrast::Dark,
             review_mode: ReviewMode::DuringRun,
@@ -796,6 +798,20 @@ impl StageSettings {
             .collect()
     }
 
+    pub fn with_refine(&self, stages: &[Stage]) -> Vec<Stage> {
+        let mut out: Vec<Stage> = stages
+            .iter()
+            .copied()
+            .filter(|s| *s != Stage::Refine)
+            .collect();
+        if self.refine_after_normalize && out.contains(&Stage::Normalize) {
+            out.push(Stage::Refine);
+            let order = Stage::default_sequence();
+            out.sort_by_key(|s| order.iter().position(|o| o == s));
+        }
+        out
+    }
+
     /// The pure mapping from the UI settings to the pipeline's run configuration.
     ///
     /// Returns `None` when there is nothing to run. No filesystem or pipeline
@@ -811,7 +827,7 @@ impl StageSettings {
             return None;
         }
         Some(RunRequest {
-            stages: stages.to_vec(),
+            stages: self.with_refine(stages),
             overwrite_approved: self.overwrite_results,
             stop_on_error: self.stop_on_error,
             open_viewer_after_reconstruct: self.open_viewer_after_reconstruct,
@@ -1138,6 +1154,38 @@ pub fn stage_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refine_after_normalize_adds_the_refine_step_only_with_normalize() {
+        let mut s = StageSettings::default();
+        assert!(!s.refine_after_normalize);
+        let req = s
+            .run_request(&[Stage::Normalize, Stage::Reconstruct], None)
+            .unwrap();
+        assert_eq!(req.stages, [Stage::Normalize, Stage::Reconstruct]);
+        s.refine_after_normalize = true;
+        let req = s
+            .run_request(
+                &[Stage::Coregister, Stage::Normalize, Stage::Reconstruct],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            req.stages,
+            [
+                Stage::Coregister,
+                Stage::Normalize,
+                Stage::Refine,
+                Stage::Reconstruct
+            ]
+        );
+        assert_eq!(
+            s.with_refine(&[Stage::Refine, Stage::Reconstruct]),
+            [Stage::Reconstruct]
+        );
+        let back: StageSettings = serde_json::from_str("{}").unwrap();
+        assert!(!back.refine_after_normalize);
+    }
 
     fn full_readiness() -> PipelineReadiness {
         PipelineReadiness {

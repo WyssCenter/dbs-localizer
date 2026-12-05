@@ -8,16 +8,20 @@ use dbsloc_pipeline::bids::Subject;
 use dbsloc_pipeline::norm_refine::{self, Correction, Frame, RecordChanges, RefineReport};
 use dbsloc_pipeline::options::RunOptions;
 use dbsloc_viz::warp_refine_app::{
-    FoldWarning, RecordEdit, RefineFrame, WarpRefineHost, WarpRefineRequest,
+    CorrectionEdit, FoldWarning, RecordEdit, RefineFrame, WarpRefineHost, WarpRefineRequest,
 };
 
 pub struct PipelineHost {
     root: PathBuf,
     output_dir: Option<PathBuf>,
     subj_id: String,
+    converted_from: Option<Frame>,
 }
 
-pub fn host_for(req: &WarpRefineRequest) -> Option<Arc<dyn WarpRefineHost>> {
+pub fn host_converted(
+    req: &WarpRefineRequest,
+    converted_from: Option<Frame>,
+) -> Option<Arc<dyn WarpRefineHost>> {
     let root = req.dataset_root.as_deref()?;
     Some(Arc::new(PipelineHost {
         root: dbsloc_pipeline::paths::absolute(root),
@@ -26,15 +30,43 @@ pub fn host_for(req: &WarpRefineRequest) -> Option<Arc<dyn WarpRefineHost>> {
             .as_deref()
             .map(dbsloc_pipeline::paths::absolute),
         subj_id: req.subj_id.clone(),
+        converted_from,
     }))
+}
+
+pub fn frame_of(frame: RefineFrame) -> Frame {
+    match frame {
+        RefineFrame::Template => Frame::Template,
+        RefineFrame::Native => Frame::Native,
+    }
+}
+
+pub fn edit_of(changes: &RecordChanges) -> RecordEdit {
+    RecordEdit {
+        frame: match changes.frame {
+            Frame::Template => RefineFrame::Template,
+            Frame::Native => RefineFrame::Native,
+        },
+        stiffness: changes.stiffness,
+        field_spacing_mm: changes.field_spacing_mm,
+        corrections: changes
+            .corrections
+            .iter()
+            .map(|c| CorrectionEdit {
+                name: c.name.clone(),
+                kind: c.kind.clone(),
+                radius_mm: c.radius_mm,
+                include: c.include,
+                source: c.source.clone(),
+                target: c.target.clone(),
+            })
+            .collect(),
+    }
 }
 
 pub fn changes(record: &RecordEdit) -> RecordChanges {
     RecordChanges {
-        frame: match record.frame {
-            RefineFrame::Template => Frame::Template,
-            RefineFrame::Native => Frame::Native,
-        },
+        frame: frame_of(record.frame),
         stiffness: record.stiffness,
         field_spacing_mm: record.field_spacing_mm,
         corrections: record
@@ -51,6 +83,7 @@ pub fn changes(record: &RecordEdit) -> RecordChanges {
                 created: None,
             })
             .collect(),
+        converted_from: None,
     }
 }
 
@@ -85,6 +118,12 @@ fn summary(report: &RefineReport, approved: bool, approval_error: Option<&str>) 
 }
 
 impl PipelineHost {
+    fn changes(&self, record: &RecordEdit) -> RecordChanges {
+        let mut c = changes(record);
+        c.converted_from = self.converted_from.filter(|f| *f != c.frame);
+        c
+    }
+
     fn subject(&self) -> Result<(Subject, RunOptions), String> {
         let mut opts = RunOptions::new(&self.root, &self.subj_id);
         opts.output_dir = self.output_dir.clone();
@@ -98,8 +137,8 @@ impl PipelineHost {
 impl WarpRefineHost for PipelineHost {
     fn check(&self, record: &RecordEdit) -> Result<Option<FoldWarning>, String> {
         let (sub, opts) = self.subject()?;
-        let check =
-            norm_refine::check_changes(&sub, &opts, &changes(record)).map_err(|e| e.to_string())?;
+        let check = norm_refine::check_changes(&sub, &opts, &self.changes(record))
+            .map_err(|e| e.to_string())?;
         Ok(check.folds().then_some(FoldWarning {
             places: check.folded_voxels,
             volume_mm3: check.folded_mm3,
@@ -110,7 +149,7 @@ impl WarpRefineHost for PipelineHost {
     fn save(&self, record: &RecordEdit, approve: bool) -> Result<String, String> {
         let (sub, opts) = self.subject()?;
         let mut log = |line: String| eprintln!("{line}");
-        let out = norm_refine::save_changes(&sub, &opts, &changes(record), approve, &mut log)
+        let out = norm_refine::save_changes(&sub, &opts, &self.changes(record), approve, &mut log)
             .map_err(|e| e.to_string())?;
         Ok(summary(&out.report, approve, out.approval_error.as_deref()))
     }
@@ -126,7 +165,6 @@ impl WarpRefineHost for PipelineHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbsloc_viz::warp_refine_app::CorrectionEdit;
 
     #[test]
     fn view_edits_become_record_changes_without_pipeline_stamps() {
@@ -160,9 +198,9 @@ mod tests {
             r#"{"subj_id":"01","space":"S","forward_xfm":"f.h5","inverse_xfm":"i.h5","template_nii":"t.nii.gz","subject_images":[]}"#,
         )
         .unwrap();
-        assert!(host_for(&req).is_none());
+        assert!(host_converted(&req, None).is_none());
         req.dataset_root = Some(PathBuf::from("data"));
-        assert!(host_for(&req).is_some());
+        assert!(host_converted(&req, None).is_some());
     }
 
     #[test]

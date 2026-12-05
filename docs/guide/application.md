@@ -23,10 +23,11 @@ layout* restores the original arrangement.
 | *3D Viewer* | `Ctrl+4` | leads, atlas and slices in 3D |
 | *Registration review* | `Ctrl+5` | overlays to check each registration |
 | *Refine localization* | `Ctrl+6` | manual correction of the leads |
+| *Refine normalization* | | manual correction of the normalization ([Refine normalization](steps.md#refine-normalization)) |
 | *Stimulation* | | the stimulation editor |
 | *Group analysis* | `Ctrl+7` | group analyses |
 
-*Registration review*, *Refine localization*, *Stimulation* and *Group analysis* appear beside the
+*Registration review*, *Refine localization*, *Refine normalization*, *Stimulation* and *Group analysis* appear beside the
 *3D Viewer* when you need them and can be closed (the ✖ on the tab) while they hold nothing;
 nothing of them is restored at the next start.
 

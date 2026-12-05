@@ -33,8 +33,6 @@ checkreg-embed = ["checkreg", "interactive-eframe"]
 refine-embed = ["interactive-eframe", "data-mni", "dep:dbsloc-reconstruct"]
 # Embeddable Refine normalization view (`specs/19` §9, `specs/08` §11.1.10); library only.
 warp-refine-embed = ["refine-embed", "scene-viewer", "dep:fastwarp-reg"]
-# `dbs-localizer refine-normalization` mode: the embeddable view in its own window.
-warp-refine-viewer = ["warp-refine-embed"]
 # Synthetic Refine normalization data for tests of this crate and of the application.
 test-support = []
 # `dbs-localizer checkreg` mode: the embeddable panel plus the command-line parser.
