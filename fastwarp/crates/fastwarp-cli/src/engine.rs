@@ -1250,7 +1250,7 @@ pub fn compose_chain(
 ) -> Result<(), Failure> {
     check_compression_level(compression_level)?;
     guarded(|| {
-        let field = post::compose_field(chain, grid).map_err(reg_err)?;
+        let field = fastwarp_reg::dense_field::compose_field(chain, grid).map_err(reg_err)?;
         if let Some(dir) = out_path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| {
                 Failure::Write(format!("cannot create the folder {}: {e}", dir.display()))

@@ -14,14 +14,15 @@ Serves the built documentation on 127.0.0.1 and opens browser.html in headless C
 "start" starts the GPU, which compiles every kernel with the browser's own shader compiler and runs
 the self-test, and then registers the sample on the 2 mm grid; it fails on any WebGPU error. The
 suite "faults" runs the demo once per fault of its fault injection (?fault=..., ?limits=...) and
-checks that the page shows the error panel and a report with the expected contents. Exit code 0
-when every case passes.`;
+checks that the page shows the error panel and a report with the expected contents. Every case runs in
+its own tab and under a hard deadline (twice --timeout plus 60 s; --timeout, default 120 s, is the wait for one result); a case
+that hangs fails with a message and the next case goes on. Exit code 0 when every case passes.`;
 
 const SAMPLE_NAMES = ["mni152nlin2009basym", "sample-t1w-defaced", ".nii"];
 const MAILTO_LIMIT = 1800;
 
 function options(argv) {
-  const out = { root: null, chrome: process.env.CHROME_PATH ?? null, swiftshader: false, only: null, suite: "all", timeout: 600 };
+  const out = { root: null, chrome: process.env.CHROME_PATH ?? null, swiftshader: false, only: null, suite: "all", timeout: 120 };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--chrome") out.chrome = argv[++i];
@@ -82,6 +83,7 @@ class Cdp {
     this.pending = new Map();
     this.waiters = [];
     this.console = [];
+    this.dead = new Set();
     let buffer = "";
     output.setEncoding("utf8");
     output.on("data", (chunk) => {
@@ -113,10 +115,20 @@ class Cdp {
     }
   }
 
-  send(method, params = {}, sessionId = undefined) {
+  send(method, params = {}, sessionId = undefined, timeoutMs = 30000) {
+    if (sessionId && this.dead.has(sessionId)) return Promise.reject(new Error(`${method}: the case was abandoned`));
     const id = ++this.next;
     this.input.write(JSON.stringify({ id, method, params, sessionId }) + "\0");
-    return new Promise((resolveCall, rejectCall) => this.pending.set(id, { resolve: resolveCall, reject: rejectCall }));
+    return new Promise((resolveCall, rejectCall) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        rejectCall(new Error(`no answer from Chrome to ${method} within ${timeoutMs / 1000} s`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (v) => (clearTimeout(timer), resolveCall(v)),
+        reject: (e) => (clearTimeout(timer), rejectCall(e)),
+      });
+    });
   }
 }
 
@@ -223,6 +235,7 @@ const CASES = [
   {
     name: "run",
     suite: "start",
+    timeout: 420,
     query: "autorun=sample&grid=2mm&plan=short",
     result: "ok",
     seed: OLD_MARKER,
@@ -368,7 +381,8 @@ function common(c, s) {
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
-async function runResult(cdp, session, origin, c, timeout) {
+async function runResult(cdp, page, origin, c, timeout) {
+  const session = page.session;
   if (c.leave) {
     await cdp.send("Page.navigate", { url: `${origin}/browser.html?${c.leave.query}` }, session);
     if (!(await untilStage(cdp, session, c.leave.at, timeout))) return { seconds: 0, failures: [`the run did not reach ${c.leave.at}`], state: null };
@@ -393,20 +407,36 @@ async function runResult(cdp, session, origin, c, timeout) {
   }
   let probe = null;
   if (c.probe) {
-    const r = await cdp.send("Runtime.evaluate", { expression: c.probe, awaitPromise: true, returnByValue: true }, session);
+    const r = await cdp.send("Runtime.evaluate", { expression: c.probe, awaitPromise: true, returnByValue: true }, session, 150000);
     probe = r.result.value;
   }
   const failures = c.checks(state.json, probe).filter(([ok]) => !ok).map(([, what]) => what);
   return { seconds, failures, state };
 }
 
-async function runCase(cdp, session, origin, c, timeout) {
+async function openPage(cdp) {
+  const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
+  await cdp.send("Page.enable", {}, sessionId);
+  await cdp.send("Runtime.enable", {}, sessionId);
+  return { targetId, session: sessionId };
+}
+
+async function closePage(cdp, page) {
+  await Promise.race([cdp.send("Target.closeTarget", { targetId: page.targetId }).catch(() => null), sleep(5000)]);
+}
+
+async function runCase(cdp, page, origin, c, timeout) {
+  let session = page.session;
   await cdp.send("Page.navigate", { url: `${origin}/browser.html?${c.query}` }, session);
   const started = Date.now();
   if (c.crashAt) {
     if (!(await untilStage(cdp, session, c.crashAt, timeout))) return { seconds: 0, failures: [`the run did not reach ${c.crashAt}`], state: null };
     await Promise.race([cdp.send("Page.crash", {}, session).catch(() => null), sleep(2000)]);
-    await sleep(500);
+    await closePage(cdp, page);
+    if (page.dead) throw new Error("the case was abandoned");
+    Object.assign(page, await openPage(cdp));
+    session = page.session;
     await cdp.send("Page.navigate", { url: `${origin}/browser.html` }, session);
   }
   let state = null;
@@ -467,26 +497,48 @@ async function main() {
   try {
     const { product } = await cdp.send("Browser.getVersion");
     console.log(`${product}, ${opt.swiftshader ? "SwiftShader" : "the system's GPU"}, ${origin}`);
-    const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
-    const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
-    await cdp.send("Page.enable", {}, sessionId);
-    await cdp.send("Runtime.enable", {}, sessionId);
-    await cdp.send("Page.navigate", { url: `${origin}/blank` }, sessionId);
+    const first = await openPage(cdp);
+    await cdp.send("Page.navigate", { url: `${origin}/blank` }, first.session);
     await sleep(300);
-    const probe = await cdp.send("Runtime.evaluate", { expression: ADAPTER, awaitPromise: true, returnByValue: true }, sessionId);
+    const probe = await cdp.send("Runtime.evaluate", { expression: ADAPTER, awaitPromise: true, returnByValue: true }, first.session);
     console.log(`WebGPU adapter: ${probe.result.value}`);
+    await closePage(cdp, first);
     for (const c of CASES) {
       if (opt.only && !opt.only.has(c.name)) continue;
       if (opt.suite !== "all" && (c.suite ?? "faults") !== opt.suite) continue;
       const at = c.public ? publicOrigin : origin;
       ran += 1;
-      await cdp.send("Page.navigate", { url: `${at}/blank` }, sessionId);
-      await sleep(300);
-      await cdp.send("Runtime.evaluate", { expression: "localStorage.clear(); sessionStorage.clear();" }, sessionId);
-      if (c.seed) await cdp.send("Runtime.evaluate", { expression: c.seed }, sessionId);
       cdp.console.length = 0;
       const go = c.result ? runResult : runCase;
-      const { seconds, failures, state } = await go(cdp, sessionId, at, c, opt.timeout);
+      const page = { targetId: null, session: null };
+      const began = Date.now();
+      const wait = Math.max(opt.timeout, c.timeout ?? 0);
+      const deadlineMs = (2 * wait + 60) * 1000;
+      let deadline;
+      let outcome;
+      try {
+        outcome = await Promise.race([
+          (async () => {
+            Object.assign(page, await openPage(cdp));
+            await cdp.send("Page.navigate", { url: `${at}/blank` }, page.session);
+            await sleep(300);
+            await cdp.send("Runtime.evaluate", { expression: "localStorage.clear(); sessionStorage.clear();" }, page.session);
+            if (c.seed) await cdp.send("Runtime.evaluate", { expression: c.seed }, page.session);
+            return go(cdp, page, at, c, wait);
+          })(),
+          new Promise((ok) => {
+            deadline = setTimeout(() => ok({ seconds: Math.round(deadlineMs / 1000), failures: [`the case hung: no result within its hard deadline of ${deadlineMs / 1000} s`], state: null }), deadlineMs);
+          }),
+        ]);
+      } catch (err) {
+        outcome = { seconds: Math.round((Date.now() - began) / 1000), failures: [`the case threw: ${err.message}`], state: null };
+      }
+      clearTimeout(deadline);
+      page.dead = true;
+      if (page.session) cdp.dead.add(page.session);
+      if (page.targetId) await closePage(cdp, page);
+      await sleep(500);
+      const { seconds, failures, state } = outcome;
       if (failures.length === 0) {
         const extra = state.mail ? `, e-mail link ${state.mail.length} characters` : "";
         console.log(`PASS ${c.name} (${seconds} s${extra})`);
@@ -520,6 +572,7 @@ async function main() {
     console.log(`${failed} case(s) failed. Chrome's last output:\n${chromeLog.join("").slice(-3000)}`);
     process.exit(1);
   }
+  process.exit(0);
 }
 
 main().catch((err) => {

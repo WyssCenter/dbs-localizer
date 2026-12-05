@@ -26,11 +26,18 @@
 //!   metric engine (CPU reference here, GPU in `fastwarp-gpu`).
 //!
 //! * `jlf`: joint label fusion as `antsJointFusion` computes it, on the CPU.
+//!
+//! * `dense_field`: a transform chain as one displacement field, inversion with a residual report,
+//!   and Jacobian determinants with fold statistics, on the CPU.
+//!
+//! * `landmark`: landmark displacement fields (Gaussian radial basis functions with a radius per
+//!   landmark and an analytic regulariser) as WarpDrive fits them, on the CPU.
 
 pub mod apply;
 pub mod backend;
 pub mod convergence;
 pub mod cpu;
+pub mod dense_field;
 pub mod error;
 mod exec;
 pub mod field_ops;
@@ -39,6 +46,7 @@ pub mod grid;
 pub mod init;
 pub mod interp;
 pub mod jlf;
+pub mod landmark;
 pub mod linalg;
 pub mod linear;
 pub mod mask;
