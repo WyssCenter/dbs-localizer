@@ -61,6 +61,7 @@ pub mod protocol;
 #[cfg(feature = "pyo3")]
 pub mod python;
 pub mod reco_mat;
+pub(crate) mod reco_remap;
 pub mod reg_backend;
 pub mod reports;
 pub mod resample;

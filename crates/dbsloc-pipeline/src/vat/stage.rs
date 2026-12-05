@@ -1086,6 +1086,9 @@ impl<'a> Run<'a> {
         if let Some(w) = crate::brainshift::stale_state_warning(sub, &reco, "vat") {
             log(tx, w);
         }
+        if let Some(w) = crate::reco_remap::stale_state_warning(sub, &reco, "vat") {
+            log(tx, w);
+        }
         Ok(Run {
             sub,
             opts,

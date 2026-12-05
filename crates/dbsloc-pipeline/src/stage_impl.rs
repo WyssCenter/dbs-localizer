@@ -3378,6 +3378,9 @@ pub(crate) fn normalize_with(
             log(tx, line);
         }
         r.record_methods(sub, &mut |line| log(tx, line));
+        r.remap_after_normalize(sub, opts, template, &inverse_composite, &mut |line| {
+            log(tx, line)
+        });
     }
 
     log(
@@ -3631,6 +3634,7 @@ pub(crate) fn finish_reconstruction(
     }
     apply_brainshift(sub, opts, reco, space, cancel, tx)?;
     crate::manual_correction::record_reconstruct_inputs(sub, reco, &mut |line| log(tx, line));
+    crate::reco_remap::stamp_state(sub, reco);
     let outcome = write_reconstruction(sub, opts, reco, kept, cancel, tx)?;
     if let Ok(text) = std::fs::read_to_string(sub.reconstruction_json()) {
         if let Ok(written) = serde_json::from_str::<Value>(&text) {

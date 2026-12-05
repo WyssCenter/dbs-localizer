@@ -283,6 +283,7 @@ Side `"1"` is the right hemisphere (positive RAS *x*) and side `"2"` the left, t
 | `software`, `run_options`, `settings` | every `reconstruct` write | §8.7 |
 | `manual_correction` | §9a | per-side review records |
 | `tail_fiducial` | every writer | `fourth_level` (§8.8) |
+| `normalization_refinement` | `reconstruct` while a refinement of the normalization is applied, the remap of `19` §8 | `{record_sha256, forward_sha256}` of the refinement record and its refined forward composite; absent without an applied refinement |
 
 ### 8.5 Reference block
 
@@ -335,7 +336,7 @@ A successful run (`stage_impl.rs`, `fn finish_reconstruction`, `fn write_reconst
 
 An expert may move a lead and set its roll after any reconstruction. The model is the one of the Lead-DBS correction tool: the user edits only the **head** (distal) and **tail** (proximal) markers and the **roll** of one side; contacts, trajectory and ring-plane markers are always rebuilt from the electrode model (§5), never edited one by one. Code: `crates/dbsloc-pipeline/src/manual_correction.rs`.
 
-**Refined normalization (planned, `specs/19` §8, draft 2026-12-03).** When a refinement of the normalization is saved, re-applied, reverted or applied by `dbsloc norm refine` while a reconstruction file exists, the reconstruction is remapped instead of invalidated: the native CT path recomputes its template block from `native` (or `scrf`) through the new inverse chain; the template path moves every template point `y` to `I_new(F_old(y))` and re-reads the roll from the moved markers. Manual corrections, reviews and acceptances are kept, the input fingerprints are refreshed, `meta.normalization_refinement` is written and the `.mat` twin (`12`) is rewritten; a remap failure invalidates `reconstruct` instead.
+**Refined normalization (`specs/19` §8, implemented 2026-12-05, `crates/dbsloc-pipeline/src/reco_remap.rs`).** When a refinement of the normalization is saved, re-applied, reverted or applied by `dbsloc norm refine` while a reconstruction file exists, the reconstruction is remapped instead of invalidated: the native CT path recomputes its template block from `native` (or `scrf`) through the new inverse chain; the template path moves every template point `y` to `I_new(F_old(y))` and re-reads the roll from the moved markers. Manual corrections, reviews and acceptances are kept, the input fingerprints are refreshed, `meta.normalization_refinement` is written and the `.mat` twin (`12`) is rewritten; a remap failure invalidates `reconstruct` instead. The native path uses the point warp of §6.1 (the route of the stage, through the brain-shift correction when it is active), then §6.2 and §6.3 with `coords_mm_warped` captured; the template path rebuilds `x` / `y` at the old marker radius from the roll read back from the moved `y` (step 2), then §6.3 without `coords_mm_warped`; both rebuild the `reference` block (§8.5) when the file has one. Only fingerprints that matched before the change are refreshed (`meta.reconstruct.inputs`, each review's `inputs`, the inputs of an approved `reconstruct` or `orientation` lock). A template-path file that was not made with the normalization in use before the change (`specs/19` §8) is not moved and takes the failure path.
 
 **Entry points.**
 

@@ -802,3 +802,396 @@ fn a_reapplication_that_fails_after_the_fit_keeps_every_automatic_output() {
     no_side_files(derivatives::norm_forward(&c.sub, SPACE).parent().unwrap());
     no_side_files(anchor_out.parent().unwrap());
 }
+
+const BOSTON: &str = "Boston Scientific Vercise Directed";
+
+fn to_ras(chain: &TransformChain, p: [f64; 3]) -> [f64; 3] {
+    lps_to_ras(chain.apply(ras_to_lps(p)))
+}
+
+fn lead_geometry(head: [f64; 3]) -> dbsloc_reconstruct::native_frame::SideGeometry {
+    use dbsloc_reconstruct::{add3, cross3, scale3, sub3, unit3};
+    let model = dbsloc_reconstruct::electrode_by_name(BOSTON).unwrap();
+    let tail = add3(
+        head,
+        scale3(unit3([0.1, 0.2, 1.0]), model.fiducial_span_mm()),
+    );
+    let u = unit3(sub3(tail, head));
+    let y0 = unit3([0.3, 1.0, 0.1]);
+    let y = unit3(sub3(y0, scale3(u, fastwarp_core::dot3(y0, u))));
+    let x = cross3(y, u);
+    let r = 0.5 * model.lead_diameter_mm;
+    dbsloc_reconstruct::native_frame::resolve_fiducials(
+        [
+            head,
+            tail,
+            add3(head, scale3(x, r)),
+            add3(head, scale3(y, r)),
+        ],
+        model,
+    )
+    .unwrap()
+}
+
+fn side_value(g: &dbsloc_reconstruct::native_frame::SideGeometry) -> Value {
+    crate::ct_recon::side_json(g)
+}
+
+fn fresh_inputs(sub: &Subject) -> Value {
+    Value::Array(
+        crate::locks::snap_input_paths(&crate::manual_correction::correction_input_paths(sub))
+            .unwrap(),
+    )
+}
+
+fn write_reco(c: &Case, native: Option<Value>, mni: Value) -> Value {
+    let inputs = fresh_inputs(&c.sub);
+    let mut reco = json!({
+        "version": 2,
+        "subj_id": "1",
+        "method": if native.is_some() { "trac_core_rust_native" } else { "trac_core_rust" },
+        "mni": {"1": mni},
+        "props": {"1": {"elmodel": BOSTON, "manually_corrected": true}},
+        "meta": {
+            "elmodel": BOSTON,
+            "side_keys": "1=right,2=left",
+            "tail_fiducial": "fourth_level",
+            "orientation": {"1": {"status": "manual", "method": "manual", "roll_deg": 30.0}},
+            "manual_correction": {"1": {"review": "corrected", "roll_review": "set",
+                "space": if native.is_some() { "native" } else { "mni" }, "inputs": inputs.clone()}},
+            "reconstruct": {"status": {"1": "kept"}, "flags": {"1": []}, "inputs": inputs},
+        },
+    });
+    if let Some(n) = native {
+        reco["native"] = json!({"1": n});
+    }
+    let path = c.sub.reconstruction_json();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_string_pretty(&reco).unwrap() + "\n").unwrap();
+    reco
+}
+
+fn read_reco_file(c: &Case) -> Value {
+    serde_json::from_slice(&std::fs::read(c.sub.reconstruction_json()).unwrap()).unwrap()
+}
+
+fn xyz(v: &Value) -> [f64; 3] {
+    [
+        v[0].as_f64().unwrap(),
+        v[1].as_f64().unwrap(),
+        v[2].as_f64().unwrap(),
+    ]
+}
+
+fn approve_locks(c: &Case) {
+    let locks = c.sub.locks_dir();
+    std::fs::create_dir_all(&locks).unwrap();
+    let paths = crate::manual_correction::correction_input_paths(&c.sub);
+    crate::locks::write_approval(
+        &locks.join("reconstruct.json"),
+        true,
+        Some("manual_correction"),
+        &paths,
+        None,
+    )
+    .unwrap();
+    let orient: Vec<PathBuf> = crate::locks::default_lock_input_paths(&c.sub)
+        .remove("orientation")
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.is_file())
+        .collect();
+    crate::locks::write_approval(
+        &locks.join("orientation.json"),
+        true,
+        Some("orientation"),
+        &orient,
+        None,
+    )
+    .unwrap();
+    for s in ["vat", "visualize"] {
+        std::fs::write(locks.join(format!("{s}.json")), r#"{"approval": true}"#).unwrap();
+    }
+}
+
+fn lock_inputs_valid(c: &Case, stage: &str) -> bool {
+    let lock = crate::locks::read_approval(&c.sub.locks_dir().join(format!("{stage}.json")))
+        .unwrap()
+        .unwrap();
+    let paths: Vec<PathBuf> = lock["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| PathBuf::from(e["path"].as_str().unwrap()))
+        .collect();
+    !paths.is_empty()
+        && crate::locks::approval_inputs_still_valid_with(
+            &lock,
+            &paths,
+            &mut crate::locks::HashMemo::default(),
+        )
+}
+
+fn shift_record(c: &Case, t: [f64; 3]) {
+    let s = [t[0] + 2.0, t[1] - 1.0, t[2] + 1.5];
+    write_record(
+        &c.sub,
+        &record(vec![corr("p", "point", 15.0, &[s], &[t])], 0.0),
+    );
+}
+
+#[test]
+fn a_native_reconstruction_is_remapped_through_the_new_inverse_and_keeps_its_reviews() {
+    let c = case("remap_native");
+    std::fs::write(
+        c.root.join("tpl").join("template.json"),
+        format!("{{\"space\": \"{SPACE}\"}}"),
+    )
+    .unwrap();
+    let auto_fwd = read_chain(&derivatives::norm_forward(&c.sub, SPACE)).unwrap();
+    let t_head = [1.0, -1.0, -2.0];
+    let g = lead_geometry(to_ras(&auto_fwd, t_head));
+    let native = side_value(&g);
+    write_reco(&c, Some(native.clone()), native.clone());
+    approve_locks(&c);
+    shift_record(&c, t_head);
+    let mut lines = Vec::new();
+    let report = save(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    assert_eq!(report.reconstruction, Some("remapped"), "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("dbsloc: note: refine: the reconstruction was remapped to the new normalization (native path")),
+        "{lines:?}"
+    );
+    let after = read_reco_file(&c);
+    assert_eq!(after["native"]["1"], native);
+    let inv = read_chain(&derivatives::norm_inverse(&c.sub, SPACE)).unwrap();
+    let auto_inv = read_chain(&derivatives::norm_inverse_automatic(&c.sub, SPACE)).unwrap();
+    let warped = after["mni"]["1"]["coords_mm_warped"].as_array().unwrap();
+    assert_eq!(warped.len(), g.coords_mm.len());
+    for (got, p) in warped.iter().zip(&g.coords_mm) {
+        let want = to_ras(&inv, *p);
+        assert!(dist(xyz(got), want) < 0.3, "{got:?} vs {want:?}");
+    }
+    {
+        let mut ropts = c.opts.clone();
+        ropts.normalization_template = Some(c.root.join("tpl").join("t1.nii.gz"));
+        let warper =
+            crate::stage_impl::subject_point_warper(&c.sub, &ropts, None, &mut |_| {}).unwrap();
+        let fresh = warper.to_template(&g.coords_mm).unwrap();
+        for (got, want) in warped.iter().zip(fresh) {
+            assert!(dist(xyz(got), want) < 1e-6, "{got:?} vs {want:?}");
+        }
+    }
+    let head = xyz(&after["mni"]["1"]["markers"]["head"]);
+    assert!(dist(head, to_ras(&inv, g.head)) < 0.3);
+    assert!(dist(head, to_ras(&auto_inv, g.head)) > 1.0);
+    assert_eq!(after["meta"]["orientation"]["1"]["roll_deg"], 30.0);
+    let rec = &after["meta"]["manual_correction"]["1"];
+    assert_eq!(rec["review"], "corrected");
+    assert_eq!(rec["roll_review"], "set");
+    let paths = crate::manual_correction::correction_input_paths(&c.sub);
+    let mut memo = crate::locks::HashMemo::default();
+    assert!(crate::manual_correction::inputs_match(
+        &rec["inputs"],
+        &paths,
+        &mut memo
+    ));
+    assert!(crate::manual_correction::inputs_match(
+        &after["meta"]["reconstruct"]["inputs"],
+        &paths,
+        &mut memo
+    ));
+    let sha =
+        crate::sha256::sha256_hex(&std::fs::read(derivatives::refinement_record(&c.sub)).unwrap());
+    assert_eq!(
+        after["meta"]["normalization_refinement"]["record_sha256"],
+        json!(sha)
+    );
+    let locks = c.sub.locks_dir();
+    let lock = crate::locks::read_approval(&locks.join("reconstruct.json"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(lock["approval"], true);
+    assert!(crate::locks::approval_inputs_still_valid_with(
+        &lock, &paths, &mut memo
+    ));
+    assert_eq!(approval(&locks.join("orientation.json")), Some(true));
+    assert!(lock_inputs_valid(&c, "orientation"));
+    assert_eq!(approval(&locks.join("vat.json")), Some(false));
+    assert!(c.sub.reconstruction_json().with_extension("mat").is_file());
+    assert!(crate::reco_remap::stale_state_warning(&c.sub, &after, "vat").is_none());
+
+    let report = revert(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    assert_eq!(report.reconstruction, Some("remapped"));
+    let back = read_reco_file(&c);
+    let head = xyz(&back["mni"]["1"]["markers"]["head"]);
+    assert!(dist(head, to_ras(&auto_inv, g.head)) < 0.3);
+    assert!(back["meta"].get("normalization_refinement").is_none());
+    assert!(crate::reco_remap::stale_state_warning(&c.sub, &back, "vat").is_none());
+    assert!(crate::reco_remap::stale_state_warning(&c.sub, &after, "vat").is_some());
+}
+
+#[test]
+fn a_template_reconstruction_moves_every_point_and_keeps_its_roll() {
+    let c = case("remap_template");
+    let f_old = read_chain(&derivatives::norm_forward(&c.sub, SPACE)).unwrap();
+    let t_head = [1.0, -1.0, -2.0];
+    let g = lead_geometry(t_head);
+    let before = side_value(&g);
+    write_reco(&c, None, before.clone());
+    shift_record(&c, t_head);
+    let report = save(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    assert_eq!(report.reconstruction, Some("remapped"));
+    let i_new = read_chain(&derivatives::norm_inverse(&c.sub, SPACE)).unwrap();
+    let moved = |p: [f64; 3]| lps_to_ras(i_new.apply(f_old.apply(ras_to_lps(p))));
+    let after = read_reco_file(&c);
+    let m = &after["mni"]["1"]["markers"];
+    let head = xyz(&m["head"]);
+    let tail = xyz(&m["tail"]);
+    assert!(dist(head, moved(g.head)) < 1e-6);
+    assert!(dist(tail, moved(g.tail)) < 1e-6);
+    assert!(dist(head, g.head) > 1.0);
+    let r = dist(g.y, g.head);
+    assert!((dist(xyz(&m["y"]), head) - r).abs() < 1e-6);
+    assert!((dist(xyz(&m["x"]), head) - r).abs() < 1e-6);
+    let roll_before =
+        dbsloc_reconstruct::orientation::roll_azimuth_deg(dbsloc_reconstruct::sub3(g.y, g.head))
+            .unwrap();
+    let roll_moved = dbsloc_reconstruct::orientation::roll_azimuth_deg(dbsloc_reconstruct::sub3(
+        moved(g.y),
+        moved(g.head),
+    ))
+    .unwrap();
+    let roll_after = dbsloc_reconstruct::orientation::roll_azimuth_deg(dbsloc_reconstruct::sub3(
+        xyz(&m["y"]),
+        head,
+    ))
+    .unwrap();
+    assert!(
+        (roll_after - roll_moved).abs() < 1e-6,
+        "{roll_after} vs {roll_moved}"
+    );
+    assert!((roll_after - roll_before).abs() < 10.0);
+    assert_eq!(
+        after["mni"]["1"]["coords_mm"].as_array().unwrap().len(),
+        g.coords_mm.len()
+    );
+    assert!(after.get("native").is_none());
+    assert!(after["mni"]["1"].get("coords_mm_warped").is_none());
+    assert_eq!(
+        after["meta"]["manual_correction"]["1"]["review"],
+        "corrected"
+    );
+    assert_eq!(after["meta"]["orientation"]["1"]["status"], "manual");
+}
+
+#[test]
+fn a_reconstruction_that_cannot_be_remapped_is_left_unchanged_and_invalidated() {
+    let c = case("remap_fail");
+    let t_head = [1.0, -1.0, -2.0];
+    let mut side = side_value(&lead_geometry(t_head));
+    side["markers"].as_object_mut().unwrap().remove("head");
+    let reco = write_reco(&c, None, side);
+    approve_locks(&c);
+    shift_record(&c, t_head);
+    let mut lines = Vec::new();
+    let report = save(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    assert_eq!(report.reconstruction, Some("invalidated"));
+    assert!(lines.iter().any(|l| l == "dbsloc: warning: refine: the reconstruction could not be remapped (side 1 has no head / tail markers); run reconstruct again"), "{lines:?}");
+    assert_eq!(read_reco_file(&c), reco);
+    assert_eq!(
+        approval(&c.sub.locks_dir().join("reconstruct.json")),
+        Some(false)
+    );
+}
+
+#[test]
+fn a_new_normalization_remaps_the_reconstruction_through_the_reapplied_refinement() {
+    let c = case("remap_reapply");
+    let t_head = [1.0, -1.0, -2.0];
+    let g = lead_geometry(t_head);
+    write_reco(&c, None, side_value(&g));
+    shift_record(&c, t_head);
+    save(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let saved = read_reco_file(&c);
+    let y_old = xyz(&saved["mni"]["1"]["markers"]["head"]);
+    let f_old = read_chain(&derivatives::norm_forward(&c.sub, SPACE)).unwrap();
+    let (out, _) = normalize_again(&c, &rotation(-6.0, [3.0, -1.0, 0.5]), None);
+    let out = out.unwrap();
+    let tpl = c.root.join("tpl").join("t1.nii.gz");
+    let inv_path = derivatives::norm_inverse(&c.sub, SPACE);
+    let mut lines = Vec::new();
+    out.remap_after_normalize(&c.sub, &c.opts, &tpl, &inv_path, &mut collect(&mut lines));
+    assert!(
+        lines.iter().any(|l| l.starts_with("dbsloc: note: normalize: the reconstruction was remapped through the refinement applied again (template path)")),
+        "{lines:?}"
+    );
+    let i_new = read_chain(&inv_path).unwrap();
+    let after = read_reco_file(&c);
+    let head = xyz(&after["mni"]["1"]["markers"]["head"]);
+    assert!(
+        dist(
+            head,
+            lps_to_ras(i_new.apply(f_old.apply(ras_to_lps(y_old))))
+        ) < 1e-6
+    );
+    let sha =
+        crate::sha256::sha256_hex(&std::fs::read(derivatives::refinement_record(&c.sub)).unwrap());
+    assert_eq!(
+        after["meta"]["normalization_refinement"]["record_sha256"],
+        json!(sha)
+    );
+    assert!(crate::manual_correction::inputs_match(
+        &after["meta"]["reconstruct"]["inputs"],
+        &crate::manual_correction::correction_input_paths(&c.sub),
+        &mut crate::locks::HashMemo::default()
+    ));
+    assert!(crate::reco_remap::stale_state_warning(&c.sub, &after, "vat").is_none());
+}
+
+#[test]
+fn a_template_reconstruction_from_another_normalization_is_not_moved() {
+    let c = case("remap_stale");
+    let t_head = [1.0, -1.0, -2.0];
+    write_reco(&c, None, side_value(&lead_geometry(t_head)));
+    shift_record(&c, t_head);
+    save(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let mut reco = read_reco_file(&c);
+    reco["meta"]["normalization_refinement"]["record_sha256"] = json!("0");
+    std::fs::write(
+        c.sub.reconstruction_json(),
+        serde_json::to_string_pretty(&reco).unwrap() + "\n",
+    )
+    .unwrap();
+    assert!(crate::reco_remap::stale_state_warning(&c.sub, &reco, "vat").is_some());
+    let mut lines = Vec::new();
+    let report = revert(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    assert_eq!(report.reconstruction, Some("invalidated"), "{lines:?}");
+    assert!(lines.iter().any(|l| l == "dbsloc: warning: refine: the reconstruction could not be remapped (the reconstruction was not made with the normalization in use before the change); run reconstruct again"), "{lines:?}");
+    assert_eq!(read_reco_file(&c), reco);
+}
+
+#[test]
+fn the_normalize_review_note_names_the_corrections_and_the_date() {
+    let c = case("review_note");
+    let mlog = derivatives::norm_method_log(&c.sub);
+    assert!(review_note(&mlog).is_none());
+    shift_record(&c, [1.0, -1.0, -2.0]);
+    save(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let note = review_note(&mlog).unwrap();
+    let rec: Value =
+        serde_json::from_slice(&std::fs::read(derivatives::refinement_record(&c.sub)).unwrap())
+            .unwrap();
+    let date: String = rec["applied"]["at"]
+        .as_str()
+        .unwrap()
+        .chars()
+        .take(10)
+        .collect();
+    assert_eq!(
+        note,
+        format!("includes 1 correction of the refinement of {date}; review them in Refine normalization")
+    );
+    revert(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    assert!(review_note(&mlog).is_none());
+}

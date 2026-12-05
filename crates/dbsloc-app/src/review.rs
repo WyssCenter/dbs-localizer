@@ -626,6 +626,7 @@ mod tests {
                 branch: branch.to_owned(),
                 modality: Some((*m).to_owned()),
                 method_log: Some(log.to_path_buf()),
+                note: None,
             })
             .collect();
         let manifest = CheckregManifest {
