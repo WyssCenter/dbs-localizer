@@ -330,7 +330,7 @@ Rule: `AGENTS.md` §9 item 9 and `docs/LICENSING.md` "Upstream first": each item
 | FW-L3 | `feat(gpu): evaluate landmark fields on the gpu` | WGSL kernel for §3.3 grid evaluation, CPU parity test (≤ 1e-5 mm) | S |
 | — | none for Snap | Snap needs no engine PR: crop and resample the two images first, then run a `StagePlan` with `InitialTransform::Identity`, no linear stage and one SyN stage (`fastwarp-reg` `stages.rs`; CC and Mattes MI metrics exist, `recipe.rs`) | — |
 
-Before the work: subtree pull of upstream `main` (shared with `18` §15 step 1).
+Before the work: subtree pull of upstream `main` (shared with `18` §15 step 1). **Done 2026-12-05:** FW-L1 (FastWarp #93), FW-L2 (#94) and FW-L3 (#95) are merged upstream and in the subtree at `9da54cf` (`docs/PHASE_HISTORY.md`). FW-L3 meets the §14 interaction and preview targets with 15 mm radii (about 0.07 s, 21 ms per 512 × 512 plane on Intel Arc 140V) and misses them with 50 mm or mixed radii (0.11–0.15 s, 43–75 ms).
 
 ---
 
