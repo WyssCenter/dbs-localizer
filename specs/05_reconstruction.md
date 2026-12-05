@@ -255,7 +255,7 @@ The algorithm is specified in `10` (Husch et al. 2017). This section is the inte
 | `native` | native sides; absent on the template path |
 | `props` | per side in the file: `{elmodel, manually_corrected}` |
 | `meta` | §8.4 |
-| `scrf` | optional brain-shift-corrected native sides (Lead-DBS); read by the VAT stage (`07`) and converted by §8.8, not yet written by this program (target: `specs/18` §7.2) |
+| `scrf` | brain-shift-corrected native sides (Lead-DBS): written right after `native` by `reconstruct`, orientation and manual correction while the switch `brainshift/transformations/…_desc-scrf.mat` exists (`M` applied to every native point; `specs/18` §7.2, implemented 2026-12-05), dropped otherwise; the native → template warp starts from it; read by the VAT stage (`07`) and converted by §8.8. `meta.brainshift` = `{active, transform_sha256, mask}` records the state the file was built with |
 | `acpc` | optional (Lead-DBS); passed through by the Python reader, never written |
 
 ### 8.3 Side keys and hemispheres (normative)

@@ -333,7 +333,7 @@ Not implemented: there is no `apply` method (`--norm-method` accepts `ants_syn` 
 - **Transform path:** `forward_base + suffix` where suffix = `ants.nii.gz` **or** `ants.mat` if method is affine-only (string contains `affine` / three-step).  
 - **Interpolate:** high-quality for structural forward; `GenericLabel` for inverse (reference defaults).
 
-**Post-op** volumes: if **brain shift** `scrf` exists, **bake** affine into a **temp** copy of post-op before warping (order: scrf then norm). That is Lead-DBS's behaviour; this program does **not** bake: corrected post-op images carry `rec-brainshift` and are written by the `brainshift` stage (`specs/18` §7.1, D6).
+**Post-op** volumes: if **brain shift** `scrf` exists, **bake** affine into a **temp** copy of post-op before warping (order: scrf then norm). That is Lead-DBS's behaviour; this program does **not** bake: corrected post-op images carry `rec-brainshift` and are written by the `brainshift` stage (implemented 2026-12-05: one resampling of the coregistered image through the brain-shift affine and the plain forward composite onto the template grid; `specs/18` §5, §7.1, D6).
 
 **Missing input file:** log skip line, do not fail whole batch (reference behaviour) — or **stricter** in Wyss DBS Localizer — **config**.
 

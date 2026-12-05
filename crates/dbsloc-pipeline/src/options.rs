@@ -112,6 +112,68 @@ impl SynPreset {
     }
 }
 
+/// Subcortical mask choice of the `brainshift` stage (`specs/18` §3.5, §10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrainshiftMask {
+    #[default]
+    Coarse,
+    CoarseFine,
+    None,
+}
+
+impl BrainshiftMask {
+    pub const CHOICES: [&'static str; 3] = ["coarse", "coarse_fine", "none"];
+
+    pub fn parse(raw: &str) -> Result<BrainshiftMask, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "coarse" => Ok(BrainshiftMask::Coarse),
+            "coarse_fine" => Ok(BrainshiftMask::CoarseFine),
+            "none" => Ok(BrainshiftMask::None),
+            _ => Err(format!(
+                "brainshift_mask: expected coarse, coarse_fine or none, got '{}'",
+                raw.trim()
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BrainshiftMask::Coarse => "coarse",
+            BrainshiftMask::CoarseFine => "coarse_fine",
+            BrainshiftMask::None => "none",
+        }
+    }
+
+    pub fn leaddbs_method(self) -> &'static str {
+        match self {
+            BrainshiftMask::Coarse => "Coarse mask (Schönecker 2008)",
+            BrainshiftMask::CoarseFine => "Coarse + Fine mask (Schönecker 2008)",
+            BrainshiftMask::None => "No mask",
+        }
+    }
+
+    pub fn from_leaddbs_method(method: &str) -> Option<BrainshiftMask> {
+        let m = method.trim().to_ascii_lowercase();
+        if m.starts_with("coarse + fine") {
+            Some(BrainshiftMask::CoarseFine)
+        } else if m.starts_with("coarse") {
+            Some(BrainshiftMask::Coarse)
+        } else if m.starts_with("no mask") {
+            Some(BrainshiftMask::None)
+        } else {
+            None
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BrainshiftMask {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        BrainshiftMask::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NormMethod {
     AntsSyn,
@@ -193,6 +255,13 @@ pub struct RunOptions {
     /// Use bright-metal segmentation for reconstruction.
     #[serde(default)]
     pub recon_bright_metal: bool,
+    /// Run the brain-shift correction (`specs/18` §10); off by default. `--brainshift` and a
+    /// `--stages` list that names `brainshift` set it.
+    #[serde(default)]
+    pub brainshift: bool,
+    /// Subcortical mask choice of the brain-shift correction (`specs/18` §10).
+    #[serde(default)]
+    pub brainshift_mask: BrainshiftMask,
     /// Electrode catalogue name or `matfname` (CLI `--el-model`). No default: reconstruct
     /// geometry and its tolerances derive from it, so an unset model fails the stage.
     #[serde(default)]
@@ -279,6 +348,8 @@ impl RunOptions {
             reg_backend_normalize: None,
             recon_method: default_recon_method(),
             recon_bright_metal: false,
+            brainshift: false,
+            brainshift_mask: BrainshiftMask::Coarse,
             el_model: None,
             el_model_error: None,
             ants_max_threads: None,
@@ -603,6 +674,33 @@ mod tests {
     fn parse(extra: &str) -> RunOptions {
         let text = format!(r#"{{"bids_dir": "/data", "subject": "01"{extra}}}"#);
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("{text}: {e}"))
+    }
+
+    #[test]
+    fn brainshift_is_off_with_the_coarse_mask_unless_the_options_say_otherwise() {
+        let o = parse("");
+        assert!(!o.brainshift);
+        assert_eq!(o.brainshift_mask, BrainshiftMask::Coarse);
+        let o = parse(r#", "brainshift": true, "brainshift_mask": "coarse_fine""#);
+        assert!(o.brainshift);
+        assert_eq!(o.brainshift_mask, BrainshiftMask::CoarseFine);
+        assert_eq!(
+            parse(r#", "brainshift_mask": "none""#).brainshift_mask,
+            BrainshiftMask::None
+        );
+        let text = r#"{"bids_dir": "/data", "subject": "01", "brainshift_mask": "fine"}"#;
+        let e = serde_json::from_str::<RunOptions>(text)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("brainshift_mask: expected coarse, coarse_fine or none, got 'fine'"),
+            "{e}"
+        );
+        let back: RunOptions = serde_json::from_str(
+            &serde_json::to_string(&parse(r#", "brainshift_mask": "none""#)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(back.brainshift_mask, BrainshiftMask::None);
     }
 
     #[test]

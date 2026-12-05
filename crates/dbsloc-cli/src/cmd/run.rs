@@ -55,9 +55,9 @@ pub struct RunArgs {
     /// drop the rigid alignment to the template (precoreg) and the coregistration (coreg) stages
     #[arg(long, help_heading = "Stages")]
     pub no_coreg: bool,
-    /// drop brainshift stage
+    /// run the brain-shift correction (subcortical refine), which is off by default; naming brainshift in --stages also turns it on
     #[arg(long, help_heading = "Stages")]
-    pub no_brainshift: bool,
+    pub brainshift: bool,
     /// drop reconstruct stage
     #[arg(long, help_heading = "Stages")]
     pub no_reconstruct: bool,
@@ -179,9 +179,8 @@ pub struct RunArgs {
     pub vat_stats_atlas: Option<String>,
 }
 
-const DROP_FLAGS: [(&str, &[&str]); 7] = [
+const DROP_FLAGS: [(&str, &[&str]); 6] = [
     ("no_normalize", &["normalize"]),
-    ("no_brainshift", &["brainshift"]),
     ("no_reconstruct", &["reconstruct"]),
     ("no_orientation", &["orientation"]),
     ("no_vat", &["vat"]),
@@ -200,7 +199,6 @@ impl RunArgs {
     fn drop_flag(&self, name: &str) -> bool {
         match name {
             "no_normalize" => self.no_normalize,
-            "no_brainshift" => self.no_brainshift,
             "no_reconstruct" => self.no_reconstruct,
             "no_orientation" => self.no_orientation,
             "no_vat" => self.no_vat,
@@ -355,6 +353,11 @@ fn log_mode(log: &str) -> (bool, bool) {
     }
 }
 
+fn brainshift_requested(flag: bool, stages_arg: Option<&str>, planned: &[String]) -> bool {
+    flag || (stages_arg.is_some_and(|s| !s.trim().is_empty())
+        && planned.iter().any(|s| s == "brainshift"))
+}
+
 pub fn run(args: &RunArgs, ants: &AntsParsed) -> CmdResult {
     if dbsloc_pipeline::pacer_method_unavailable(&args.recon_method) {
         return Err(Fail::new(
@@ -365,6 +368,7 @@ pub fn run(args: &RunArgs, ants: &AntsParsed) -> CmdResult {
     let planned = planned_stages(args.stages.as_deref(), &|f| args.drop_flag(f))?;
     let stages: Vec<Stage> = planned.iter().filter_map(|s| Stage::parse(s)).collect();
     let mut opts = build_options(args, ants, stages, "")?;
+    opts.brainshift = brainshift_requested(args.brainshift, args.stages.as_deref(), &planned);
     let subjects = batch::subject_ids(args, &opts)?;
     opts.subject = subjects.first().cloned().unwrap_or_default();
     let cancel = interrupt_flag();
@@ -448,14 +452,28 @@ mod tests {
 
     #[test]
     fn no_flags_drop_stages() {
-        let p = planned_stages(None, &|f| {
-            matches!(f, "no_coreg" | "no_vat" | "no_brainshift")
-        })
-        .unwrap_or_default();
+        let p = planned_stages(None, &|f| matches!(f, "no_coreg" | "no_vat")).unwrap_or_default();
         assert!(!p
             .iter()
-            .any(|s| matches!(s.as_str(), "coreg" | "precoreg" | "vat" | "brainshift")));
+            .any(|s| matches!(s.as_str(), "coreg" | "precoreg" | "vat")));
         assert!(p.contains(&"normalize".to_owned()));
+        assert!(p.contains(&"brainshift".to_owned()));
+    }
+
+    #[test]
+    fn brainshift_is_on_only_with_the_flag_or_when_named_in_stages() {
+        let all = planned_stages(None, &none).unwrap_or_default();
+        assert!(!brainshift_requested(false, None, &all));
+        assert!(!brainshift_requested(false, Some(""), &all));
+        assert!(brainshift_requested(true, None, &all));
+        let named = planned_stages(Some("brainshift"), &none).unwrap_or_default();
+        assert!(brainshift_requested(false, Some("brainshift"), &named));
+        let other = planned_stages(Some("normalize,reconstruct"), &none).unwrap_or_default();
+        assert!(!brainshift_requested(
+            false,
+            Some("normalize,reconstruct"),
+            &other
+        ));
     }
 
     #[test]

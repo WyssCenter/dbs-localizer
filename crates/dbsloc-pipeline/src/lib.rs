@@ -23,6 +23,7 @@ pub mod backdrop_fetch;
 pub mod backdrops;
 pub mod batch;
 pub mod bids;
+pub mod brainshift;
 pub mod bundled_bin;
 pub mod checkreg;
 pub mod connectome_archive;
@@ -161,6 +162,8 @@ impl RunPlan {
             "syn_preset": opts.syn_preset.map(crate::options::SynPreset::as_str),
             "syn_preset_effective": opts.syn_preset_effective().as_str(),
             "linear_check_mask": opts.linear_check_mask,
+            "brainshift": opts.brainshift,
+            "brainshift_mask": opts.brainshift_mask.as_str(),
             "scrf_mask": self.scrf_mask.as_ref().and_then(|r| r.as_ref().ok()).map(|p| p.to_string_lossy().into_owned()),
             "scrf_mask_error": self.scrf_mask.as_ref().and_then(|r| r.as_ref().err()),
             "lock_input_paths": lip,
@@ -218,6 +221,9 @@ pub fn plan_run(opts: &RunOptions) -> Result<RunPlan, BidsError> {
 /// `normalize` inputs when the run asks for the refine.
 fn lock_inputs(sub: &Subject, opts: &RunOptions) -> BTreeMap<String, Vec<PathBuf>> {
     let mut d = default_lock_input_paths(sub);
+    if let Some(shift) = d.get_mut("brainshift") {
+        shift.extend(brainshift::lock_extra_inputs(opts));
+    }
     if let (Some(mask), Some(norm)) = (
         stage_impl::scrf_lock_input(sub, opts),
         d.get_mut("normalize"),
@@ -312,16 +318,8 @@ fn file_state(path: &std::path::Path) -> FileState {
     Some((meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH)))
 }
 
-fn watch_roots(sub: &Subject, stage: Stage) -> Vec<PathBuf> {
-    let mut roots = vec![sub.subj_dir.clone()];
-    if stage == Stage::Brainshift {
-        roots.extend(
-            std::env::var_os("DBSLOC_SCRF_OUTPUT")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from),
-        );
-    }
-    roots
+fn watch_roots(sub: &Subject) -> Vec<PathBuf> {
+    vec![sub.subj_dir.clone()]
 }
 
 struct Attempt {
@@ -373,7 +371,7 @@ impl Attempt {
             lock,
             approved_bytes,
             markers,
-            watch: outputs::ReplaceWatch::new(&watch_roots(sub, stage)),
+            watch: outputs::ReplaceWatch::new(&watch_roots(sub)),
         })
     }
 
@@ -531,6 +529,12 @@ fn run_pipeline_with_runner<F: FnMut(&RunEvent)>(
         });
         let mut attempt: Option<Attempt> = None;
         let outcome = match &plan {
+            Ok(p) if stage == Stage::Brainshift && !opts.brainshift && !opts.plan_only => {
+                if let Some(line) = brainshift::off_but_active_note(&p.subject) {
+                    sink(&RunEvent::LogLine { line });
+                }
+                Ok(brainshift::off_outcome())
+            }
             Ok(p) => {
                 let deps = p
                     .lock_input_paths
@@ -567,6 +571,12 @@ fn run_pipeline_with_runner<F: FnMut(&RunEvent)>(
                         }
                         Stage::Orientation => {
                             orientation_stage::approved_outputs_match(&p.subject, opts).err()
+                        }
+                        Stage::Brainshift => {
+                            brainshift::approved_outputs_match(&p.subject, opts).err()
+                        }
+                        Stage::Reconstruct => {
+                            brainshift::reconstruction_matches_switch(&p.subject).err()
                         }
                         _ => None,
                     };
@@ -1475,6 +1485,7 @@ mod driver_tests {
             headless: true,
             no_scene3d: true,
             checkreg,
+            brainshift: true,
             ..RunOptions::new(root, "1")
         };
         let mut events = Vec::new();
@@ -1562,6 +1573,36 @@ mod driver_tests {
     #[test]
     fn a_coreg_rerun_awaiting_review_with_the_gate_on_withdraws_its_own_approval() {
         a_rerun_awaiting_review_withdraws_its_own_approval(Stage::Coregister, true);
+    }
+
+    #[test]
+    fn an_approved_reconstruct_built_without_the_active_switch_runs_again() {
+        let root = scratch("reco_switch");
+        let locks = lock_dir(&root);
+        std::fs::write(locks.join("reconstruct.json"), r#"{"approval": true}"#).unwrap();
+        let sub = resolve_subject_with(&root, "1", false).unwrap();
+        let reco = sub.reconstruction_json();
+        std::fs::create_dir_all(reco.parent().unwrap()).unwrap();
+        std::fs::write(&reco, r#"{"meta": {"brainshift": {"active": false}}}"#).unwrap();
+        let events = run_one(&root, Stage::Reconstruct, false, false, &completing);
+        assert_eq!(outcomes(&events)[0].1, "skip:approved");
+
+        let switch = derivatives::brainshift_transform(&sub, "scrf");
+        std::fs::create_dir_all(switch.parent().unwrap()).unwrap();
+        let mut m = [[0.0; 4]; 4];
+        for (i, row) in m.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        m[0][3] = 1.0;
+        std::fs::write(&switch, brainshift::matrix_mat_bytes(&m).unwrap()).unwrap();
+        let events = run_one(&root, Stage::Reconstruct, false, false, &completing);
+        assert_eq!(outcomes(&events)[0].1, "ok:fake");
+        assert!(line_at(
+            &events,
+            "dbsloc: note: reconstruct: the brain-shift correction was switched on since the reconstruction was made; the stage runs"
+        )
+        .is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2254,6 +2295,45 @@ mod driver_tests {
     }
 
     #[test]
+    fn an_approved_brainshift_with_fingerprints_is_not_stale_on_the_next_run() {
+        let root = scratch("bs_fingerprint");
+        let tpl = root.join("tpl").join("t1.nii.gz");
+        std::fs::create_dir_all(tpl.parent().unwrap()).unwrap();
+        std::fs::write(&tpl, b"x").unwrap();
+        let opts = RunOptions {
+            stages: vec![Stage::Brainshift],
+            plan_only: true,
+            fingerprint_locks: true,
+            brainshift: true,
+            normalization_template: Some(tpl.clone()),
+            ..RunOptions::new(&root, "1")
+        };
+        let inputs = |o: &RunOptions| -> Vec<PathBuf> {
+            plan_run(o).unwrap().to_json(o)["lock_input_paths"]["brainshift"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| PathBuf::from(v.as_str().unwrap()))
+                .collect()
+        };
+        let first = inputs(&opts);
+        assert!(
+            first.iter().any(|p| p.ends_with("tpl/t1.nii.gz")),
+            "{first:?}"
+        );
+        let lock = root.join("derivatives/leaddbs/sub-1/locks/brainshift.json");
+        locks::write_approval(&lock, true, None, &first, None).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                outcomes(&run_pipeline_collect(&opts).1)[0].1,
+                "skip:approved"
+            );
+        }
+        assert_eq!(inputs(&opts), first);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn stale_fingerprint_does_not_skip() {
         let root = scratch("stale");
         let anchor = root.join("rawdata/sub-1/ses-preop/anat/sub-1_ses-preop_T1w.nii.gz");
@@ -2529,16 +2609,11 @@ mod driver_tests {
     }
 
     #[test]
-    fn executed_stub_stages_report_python_tokens() {
+    fn brainshift_off_skips_with_its_token_before_any_lock_check() {
         let root = scratch("stubs");
         let got = run(&root, vec![Stage::Bids, Stage::Brainshift], false, false);
         assert_eq!(got[0].1, "plan:bids");
-        assert!(
-            got[1]
-                .1
-                .starts_with("error: brainshift: no normalization/anat/"),
-            "{got:?}"
-        );
+        assert_eq!(got[1].1, brainshift::OFF_RESULT, "{got:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

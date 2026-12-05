@@ -13,8 +13,11 @@ conventions.
 | `coregistration/transformations/` | the transforms between post-op scan and anchor |
 | `normalization/anat/` | scans warped to the template (`…_space-MNI152NLin2009bAsym_desc-preproc_…nii.gz`) |
 | `normalization/transformations/` | the warps between subject and template space (`…_from-anchorNative_to-MNI152NLin2009bAsym_mode-image_xfm.h5` and the reverse) |
-| `coregistration/checkreg/`, `normalization/checkreg/` | the review images (PNG) |
-| `coregistration/log/`, `normalization/log/` | how each registration was done, and its review decision |
+| `brainshift/anat/` | with the brain-shift correction on: the box images (anchor, post-op image before and after the correction) and the subcortical masks used |
+| `brainshift/transformations/` | the brain-shift transform with Lead-DBS's names: `…_from-anchorNative_to-anchorNativeBSC_desc-instore.mat` (ITK), `…_desc-converted.mat` (4 × 4 matrix) and `…_desc-scrf.mat`, which exists only while the correction is switched on |
+| `coregistration/anat/`, `normalization/anat/` (`…_rec-brainshift_…`) | post-op scans with the brain-shift correction applied |
+| `coregistration/checkreg/`, `normalization/checkreg/`, `brainshift/checkreg/` | the review images (PNG) |
+| `coregistration/log/`, `normalization/log/`, `brainshift/log/` | how each registration was done, and its review decision |
 | `reconstruction/` | the reconstruction: `sub-<id>_desc-reconstruction.json` and the Lead-DBS compatible `sub-<id>_desc-reconstruction.mat` |
 | `reconstruction/` (`meta.orientation`) | per lead in the reconstruction JSON: `status` (`resolved`, `ambiguous`, `low_signal`, `manual`, `not_directed`, `unsupported_model`, `failed`), `method`, `roll_deg`, and from `roll_fusion_v1` / `roll_fusion_v2` also `interval95_deg` / `interval68_deg`, `candidates_deg` with `candidate_mass`, `signal`, `axial_shift_mm`, `flags`, and for `low_signal` the unapplied `best_guess_deg` |
 | `reconstruction/log/` | `sub-<id>_desc-orientationmethod.json`, written by the orientation methods `roll_fusion_v1` and `roll_fusion_v2`: per lead the scan calibration, the slices used, the roll likelihood on a 1° grid, the candidates and the flags (`roll_fusion_v2` adds the axis offset, the tilt correction of the segment cue and the interval widening, and for Boston Scientific and Abbott leads the weight of each orientation-marker width, `marker_arc`, and the marker's own signal, `window_marker`) |
@@ -26,7 +29,8 @@ conventions.
 | `prefs/` | settings shared with Lead-DBS, such as the electrode model |
 
 The reconstruction JSON holds, for each lead, the head, tail and contact positions in the
-subject's own space (`native`) and in template space, the electrode model, and a record of how it
+subject's own space (`native`), corrected for brain shift (`scrf`, only while the correction is on)
+and in template space, the electrode model, and a record of how it
 was made: software version, settings, and any manual corrections. The `.mat` file contains the
 same reconstruction in the structure Lead-DBS uses.
 

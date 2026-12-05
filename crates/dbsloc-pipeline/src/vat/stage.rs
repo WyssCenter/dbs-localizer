@@ -1083,6 +1083,9 @@ impl<'a> Run<'a> {
         ) {
             log(tx, c.warning);
         }
+        if let Some(w) = crate::brainshift::stale_state_warning(sub, &reco, "vat") {
+            log(tx, w);
+        }
         Ok(Run {
             sub,
             opts,

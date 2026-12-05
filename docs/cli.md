@@ -38,11 +38,13 @@ dbsloc run my-study 01 --plan                            # show the plan, run no
 dbsloc run my-study 01 --reg-backend ants                # register on the processor
 dbsloc run my-study 01 --template MNI152NLin2009bAsym_res-0.5mm
 dbsloc run my-study 01 --output-dir /data/results        # write results elsewhere
+dbsloc run my-study 01 --brainshift --leaddbs-atlases-dir /opt/leaddbs   # with brain-shift correction
 ```
 
 The step names for `--stages` are, in order: `bids`, `preprocess`, `precoreg`, `coreg`,
-`normalize`, `brainshift`, `reconstruct`, `orientation`, `vat`, `visualize`. (`brainshift` is not
-implemented yet and is skipped.) [The processing steps](guide/steps.md) describes each.
+`normalize`, `brainshift`, `reconstruct`, `orientation`, `vat`, `visualize`. `brainshift` (the
+brain-shift correction) is off by default and skipped; `--brainshift` turns it on, and so does
+naming it in `--stages`. [The processing steps](guide/steps.md) describes each.
 
 When a display is available, `dbsloc run` opens the registration review and the 3D scene like the
 application. On a machine without a display, use `--headless`; the review images are still
@@ -66,7 +68,7 @@ the `sub-` prefix. The options, grouped as `dbsloc run --help` groups them:
 | Group | Options |
 | --- | --- |
 | Batch | `--all-subjects`, `--subjects-file <txt>`, `--continue-on-error` (the default), `--stop-on-first-failure`, `--defer-review` (implies `--headless`) |
-| Stages | `--stages <names>`, `--no-normalize`, `--no-coreg` (drops `precoreg` and `coreg`), `--no-brainshift` (planned in `specs/18_brainshift.md` §10: replaced by `--brainshift`, the step then off by default), `--no-reconstruct`, `--no-orientation`, `--no-vat`, `--no-visualize`, `--no-index` (find the scans by scanning the `anat/` folders, ignoring `rawimages.json`) |
+| Stages | `--stages <names>`, `--no-normalize`, `--no-coreg` (drops `precoreg` and `coreg`), `--brainshift` (run the brain-shift correction, off by default), `--no-reconstruct`, `--no-orientation`, `--no-vat`, `--no-visualize`, `--no-index` (find the scans by scanning the `anat/` folders, ignoring `rawimages.json`) |
 | Reconstruction | `--el-model <name>`, `--recon-method auto\|trac_core\|trac_core_native\|pacer`, `--recon-bright-metal`, `--postop-modality auto\|ct\|mri` |
 | Execution | `--plan`, `--headless`, `--no-checkreg`, `--no-scene3d` |
 | Locks | `--overwrite-approved`, `--fingerprint-locks` |

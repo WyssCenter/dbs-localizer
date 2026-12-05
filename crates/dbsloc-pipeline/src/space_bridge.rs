@@ -115,7 +115,6 @@ pub fn bridges_root(data_root: &Path) -> PathBuf {
 pub fn bridge_prefix(dir: &Path) -> PathBuf {
     dir.join(format!("from-{REFERENCE_SPACE}_"))
 }
-
 fn iso_utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;

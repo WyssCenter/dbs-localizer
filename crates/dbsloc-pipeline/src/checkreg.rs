@@ -162,6 +162,7 @@ pub fn method_log_path(sub: &Subject, stage: Stage) -> Option<PathBuf> {
     match stage {
         Stage::Coregister => Some(default_coreg_method_log_path(sub)),
         Stage::Normalize => Some(default_norm_method_log_path(sub)),
+        Stage::Brainshift => Some(default_brainshift_method_log_path(sub)),
         _ => None,
     }
 }
@@ -670,6 +671,14 @@ pub(crate) fn set_approval(
     if let Err(e) = std::fs::rename(&tmp, method_log) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
+    }
+    if branch == "brainshift" {
+        let changed = crate::brainshift::sync_switch(method_log, ok)?;
+        if changed && reviewed {
+            if let Some(locks) = crate::brainshift::locks_dir_for_log(method_log) {
+                crate::invalidate::invalidate_switch_dependents(&locks);
+            }
+        }
     }
     Ok(())
 }

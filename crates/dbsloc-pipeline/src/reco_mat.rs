@@ -216,7 +216,13 @@ fn export_block(
                 let electrode = electrodes.get(index).copied().flatten().ok_or_else(|| {
                     format!("reco_mat: {label}: electrode model not in the catalogue")
                 })?;
-                let s = export_side(side, electrode, &label, warnings)?;
+                let mut quiet = Vec::new();
+                let sink = if name == "scrf" {
+                    &mut quiet
+                } else {
+                    &mut *warnings
+                };
+                let s = export_side(side, electrode, &label, sink)?;
                 coords.push(Mat5Value::rows3(&s.coords));
                 trajectories.push(Mat5Value::rows3(&s.trajectory));
                 markers.push(s.markers.iter().map(|p| Mat5Value::row(p)).collect());
@@ -447,6 +453,20 @@ pub fn reco_mat_from_json(
              native from its own registration transforms on the first native load (specs/12 §5.1)"
                 .to_owned(),
         ),
+    }
+    if let Some(block) = root.get("scrf").and_then(Value::as_object) {
+        fields.push((
+            "scrf".to_owned(),
+            export_block(
+                "scrf",
+                block,
+                &keys,
+                &electrodes,
+                sides,
+                false,
+                &mut warnings,
+            )?,
+        ));
     }
     fields.push((
         "mni".to_owned(),
@@ -683,6 +703,21 @@ mod tests {
         std::fs::write(dir.join("bilateral.mat"), bytes).unwrap();
         let text = serde_json::to_string(reco).unwrap() + "\n";
         std::fs::write(dir.join("bilateral.json"), text).unwrap();
+    }
+
+    #[test]
+    fn reco_mat_exports_the_scrf_block_after_native() {
+        let mut reco = bilateral();
+        reco["scrf"] = reco["native"].clone();
+        let out = export(&reco);
+        let r = reco_var(&out);
+        let Mat5Value::Struct { fields, .. } = r else {
+            panic!("reco is not a struct");
+        };
+        assert_eq!(fields, &["props", "native", "scrf", "mni"]);
+        let scrf = r.field("scrf", 0).unwrap();
+        assert!(scrf.field("trajvector", 0).is_none());
+        assert_block_matches_json(scrf, &reco["scrf"], ["1", "2"]);
     }
 
     #[test]

@@ -192,6 +192,47 @@ fn apply_approval(
         let _ = fs::remove_file(&tmp);
         return Err(e.to_string());
     }
+    if branch == "brainshift" {
+        sync_brainshift_switch(log_path, approved).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// `specs/18_brainshift.md` §6: approval copies `desc-converted.mat` to the switch `desc-scrf.mat`,
+/// rejection removes the switch.
+fn sync_brainshift_switch(log_path: &Path, approved: bool) -> std::io::Result<()> {
+    let Some(name) = log_path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    let Some(prefix) = name.strip_suffix("_desc-brainshiftmethod.json") else {
+        return Ok(());
+    };
+    let Some(dir) = log_path
+        .parent()
+        .and_then(Path::parent)
+        .map(|p| p.join("transformations"))
+    else {
+        return Ok(());
+    };
+    let file = |desc: &str| {
+        dir.join(format!(
+            "{prefix}_from-anchorNative_to-anchorNativeBSC_desc-{desc}.mat"
+        ))
+    };
+    let switch = file("scrf");
+    if approved {
+        let Ok(bytes) = fs::read(file("converted")) else {
+            return Ok(());
+        };
+        let tmp = switch.with_file_name(format!(".partial-{prefix}-scrf.mat"));
+        fs::write(&tmp, bytes)?;
+        if let Err(e) = fs::rename(&tmp, &switch) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    } else if switch.is_file() {
+        fs::remove_file(&switch)?;
+    }
     Ok(())
 }
 
@@ -306,6 +347,28 @@ mod tests {
         apply_approval(&log, "coreg", Some("T2w"), false).expect("reject");
         let v: Json = serde_json::from_str(&fs::read_to_string(&log).expect("read")).expect("json");
         assert_eq!(v["reviewed"], json!(["CT", "T2w"]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_standalone_writer_keeps_the_brainshift_switch_in_step() {
+        let dir =
+            std::env::temp_dir().join(format!("dbsloc_checkreg_bin_s_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("log")).expect("dir");
+        fs::create_dir_all(dir.join("transformations")).expect("dir");
+        let log = dir.join("log/sub-1_desc-brainshiftmethod.json");
+        fs::write(&log, r#"{"approval":0}"#).expect("write");
+        let t = |d: &str| {
+            dir.join(format!(
+                "transformations/sub-1_from-anchorNative_to-anchorNativeBSC_desc-{d}.mat"
+            ))
+        };
+        fs::write(t("converted"), b"M").expect("write");
+        apply_approval(&log, "brainshift", None, true).expect("approve");
+        assert_eq!(fs::read(t("scrf")).expect("switch"), b"M");
+        apply_approval(&log, "brainshift", None, false).expect("reject");
+        assert!(!t("scrf").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

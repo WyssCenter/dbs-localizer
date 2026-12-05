@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::bids::Subject;
 use crate::derivatives;
-use crate::options::RunOptions;
+use crate::options::{BrainshiftMask, RunOptions};
 use crate::stages::Stage;
 use crate::version;
 
@@ -40,7 +40,6 @@ pub const REF_HUNSCHE_2024: &str = "Hunsche S, Fedders D, Hellerbach A, Eichner 
 const ORIENTATION_METHOD: &str = "diode_marker_v1";
 const ORIENTATION_MODEL_METHODS: [&str; 3] = ["roll_fusion_v1", "roll_fusion_v2", "roll_model_v1"];
 const NORM_METHOD_SYN: &str = "ants_syn";
-const BRAINSHIFT_METHOD: &str = "scrf";
 pub const MOVED_MM: f64 = 1e-6;
 
 pub struct ManualSide<'a> {
@@ -618,22 +617,35 @@ pub fn normalize(rec: &Value, anchor: Option<&str>) -> Option<Paragraph> {
 }
 
 pub fn brainshift(rec: &Value) -> Option<Paragraph> {
-    if text(&rec["method"]) != Some(BRAINSHIFT_METHOD) {
-        return None;
-    }
-    let transforms = if text(&rec["warp"]).is_some() && text(&rec["affine"]).is_some() {
-        "A previously computed warp field and affine transform were applied"
-    } else {
-        "A previously computed transform was applied"
+    let mask = text(&rec["mask"])
+        .and_then(|m| BrainshiftMask::parse(m).ok())
+        .or_else(|| text(&rec["method"]).and_then(BrainshiftMask::from_leaddbs_method))?;
+    let region = match mask {
+        BrainshiftMask::Coarse => "restricted to a coarse subcortical region of interest",
+        BrainshiftMask::CoarseFine => {
+            "restricted first to a coarse and then to a fine subcortical region of interest"
+        }
+        BrainshiftMask::None => "within a box around the subcortical region, without a mask",
     };
-    let mut paragraph =
-        format!("{transforms} to resample an image onto a reference image in the brain shift step");
-    let mut refs: Vec<&'static str> = Vec::new();
-    if text(&rec["engine"]) == Some("ants") {
-        paragraph.push_str(&format!(", using {}", ants_phrase(rec)));
-        refs.push(REF_AVANTS_2011);
+    let postop = match text(&rec["postop_modality"]) {
+        Some("CT") => "post-operative CT",
+        Some("MRI") => "post-operative MRI",
+        _ => "post-operative image",
+    };
+    let anchor = anchor_phrase(text(&rec["anchor_modality"]));
+    let mut paragraph = format!(
+        "Brain shift between {anchor} and the {postop} was corrected by an affine registration of \
+         the {postop} to {anchor} {region}, following Schönecker et al. (2009) as implemented in \
+         Lead-DBS (Horn and Kühn 2015)."
+    );
+    let mut refs: Vec<&'static str> = vec![REF_SCHOENECKER_2009, REF_HORN_KUEHN_2015];
+    let token = text(&rec["reg_backend"]).or_else(|| text(&rec["engine"]));
+    if let Some(engine) = engine_phrase(token, "registration engine", rec) {
+        paragraph.push_str(&format!(" The registration was carried out with {engine}."));
+        if token == Some("ants") {
+            push_unique(&mut refs, REF_AVANTS_2011);
+        }
     }
-    paragraph.push('.');
     Some((paragraph, refs))
 }
 

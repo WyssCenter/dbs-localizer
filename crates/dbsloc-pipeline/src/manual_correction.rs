@@ -790,6 +790,7 @@ fn apply_inner<'w>(
         }
     }
 
+    crate::brainshift::sync_scrf_block(sub, &mut out, log);
     dbsloc_reconstruct::tail_fiducial::mark_tail_fiducial(&mut out);
     write_replacing(
         &path,

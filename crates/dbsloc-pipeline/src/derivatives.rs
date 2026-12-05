@@ -485,6 +485,85 @@ pub fn brainshift_method_log(sub: &Subject) -> PathBuf {
         .join(format!("sub-{}_desc-brainshiftmethod.json", sub.subj_id))
 }
 
+pub const REC_BRAINSHIFT: &str = "brainshift";
+
+fn brainshift_anat(sub: &Subject) -> PathBuf {
+    brainshift_root(sub).join("anat")
+}
+
+/// `specs/18` §5: the brain-shift transforms keep Lead-DBS's exact names.
+pub fn brainshift_transform(sub: &Subject, desc: &str) -> PathBuf {
+    brainshift_root(sub).join("transformations").join(format!(
+        "sub-{}_from-{ANCHOR_NATIVE}_to-{ANCHOR_NATIVE}BSC_desc-{desc}.mat",
+        sub.subj_id
+    ))
+}
+
+fn rec_image_name(raw: &Path, space: &str, rec: &str) -> String {
+    let e = Entities::from_path(raw)
+        .with("space", space)
+        .with("rec", rec)
+        .with("desc", DESC_PREPROC);
+    format!("{}.nii.gz", e.stem())
+}
+
+pub fn brainshift_anchor_image(sub: &Subject) -> PathBuf {
+    brainshift_anat(sub).join(rec_image_name(
+        &anchor_raw(sub),
+        ANCHOR_NATIVE,
+        REC_BRAINSHIFT,
+    ))
+}
+
+pub fn brainshift_moving_ct(sub: &Subject) -> PathBuf {
+    brainshift_anat(sub).join(rec_image_name(&ct_raw(sub), ANCHOR_NATIVE, "tonemapped"))
+}
+
+pub fn brainshift_scrf_ct(sub: &Subject) -> PathBuf {
+    brainshift_anat(sub).join(rec_image_name(
+        &ct_raw(sub),
+        ANCHOR_NATIVE,
+        "tonemappedbrainshift",
+    ))
+}
+
+pub fn brainshift_moving_mri(sub: &Subject) -> PathBuf {
+    brainshift_anat(sub).join(format!(
+        "sub-{}_ses-postop_space-{ANCHOR_NATIVE}_desc-{DESC_PREPROC}_MRI.nii.gz",
+        sub.subj_id
+    ))
+}
+
+pub fn brainshift_scrf_mri(sub: &Subject) -> PathBuf {
+    brainshift_anat(sub).join(format!(
+        "sub-{}_ses-postop_space-{ANCHOR_NATIVE}_rec-{REC_BRAINSHIFT}_desc-{DESC_PREPROC}_MRI.nii.gz",
+        sub.subj_id
+    ))
+}
+
+pub fn brainshift_mask_image(sub: &Subject, stem: &str) -> PathBuf {
+    brainshift_anat(sub).join(format!(
+        "sub-{}_space-{ANCHOR_NATIVE}_desc-{stem}.nii.gz",
+        sub.subj_id
+    ))
+}
+
+pub fn coreg_brainshift_image(sub: &Subject, key: &str) -> PathBuf {
+    sub.coreg_dir.join(rec_image_name(
+        &postop_raw_for(sub, key),
+        ANCHOR_NATIVE,
+        REC_BRAINSHIFT,
+    ))
+}
+
+pub fn norm_brainshift_image(sub: &Subject, key: &str, space: &str) -> PathBuf {
+    sub.norm_dir.join(rec_image_name(
+        &postop_raw_for(sub, key),
+        space,
+        REC_BRAINSHIFT,
+    ))
+}
+
 fn brain_mask(sub: &Subject, space: &str) -> PathBuf {
     let e = Entities::from_path(&ct_raw(sub))
         .with("space", space)

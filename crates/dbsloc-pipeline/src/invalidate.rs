@@ -128,6 +128,19 @@ fn clear_method_log(path: &Path, stage: Stage) -> Result<Cleared, String> {
     })
 }
 
+/// Invalidates the stages that read the brain-shift switch after it changed outside a run
+/// (`specs/18` §6).
+pub(crate) fn invalidate_switch_dependents(locks: &Path) -> Vec<String> {
+    let at = now_secs();
+    Stage::Brainshift
+        .invalidated_dependents()
+        .into_iter()
+        .filter_map(|s| {
+            invalidate_lock(&stage_approval_path(locks, s.cli_name()), "brainshift", at).err()
+        })
+        .collect()
+}
+
 pub fn invalidate_stage_lock(
     sub: &Subject,
     stage: Stage,
@@ -192,6 +205,17 @@ fn invalidate_stages(sub: &Subject, stages: &[Stage], invalidated_by: &str) -> I
                 Ok(Cleared::ReviewOnly) => review_only = true,
                 Ok(Cleared::Nothing) => {}
                 Err(e) => out.warnings.push(format!("dbsloc: warning: {e}")),
+            }
+        }
+        if stage == Stage::Brainshift {
+            let switch = crate::derivatives::brainshift_transform(sub, "scrf");
+            match std::fs::remove_file(&switch) {
+                Ok(()) => touched = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => out.warnings.push(format!(
+                    "dbsloc: warning: cannot remove {}: {e}",
+                    switch.display()
+                )),
             }
         }
         if touched {
