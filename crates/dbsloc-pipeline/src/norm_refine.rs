@@ -1255,6 +1255,259 @@ pub fn revert(
     })
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordChanges {
+    pub frame: Frame,
+    pub stiffness: f64,
+    pub field_spacing_mm: f64,
+    pub corrections: Vec<Correction>,
+}
+
+pub fn merge_changes(existing: Option<&Record>, changes: &RecordChanges, space: &str) -> Record {
+    let stamp = now();
+    let mut record = existing.cloned().unwrap_or_else(|| Record {
+        version: RECORD_VERSION,
+        state: None,
+        frame: changes.frame,
+        space: Some(space.to_owned()),
+        stiffness: changes.stiffness,
+        field_spacing_mm: changes.field_spacing_mm,
+        corrections: Vec::new(),
+        base: None,
+        applied: None,
+        reapplied: None,
+        imported_from: None,
+        exported: None,
+        software: None,
+    });
+    let before = std::mem::take(&mut record.corrections);
+    record.frame = changes.frame;
+    record.stiffness = changes.stiffness;
+    record.field_spacing_mm = changes.field_spacing_mm;
+    if record.space.is_none() {
+        record.space = Some(space.to_owned());
+    }
+    record.corrections = changes
+        .corrections
+        .iter()
+        .map(|c| {
+            let old = before.iter().find(|o| o.name == c.name);
+            let same_points = old.is_some_and(|o| o.source == c.source && o.target == c.target);
+            Correction {
+                name: c.name.clone(),
+                kind: c.kind.clone(),
+                radius_mm: c.radius_mm,
+                include: c.include,
+                source: c.source.clone(),
+                target: c.target.clone(),
+                snap: if same_points {
+                    old.and_then(|o| o.snap.clone())
+                } else {
+                    None
+                },
+                created: old
+                    .and_then(|o| o.created.clone())
+                    .or_else(|| Some(stamp.clone())),
+            }
+        })
+        .collect();
+    record
+}
+
+fn restore_record(path: &Path, old: Option<&[u8]>) -> std::io::Result<()> {
+    match old {
+        Some(bytes) => crate::outputs::write_replacing(path, bytes),
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+#[derive(Debug)]
+pub struct SaveOutcome {
+    pub report: RefineReport,
+    pub approval_error: Option<String>,
+}
+
+pub fn save_changes(
+    sub: &Subject,
+    opts: &RunOptions,
+    changes: &RecordChanges,
+    approve: bool,
+    log: &mut dyn FnMut(String),
+) -> PipelineResult<SaveOutcome> {
+    let files = norm_files(sub, opts)?;
+    let record_path = derivatives::refinement_record(sub);
+    let existing = read_record(&record_path)?;
+    if let Some(r) = existing
+        .as_ref()
+        .filter(|r| r.frame != changes.frame && !r.corrections.is_empty())
+    {
+        return Err(fail(format!(
+            "refine: E_REFINE_record: the record holds corrections in the {} frame but the view saved the {} frame; switch the frame first",
+            r.frame.as_str(),
+            changes.frame.as_str()
+        )));
+    }
+    let record = merge_changes(existing.as_ref(), changes, &files.space);
+    landmarks(&record)?;
+    if approve && unchanged(existing.as_ref(), &record, files.refined()) {
+        approve_refine(sub)?;
+        return Ok(SaveOutcome {
+            report: RefineReport {
+                action: "approved",
+                record: record_path,
+                state: record.state.map(RefineState::as_str),
+                corrections: record.included().count(),
+                landmarks: record.landmark_count(),
+                applied: record.applied.clone(),
+                images: 0,
+                warnings: Vec::new(),
+                invalidation: None,
+                reconstruction: None,
+            },
+            approval_error: None,
+        });
+    }
+    let old = match std::fs::read(&record_path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(record_error(&record_path, e)),
+    };
+    let written = record_bytes(&record)?;
+    crate::outputs::write_replacing(&record_path, &written).map_err(|e| {
+        fail(format!(
+            "refine: cannot write {}: {e}",
+            record_path.display()
+        ))
+    })?;
+    let report = match save(sub, opts, log) {
+        Ok(r) => r,
+        Err(e) => {
+            let untouched = std::fs::read(&record_path).is_ok_and(|now| now == written);
+            if untouched {
+                if let Err(re) = restore_record(&record_path, old.as_deref()) {
+                    log(format!(
+                        "dbsloc: warning: refine: the previous record could not be restored ({re})"
+                    ));
+                }
+            }
+            return Err(e);
+        }
+    };
+    let approval_error = if approve {
+        approve_refine(sub).err().map(|e| e.to_string())
+    } else {
+        None
+    };
+    Ok(SaveOutcome {
+        report,
+        approval_error,
+    })
+}
+
+fn unchanged(existing: Option<&Record>, merged: &Record, refined: bool) -> bool {
+    match existing {
+        Some(old) => {
+            refined
+                && old.state == Some(RefineState::Applied)
+                && old.frame == merged.frame
+                && old.stiffness == merged.stiffness
+                && old.field_spacing_mm == merged.field_spacing_mm
+                && old.corrections == merged.corrections
+        }
+        None => merged.corrections.is_empty() && !refined,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoldCheck {
+    pub folded_voxels: u64,
+    pub folded_mm3: f64,
+    pub jacobian_min: f64,
+}
+
+impl FoldCheck {
+    pub fn folds(&self) -> bool {
+        self.folded_mm3 > 0.0 || self.jacobian_min <= 0.0
+    }
+}
+
+pub fn check_changes(
+    sub: &Subject,
+    opts: &RunOptions,
+    changes: &RecordChanges,
+) -> PipelineResult<FoldCheck> {
+    let files = norm_files(sub, opts)?;
+    let existing = read_record(&derivatives::refinement_record(sub))?;
+    let record = merge_changes(existing.as_ref(), changes, &files.space);
+    let (fwd, inv) = files.automatic();
+    let auto_forward = read_chain(fwd)?;
+    let auto_inverse = read_chain(inv)?;
+    let frame = frame_inputs(
+        &record,
+        &files.template,
+        sub.anchor_in_use().as_deref(),
+        &auto_inverse,
+    )?;
+    let fit = fit_correction(
+        &auto_forward,
+        &auto_inverse,
+        &record,
+        &frame.grid,
+        frame.mask.as_ref(),
+    )?;
+    let folded_voxels = fit
+        .report
+        .get("jacobian")
+        .and_then(|j| j.get("folded_voxels"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Ok(FoldCheck {
+        folded_voxels,
+        folded_mm3: fit.folded_mm3,
+        jacobian_min: fit.jacobian_min,
+    })
+}
+
+pub fn approve_normalization(sub: &Subject) -> PipelineResult<()> {
+    let log = crate::checkreg::default_norm_method_log_path(sub);
+    if log.is_file() {
+        crate::checkreg::apply_approval(&log, "norm", None, true)
+            .map_err(|e| fail(format!("{}: {e}", log.display())))?;
+    }
+    let lock = stage_approval_path(&sub.locks_dir(), Stage::Normalize.cli_name());
+    let io = |e: &dyn std::fmt::Display| fail(format!("{}: {e}", lock.display()));
+    match crate::locks::read_approval(&lock).map_err(|e| io(&e))? {
+        Some(Value::Object(mut obj)) => {
+            let mut set = false;
+            for key in ["approval", "approved"] {
+                if let Some(v) = obj.get_mut(key) {
+                    *v = json!(true);
+                    set = true;
+                }
+            }
+            if !set {
+                obj.insert("approval".into(), json!(true));
+            }
+            obj.remove("invalidated_by");
+            obj.remove("invalidated_at");
+            let text = serde_json::to_string_pretty(&Value::Object(obj)).map_err(|e| io(&e))?;
+            crate::outputs::write_replacing(&lock, (text + "\n").as_bytes()).map_err(|e| io(&e))
+        }
+        _ => write_approval(&lock, true, None, &[], None).map_err(|e| io(&e)),
+    }
+}
+
+pub fn approve_refine(sub: &Subject) -> PipelineResult<PathBuf> {
+    let lock = stage_approval_path(&sub.locks_dir(), Stage::Refine.cli_name());
+    write_approval(&lock, true, None, &[], None)
+        .map_err(|e| fail(format!("{}: {e}", lock.display())))?;
+    approve_normalization(sub)?;
+    Ok(lock)
+}
+
 fn wants_reapply(record: &Record) -> bool {
     matches!(
         record.state,

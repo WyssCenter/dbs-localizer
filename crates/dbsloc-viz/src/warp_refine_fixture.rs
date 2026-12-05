@@ -247,6 +247,8 @@ pub fn write_fixture(dir: &Path, opts: &FixtureOptions) -> VizResult<Fixture> {
     }
     let request = WarpRefineRequest {
         subj_id: "synthetic".into(),
+        dataset_root: None,
+        output_dir: None,
         space: "MNI152NLin2009bAsym".into(),
         frame: RefineFrame::Template,
         forward_xfm: forward_path,

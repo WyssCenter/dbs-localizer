@@ -288,7 +288,7 @@ Status per row; code paths, tests, cohort numbers and notes for each row: **`doc
 | 14  | `16` reports       | Vendor session-report import (Medtronic Percept) | **Partial** |
 | 15  | `17` Lead-DBS data | Import of atlases / connectomes from a Lead-DBS installation (`leaddbs_data.rs`, `dbsloc leaddbs`, first-start window) | **Partial** |
 | 16  | `18` brainshift    | Brain-shift correction, Lead-DBS subcortical refine (`brainshift.rs`, `--brainshift`, `desc-scrf.mat` switch) | **Partial** |
-| 17  | `19` refine        | Refine normalization, Lead-DBS WarpDrive: pipeline core (`norm_refine.rs`, stage `refine`, `desc-automatic`, `dbsloc norm refine`), reconstruction remap (`reco_remap.rs`), Lead-DBS export / import (`norm_export.rs`, `dbsloc norm export-leaddbs`), native frame (pipeline side), viewer core (`warp_refine_app.rs`, testing mode `dbs-localizer refine-normalization`); tools and GUI tab open | **Partial** |
+| 17  | `19` refine        | Refine normalization, Lead-DBS WarpDrive: pipeline core (`norm_refine.rs`, stage `refine`, `desc-automatic`, `dbsloc norm refine`), reconstruction remap (`reco_remap.rs`), Lead-DBS export / import (`norm_export.rs`, `dbsloc norm export-leaddbs`), native frame (pipeline side), viewer core (`warp_refine_app.rs`, testing mode `dbs-localizer refine-normalization`), tools, corrections table and undo (`warp_refine_tools.rs`, save / revert through `norm_refine`); Snap, frame switch in the view and GUI tab open | **Partial** |
 | —   | Orchestration      | `dbsloc-pipeline` plan / run / locks / batch | **Partial** |
 | —   | Validation         | tutor + Lead-Tutor | **Partial** |
 | —   | Native             | `dbsloc_reconstruct` PyO3 module (research only) | **Optional** |

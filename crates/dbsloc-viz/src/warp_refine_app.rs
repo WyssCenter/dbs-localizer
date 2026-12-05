@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Wyss Center for Bio and Neuroengineering
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -22,14 +23,21 @@ use crate::gesture_zoom::{
     SliceScrollAccumulator, ZOOM_MAX, ZOOM_MIN,
 };
 use crate::pane_view::{fit_zoom_and_pan, paint_frame_labels, PaneGeo};
+use crate::refine_app::take_key;
 use crate::refine_volume::{RefinePlane, RefineVolume, VolumeGeometry};
 use crate::scene_manifest::AtlasLeadSetV1;
 use crate::slice_ui::{consume_plain_key, SLICE_TEX_UV_FLIPPED_Y};
 use crate::ui_tokens::{self, Palette};
 use crate::warp_refine_render::{
-    display_grid, first_field_grid, flip_xy, full_step_mm, AtlasMask, DenseMap, GridField,
-    LayerRef, LayerSpace, Mapping, PaneGrid, PaneInputs, PaneRender, PaneUpdate, PreviewScheduler,
-    Window, P3,
+    display_grid, first_field_grid, fixed_points, flip_xy, full_step_mm, mapped_points,
+    points_bounds, structure_contours, AtlasMask, DenseMap, GridField, LayerRef, LayerSpace,
+    Mapping, PaneGrid, PaneInputs, PaneRender, PaneUpdate, PreviewScheduler, Segment, Window, P3,
+};
+use crate::warp_refine_tools::{
+    centroid, curve_points, draw_add, invert_point, prepare, resample_count, resample_curve, ring,
+    smudge_step, snap_to_structure, CommitContext, CorrectionName, CorrectionsEditor, DrawMode,
+    NewCorrection, Pending, RingMode, Tool, RING_AMOUNT_DEFAULT_PCT, RING_AMOUNT_RANGE_PCT,
+    SAMPLE_STEP_MM,
 };
 use crate::widgets;
 
@@ -53,6 +61,8 @@ const STROKE_OUTLINE_EM: f32 = 0.11;
 const RADIUS_STEP_UP: f64 = 1.2;
 const RADIUS_STEP_DOWN: f64 = 0.8;
 const POLL_MS: u64 = 100;
+const MARKER_EM: f32 = 0.28;
+const NEAR_SLICE_VOXELS: f64 = 1.0;
 
 const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("1 / 2 / 3", "Single pane: axial / coronal / sagittal"),
@@ -69,7 +79,14 @@ const SHORTCUT_ROWS: &[(&str, &str)] = &[
         "Radius of the next correction larger / smaller",
     ),
     ("Mouse wheel", "Step the hovered pane's slice"),
-    ("Left click or drag", "Move the crosshair"),
+    (
+        "Left click or drag",
+        "Use the chosen tool (no tool: move the crosshair)",
+    ),
+    ("Esc or right click", "Cancel the action in progress"),
+    ("Ctrl + Z", "Undo the last change of the corrections"),
+    ("Ctrl + Y or Ctrl + Shift + Z", "Redo"),
+    ("Ctrl + Enter", "Save the corrections"),
     ("Shift + left drag", "Window and level of the subject image"),
     ("Right drag, pinch, Ctrl + wheel", "Zoom"),
     ("Middle drag, Alt + left drag", "Pan a zoomed pane"),
@@ -179,6 +196,10 @@ impl Default for WarpRefineParams {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WarpRefineRequest {
     pub subj_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<PathBuf>,
     pub space: String,
     #[serde(default)]
     pub frame: RefineFrame,
@@ -215,6 +236,60 @@ pub struct WarpRefineOutput {
     pub approve: bool,
     pub revert: bool,
     pub cancelled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoldWarning {
+    pub places: u64,
+    pub volume_mm3: f64,
+    pub jacobian_min: f64,
+}
+
+pub trait WarpRefineHost: Send + Sync {
+    fn check(&self, record: &RecordEdit) -> Result<Option<FoldWarning>, String>;
+    fn save(&self, record: &RecordEdit, approve: bool) -> Result<String, String>;
+    fn revert(&self) -> Result<String, String>;
+}
+
+pub type HostFactory = Box<dyn Fn(&WarpRefineRequest) -> Option<Arc<dyn WarpRefineHost>> + Send>;
+
+enum HostJob {
+    Check(RecordEdit, bool),
+    Save(RecordEdit, bool),
+    Revert,
+}
+
+enum HostDone {
+    Checked(RecordEdit, bool, Option<FoldWarning>),
+    Saved(RecordEdit, String),
+    Reverted(String),
+    Failed(&'static str, String),
+}
+
+fn run_host_job(host: &dyn WarpRefineHost, job: HostJob) -> HostDone {
+    match job {
+        HostJob::Check(record, approve) => match host.check(&record) {
+            Ok(fold) => HostDone::Checked(record, approve, fold),
+            Err(e) => HostDone::Failed("The corrections could not be checked", e),
+        },
+        HostJob::Save(record, approve) => match host.save(&record, approve) {
+            Ok(msg) => HostDone::Saved(record, msg),
+            Err(e) => HostDone::Failed("The corrections could not be saved", e),
+        },
+        HostJob::Revert => match host.revert() {
+            Ok(msg) => HostDone::Reverted(msg),
+            Err(e) => HostDone::Failed("The automatic normalization could not be restored", e),
+        },
+    }
+}
+
+pub fn fold_question(f: &FoldWarning) -> String {
+    format!(
+        "The correction folds the image at {} {} ({:.1} mm³); save anyway?",
+        f.places,
+        if f.places == 1 { "place" } else { "places" },
+        f.volume_mm3
+    )
 }
 
 pub fn record_landmarks(record: &RecordEdit) -> VizResult<Vec<Landmark>> {
@@ -390,15 +465,42 @@ struct LoadedAtlas {
     masks: Vec<Option<Arc<AtlasMask>>>,
 }
 
-fn load_atlas_set(set: &AtlasLeadSetV1, progress: Option<&LoadProgress>) -> VizResult<LoadedAtlas> {
+#[derive(Clone)]
+struct CancelToken {
+    current: Arc<AtomicU64>,
+    mine: u64,
+}
+
+impl CancelToken {
+    fn cancelled(&self) -> bool {
+        self.current.load(Ordering::Acquire) != self.mine
+    }
+}
+
+fn atlas_cancelled() -> VizError {
+    VizError::Refine("loading the atlas set was cancelled".into())
+}
+
+fn load_atlas_set(
+    set: &AtlasLeadSetV1,
+    progress: Option<&LoadProgress>,
+    cancel: Option<&CancelToken>,
+) -> VizResult<LoadedAtlas> {
+    let stop = || cancel.is_some_and(CancelToken::cancelled);
+    if stop() {
+        return Err(atlas_cancelled());
+    }
     let built = build_lead_set(set, &None)?;
     if let Some(p) = progress {
         p.add_total(built.meshes.len());
     }
-    let masks = built
+    let masks: Vec<Option<Arc<AtlasMask>>> = built
         .meshes
         .par_iter()
         .map(|m| {
+            if stop() {
+                return None;
+            }
             if let Some(p) = progress {
                 p.start(&m.name);
             }
@@ -418,6 +520,9 @@ fn load_atlas_set(set: &AtlasLeadSetV1, progress: Option<&LoadProgress>) -> VizR
             mask
         })
         .collect();
+    if stop() {
+        return Err(atlas_cancelled());
+    }
     Ok(LoadedAtlas {
         names: built.meshes.iter().map(|m| m.name.clone()).collect(),
         colors: built.meshes.iter().map(|m| m.color).collect(),
@@ -437,9 +542,23 @@ struct AtlasState {
     error: Option<String>,
     shown: Vec<(usize, Arc<AtlasMask>)>,
     shown_rev: Option<u64>,
+    token: Arc<AtomicU64>,
+}
+
+impl Drop for AtlasState {
+    fn drop(&mut self) {
+        self.token.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 impl AtlasState {
+    fn next_token(&self) -> CancelToken {
+        CancelToken {
+            mine: self.token.fetch_add(1, Ordering::AcqRel) + 1,
+            current: Arc::clone(&self.token),
+        }
+    }
+
     fn install(&mut self, loaded: LoadedAtlas) {
         self.visible = loaded.initial.clone();
         self.visible.resize(loaded.masks.len(), true);
@@ -461,9 +580,13 @@ impl AtlasState {
         self.rev += 1;
         let (tx, rx) = channel();
         let ctx = ctx.clone();
+        let token = self.next_token();
         std::thread::spawn(move || {
-            let _ = tx.send(load_atlas_set(&set, None));
-            ctx.request_repaint();
+            let loaded = load_atlas_set(&set, None, Some(&token));
+            if !token.cancelled() {
+                let _ = tx.send(loaded);
+                ctx.request_repaint();
+            }
         });
         self.loading = Some(rx);
     }
@@ -566,6 +689,139 @@ fn run_fit(
     }
 }
 
+struct FitJob {
+    record: RecordEdit,
+    igrid: Grid,
+    generation: u64,
+}
+
+struct FitSlot {
+    job: Mutex<(Option<FitJob>, bool)>,
+    wake: Condvar,
+}
+
+struct FitWorker {
+    slot: Arc<FitSlot>,
+    rx: Receiver<FitResult>,
+    latest: Arc<AtomicU64>,
+    submitted: u64,
+    received: u64,
+}
+
+fn fit_loop(slot: Arc<FitSlot>, tx: Sender<FitResult>, latest: Arc<AtomicU64>) {
+    loop {
+        let job = {
+            let mut guard = match slot.job.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            loop {
+                if guard.1 {
+                    return;
+                }
+                if let Some(job) = guard.0.take() {
+                    break job;
+                }
+                guard = match slot.wake.wait(guard) {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+            }
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_fit(&job.record, &job.igrid, job.generation, Some(&latest))
+        }))
+        .unwrap_or_else(|_| FitResult {
+            generation: job.generation,
+            field: Err(VizError::Refine("the fit stopped unexpectedly".into())),
+            summary: FitSummary {
+                corrections: 0,
+                landmarks: 0,
+                seconds: 0.0,
+                jacobian_min: None,
+            },
+        });
+        if tx.send(res).is_err() {
+            return;
+        }
+    }
+}
+
+impl FitWorker {
+    fn new() -> Self {
+        let slot = Arc::new(FitSlot {
+            job: Mutex::new((None, false)),
+            wake: Condvar::new(),
+        });
+        let latest = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = channel();
+        let (s, l) = (Arc::clone(&slot), Arc::clone(&latest));
+        std::thread::spawn(move || fit_loop(s, tx, l));
+        Self {
+            slot,
+            rx,
+            latest,
+            submitted: 0,
+            received: 0,
+        }
+    }
+
+    fn submit(&mut self, record: RecordEdit, igrid: Grid) -> u64 {
+        self.submitted += 1;
+        let generation = self.submitted;
+        self.latest.store(generation, Ordering::Release);
+        let mut guard = match self.slot.job.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.0 = Some(FitJob {
+            record,
+            igrid,
+            generation,
+        });
+        drop(guard);
+        self.slot.wake.notify_one();
+        generation
+    }
+
+    fn busy(&self) -> bool {
+        self.received < self.submitted
+    }
+
+    fn poll(&mut self) -> Result<Option<FitResult>, ()> {
+        let mut out = None;
+        loop {
+            match self.rx.try_recv() {
+                Ok(res) => {
+                    self.received = self.received.max(res.generation);
+                    if res.generation == self.submitted {
+                        out = Some(res);
+                    }
+                }
+                Err(TryRecvError::Empty) => return Ok(out),
+                Err(TryRecvError::Disconnected) => {
+                    self.received = self.submitted;
+                    return if out.is_some() { Ok(out) } else { Err(()) };
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FitWorker {
+    fn drop(&mut self) {
+        self.latest.store(u64::MAX, Ordering::Release);
+        let mut guard = match self.slot.job.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.1 = true;
+        guard.0 = None;
+        drop(guard);
+        self.slot.wake.notify_all();
+    }
+}
+
 fn template_for(subject_key: &str, templates: &[ImageChoice]) -> usize {
     let want = if subject_key.to_ascii_uppercase().contains("T2") {
         "T2"
@@ -592,7 +848,8 @@ pub struct WarpRefinePanel {
     map_rev: u64,
     field_grid: Grid,
     igrid: Grid,
-    record: RecordEdit,
+    editor: CorrectionsEditor,
+    fitted_rev: Option<u64>,
     radius_mm: f64,
     subjects: Vec<ImageSlot>,
     subj_sel: usize,
@@ -602,10 +859,8 @@ pub struct WarpRefinePanel {
     tmpl_last: f32,
     atlas: AtlasState,
     show_outlines: bool,
-    fit_rx: Option<Receiver<FitResult>>,
-    fit_latest: Arc<AtomicU64>,
+    worker: FitWorker,
     dismissed_errors: Vec<String>,
-    fit_gen: u64,
     fit: Option<FitSummary>,
     fit_error: Option<String>,
     cross: P3,
@@ -630,6 +885,31 @@ pub struct WarpRefinePanel {
     last_preview_ms: Option<f64>,
     em: f32,
     out: WarpRefineOutput,
+    geos: [Option<PaneGeo>; 3],
+    tool: Tool,
+    draw_mode: DrawMode,
+    ring_mode: RingMode,
+    ring_amount_pct: f64,
+    pending: Pending,
+    drag_plane: Option<RefinePlane>,
+    smudge_spare: Option<GridField>,
+    queued: VecDeque<(NewCorrection, f64)>,
+    auto_update: bool,
+    modifiable: bool,
+    selected: Option<usize>,
+    show_sources: bool,
+    show_targets: bool,
+    name_edit: Option<(usize, String)>,
+    table_note: Option<String>,
+    tool_note: Option<String>,
+    host: Option<Arc<dyn WarpRefineHost>>,
+    job: Option<Receiver<HostDone>>,
+    job_label: &'static str,
+    job_title: &'static str,
+    fold_ask: Option<(FoldWarning, RecordEdit, bool)>,
+    revert_ask: bool,
+    host_note: Option<String>,
+    host_error: Option<(&'static str, String)>,
 }
 
 impl WarpRefinePanel {
@@ -728,16 +1008,14 @@ impl WarpRefinePanel {
         if let Some(slot) = templates.get_mut(tmpl_sel) {
             fill(slot)?;
         }
-        let mut atlas = AtlasState {
-            sets: req.atlas_sets.clone(),
-            ..Default::default()
-        };
+        let mut atlas = AtlasState::default();
+        atlas.sets = req.atlas_sets.clone();
         if !atlas.sets.is_empty() {
             let wanted = req.atlas_set.as_deref();
             atlas.sel = wanted
                 .and_then(|w| atlas.sets.iter().position(|s| s.set_id() == w))
                 .unwrap_or_else(|| default_set_index(atlas.sets.iter().map(|s| s.name.as_str())));
-            match load_atlas_set(&atlas.sets[atlas.sel], Some(progress)) {
+            match load_atlas_set(&atlas.sets[atlas.sel], Some(progress), None) {
                 Ok(loaded) => atlas.install(loaded),
                 Err(e) => atlas.error = Some(e.to_string()),
             }
@@ -759,7 +1037,8 @@ impl WarpRefinePanel {
             map_rev: 1,
             field_grid,
             igrid,
-            record,
+            editor: CorrectionsEditor::new(record),
+            fitted_rev: Some(0),
             radius_mm,
             subjects,
             subj_sel: 0,
@@ -769,10 +1048,8 @@ impl WarpRefinePanel {
             tmpl_last: TEMPLATE_OPACITY_ON,
             atlas,
             show_outlines: true,
-            fit_rx: None,
-            fit_latest: Arc::new(AtomicU64::new(0)),
+            worker: FitWorker::new(),
             dismissed_errors: Vec::new(),
-            fit_gen: 0,
             fit: Some(fitted.summary),
             fit_error: None,
             cross,
@@ -797,8 +1074,87 @@ impl WarpRefinePanel {
             last_preview_ms: None,
             em: DEFAULT_EM,
             out: WarpRefineOutput::default(),
+            geos: [None; 3],
+            tool: Tool::Crosshair,
+            draw_mode: DrawMode::ToNearest,
+            ring_mode: RingMode::Shrink,
+            ring_amount_pct: RING_AMOUNT_DEFAULT_PCT,
+            pending: Pending::Idle,
+            drag_plane: None,
+            smudge_spare: None,
+            queued: VecDeque::new(),
+            auto_update: true,
+            modifiable: false,
+            selected: None,
+            show_sources: false,
+            show_targets: true,
+            name_edit: None,
+            table_note: None,
+            tool_note: None,
+            host: None,
+            job: None,
+            job_label: "",
+            job_title: "",
+            fold_ask: None,
+            revert_ask: false,
+            host_note: None,
+            host_error: None,
             req,
         })
+    }
+
+    pub fn set_host(&mut self, host: Option<Arc<dyn WarpRefineHost>>) {
+        self.host = host;
+    }
+
+    pub fn has_host(&self) -> bool {
+        self.host.is_some()
+    }
+
+    pub fn tool(&self) -> Tool {
+        self.tool
+    }
+
+    pub fn set_tool(&mut self, tool: Tool) {
+        if tool != self.tool {
+            self.cancel_pending();
+            self.tool = tool;
+        }
+    }
+
+    pub fn set_draw_mode(&mut self, mode: DrawMode) {
+        if mode != self.draw_mode {
+            self.cancel_pending();
+            self.draw_mode = mode;
+        }
+    }
+
+    pub fn set_ring(&mut self, mode: RingMode, amount_pct: f64) {
+        self.ring_mode = mode;
+        self.ring_amount_pct = amount_pct.clamp(RING_AMOUNT_RANGE_PCT.0, RING_AMOUNT_RANGE_PCT.1);
+    }
+
+    pub fn set_auto_update(&mut self, on: bool) {
+        self.auto_update = on;
+        if on && self.stale() {
+            self.start_fit();
+        }
+    }
+
+    pub fn set_modifiable(&mut self, on: bool) {
+        self.modifiable = on;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.editor.dirty()
+    }
+
+    pub fn stale(&self) -> bool {
+        self.fitted_rev != Some(self.editor.rev())
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.worker.busy() || self.job.is_some() || !self.queued.is_empty()
     }
 
     pub fn request(&self) -> &WarpRefineRequest {
@@ -810,7 +1166,7 @@ impl WarpRefinePanel {
     }
 
     pub fn record(&self) -> &RecordEdit {
-        &self.record
+        self.editor.record()
     }
 
     pub fn radius_mm(&self) -> f64 {
@@ -848,7 +1204,9 @@ impl WarpRefinePanel {
     }
 
     pub fn is_settled(&self) -> bool {
-        self.fit_rx.is_none()
+        !self.worker.busy()
+            && self.job.is_none()
+            && self.queued.is_empty()
             && self.atlas.loading.is_none()
             && self.subjects.iter().all(|s| s.loading.is_none())
             && self.templates.iter().all(|s| s.loading.is_none())
@@ -863,8 +1221,11 @@ impl WarpRefinePanel {
             ));
         }
         record_landmarks(&record)?;
-        self.record = record;
-        self.start_fit();
+        self.cancel_pending();
+        self.queued.clear();
+        if self.editor.replace(record) {
+            self.after_edit();
+        }
         Ok(())
     }
 
@@ -884,8 +1245,24 @@ impl WarpRefinePanel {
         self.fit_pending = [true; 3];
     }
 
+    fn after_edit(&mut self) {
+        if let Some(s) = self.selected {
+            if s >= self.editor.record().corrections.len() {
+                self.selected = None;
+            }
+        }
+        if self.auto_update {
+            self.start_fit();
+        }
+    }
+
+    pub fn calculate(&mut self) {
+        self.start_fit();
+    }
+
     fn start_fit(&mut self) {
-        let record = self.record.clone();
+        let record = self.editor.record().clone();
+        let rev = self.editor.rev();
         let spacing = record.field_spacing_mm;
         let igrid = if (self.igrid.spacing()[0] - spacing).abs() < 1e-9 {
             self.igrid
@@ -898,61 +1275,39 @@ impl WarpRefinePanel {
                 }
             }
         };
+        if igrid != self.igrid {
+            self.cancel_pending();
+            self.smudge_spare = None;
+        }
         self.igrid = igrid;
-        self.fit_gen += 1;
-        let generation = self.fit_gen;
-        self.fit_latest.store(generation, Ordering::Release);
-        let (tx, rx) = channel();
-        let latest = Arc::clone(&self.fit_latest);
-        std::thread::spawn(move || {
-            let _ = tx.send(run_fit(&record, &igrid, generation, Some(&latest)));
-        });
-        self.fit_rx = Some(rx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn edit_temporary(&mut self, now_s: f64, edit: impl FnOnce(&mut GridField)) {
-        let igrid = self.igrid;
-        let field = self
-            .mapping
-            .temporary
-            .get_or_insert_with(|| GridField::zeros(igrid));
-        edit(field);
-        field.refresh_active();
-        self.map_rev += 1;
-        self.sched.note_change(now_s);
+        self.fitted_rev = Some(rev);
+        self.worker.submit(record, igrid);
     }
 
     fn poll_jobs(&mut self, ctx: &egui::Context, now_s: f64) {
-        if let Some(rx) = &self.fit_rx {
-            match rx.try_recv() {
-                Ok(res) => {
-                    self.fit_rx = None;
-                    if res.generation == self.fit_gen {
-                        match res.field {
-                            Ok(field) => {
-                                self.mapping.correction = field;
-                                self.map_rev += 1;
-                                self.fit = Some(res.summary);
-                                self.fit_error = None;
-                                self.sched.note_change(now_s);
-                            }
-                            Err(e) => self.fit_error = Some(e.to_string()),
-                        }
-                    }
+        match self.worker.poll() {
+            Ok(Some(res)) => match res.field {
+                Ok(field) => {
+                    self.mapping.correction = field;
+                    self.map_rev += 1;
+                    self.fit = Some(res.summary);
+                    self.fit_error = None;
+                    self.sched.note_change(now_s);
                 }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    self.fit_rx = None;
-                    self.fit_error = Some("the correction could not be computed".into());
-                }
-            }
+                Err(e) => self.fit_error = Some(e.to_string()),
+            },
+            Ok(None) => {}
+            Err(()) => self.fit_error = Some("the correction could not be computed".into()),
         }
+        self.commit_queued();
+        self.poll_host();
         for slot in self.subjects.iter_mut().chain(self.templates.iter_mut()) {
             slot.poll();
         }
         self.atlas.poll();
-        let busy = self.fit_rx.is_some()
+        let busy = self.worker.busy()
+            || self.job.is_some()
+            || !self.queued.is_empty()
             || self.atlas.loading.is_some()
             || self
                 .subjects
@@ -962,6 +1317,529 @@ impl WarpRefinePanel {
         if busy {
             ctx.request_repaint_after(Duration::from_millis(POLL_MS));
         }
+    }
+
+    fn cancel_pending(&mut self) {
+        if matches!(self.pending, Pending::Smudge { .. }) {
+            self.drop_temporary();
+        }
+        self.pending = Pending::Idle;
+        self.drag_plane = None;
+    }
+
+    fn drop_temporary(&mut self) {
+        if let Some(mut w) = self.mapping.temporary.take() {
+            w.clear();
+            self.smudge_spare = Some(w);
+            self.map_rev += 1;
+        }
+    }
+
+    fn queue(&mut self, new: NewCorrection) {
+        self.queued.push_back((new, self.radius_mm));
+        self.commit_queued();
+    }
+
+    fn commit_queued(&mut self) {
+        while !self.worker.busy() {
+            let Some((new, radius)) = self.queued.pop_front() else {
+                return;
+            };
+            let igrid = self.igrid;
+            let cx = CommitContext {
+                radius_mm: radius,
+                current: self.mapping.correction.as_ref(),
+                modifiable: self.modifiable.then_some(&igrid),
+            };
+            match prepare(self.editor.record(), new, &cx) {
+                Ok(next) => {
+                    let name = next.corrections.last().map(|c| c.name.clone());
+                    if self.editor.replace(next) {
+                        self.tool_note = name.map(|n| format!("Added {n}."));
+                        self.after_edit();
+                    }
+                }
+                Err(e) => self.tool_note = Some(e.to_string()),
+            }
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        self.cancel_pending();
+        if self.queued.pop_back().is_some() {
+            return true;
+        }
+        let done = self.editor.undo();
+        if done {
+            self.after_edit();
+        }
+        done
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.cancel_pending();
+        let done = self.editor.redo();
+        if done {
+            self.after_edit();
+        }
+        done
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.queued.is_empty() || self.editor.can_undo()
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.job.is_some()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.editor.can_redo()
+    }
+
+    pub fn select(&mut self, idx: Option<usize>) {
+        self.selected = idx.filter(|i| *i < self.editor.record().corrections.len());
+        if let Some(c) = self
+            .selected
+            .and_then(|i| self.editor.record().corrections.get(i))
+        {
+            if let Some(m) = centroid(&c.target) {
+                self.set_crosshair(m);
+            }
+        }
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    fn edited(&mut self, changed: bool) {
+        if changed {
+            self.after_edit();
+        }
+    }
+
+    pub fn request_save(&mut self, approve: bool) {
+        if self.job.is_some() || (!approve && !self.editor.dirty()) {
+            return;
+        }
+        self.cancel_pending();
+        let record = self.editor.record().clone();
+        if self.host.is_some() {
+            self.spawn_job(HostJob::Check(record, approve), "Checking the corrections…");
+        } else {
+            self.out.save = Some(record);
+            self.out.approve = approve;
+            self.editor.mark_saved();
+        }
+    }
+
+    pub fn confirm_fold(&mut self, save: bool) {
+        if let Some((_, record, approve)) = self.fold_ask.take() {
+            if save {
+                self.spawn_job(HostJob::Save(record, approve), "Saving the corrections…");
+            }
+        }
+    }
+
+    pub fn fold_pending(&self) -> Option<FoldWarning> {
+        self.fold_ask.as_ref().map(|f| f.0)
+    }
+
+    pub fn request_revert(&mut self) {
+        if self.job.is_none() {
+            self.revert_ask = true;
+        }
+    }
+
+    pub fn confirm_revert(&mut self, revert: bool) {
+        if !std::mem::take(&mut self.revert_ask) || !revert {
+            return;
+        }
+        if self.host.is_some() {
+            self.spawn_job(HostJob::Revert, "Restoring the automatic normalization…");
+        } else {
+            self.out.revert = true;
+        }
+    }
+
+    pub fn discard(&mut self) {
+        self.cancel_pending();
+        self.queued.clear();
+        let changed = self.editor.discard();
+        self.edited(changed);
+        self.out.cancelled = true;
+    }
+
+    pub fn host_note(&self) -> Option<&str> {
+        self.host_note.as_deref()
+    }
+
+    pub fn host_error(&self) -> Option<&str> {
+        self.host_error.as_ref().map(|e| e.1.as_str())
+    }
+
+    fn spawn_job(&mut self, job: HostJob, label: &'static str) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        self.job_title = match job {
+            HostJob::Check(..) => "The corrections could not be checked",
+            HostJob::Save(..) => "The corrections could not be saved",
+            HostJob::Revert => "The automatic normalization could not be restored",
+        };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_host_job(host.as_ref(), job));
+        });
+        self.job = Some(rx);
+        self.job_label = label;
+        self.host_error = None;
+    }
+
+    fn poll_host(&mut self) {
+        let Some(rx) = &self.job else {
+            return;
+        };
+        let done = match rx.try_recv() {
+            Ok(d) => d,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                HostDone::Failed(self.job_title, "the work stopped unexpectedly".into())
+            }
+        };
+        self.job = None;
+        match done {
+            HostDone::Checked(record, approve, Some(fold)) => {
+                self.fold_ask = Some((fold, record, approve));
+            }
+            HostDone::Checked(record, approve, None) => {
+                self.spawn_job(HostJob::Save(record, approve), "Saving the corrections…");
+            }
+            HostDone::Saved(record, msg) => {
+                self.editor.mark_saved_as(&record);
+                self.host_note = Some(msg);
+            }
+            HostDone::Reverted(msg) => {
+                self.editor.mark_unsaved();
+                self.host_note = Some(format!(
+                    "{msg} The view still shows the corrections; Save applies them again."
+                ));
+            }
+            HostDone::Failed(title, msg) => self.host_error = Some((title, msg)),
+        }
+    }
+
+    fn world_at(&self, plane: RefinePlane, geo: PaneGeo, p: egui::Pos2) -> P3 {
+        let (u, v) = geo.uv_of(p);
+        self.fixed
+            .world_for_plane_uv(plane, u, v, self.slice_of(plane) as f64)
+    }
+
+    fn screen_of(&self, plane: RefinePlane, geo: PaneGeo, w: P3) -> egui::Pos2 {
+        let (u, v, _) = self
+            .fixed
+            .plane_uv_for_world(plane, w, self.slice_of(plane));
+        geo.screen_pos(u, v)
+    }
+
+    fn near_slice(&self, plane: RefinePlane, w: P3) -> bool {
+        let ta = plane.axes().2;
+        (self.fixed.world_to_voxel(w)[ta] - self.slice_of(plane) as f64).abs() <= NEAR_SLICE_VOXELS
+    }
+
+    fn tool_input(
+        &mut self,
+        ctx: &egui::Context,
+        resp: &egui::Response,
+        plane: RefinePlane,
+        geo: PaneGeo,
+        now_s: f64,
+    ) {
+        let (pressed, released, down, secondary, mods, moves, origin, latest) = ctx.input(|i| {
+            let moves: Vec<egui::Pos2> = i
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::PointerMoved(p) => Some(*p),
+                    _ => None,
+                })
+                .collect();
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_released(),
+                i.pointer.primary_down(),
+                i.pointer.secondary_pressed(),
+                i.modifiers,
+                moves,
+                i.pointer.press_origin(),
+                i.pointer.latest_pos(),
+            )
+        });
+        let mine = self.drag_plane == Some(plane);
+        if secondary && !self.pending.is_idle() && (resp.hovered() || mine) {
+            self.cancel_pending();
+            return;
+        }
+        let plain = !mods.shift && !mods.alt && !mods.ctrl && !mods.command;
+        if pressed && plain && resp.hovered() && self.drag_plane.is_none() {
+            if let Some(p) = origin.or(latest) {
+                self.drag_plane = Some(plane);
+                let w = self.world_at(plane, geo, p);
+                self.tool_press(w);
+            }
+        }
+        if self.drag_plane == Some(plane) {
+            if down || released {
+                for p in &moves {
+                    let w = self.world_at(plane, geo, *p);
+                    self.tool_drag(w, now_s);
+                    if self.drag_plane.is_none() {
+                        return;
+                    }
+                }
+            }
+            if released {
+                self.drag_plane = None;
+                if let Some(p) = latest {
+                    let w = self.world_at(plane, geo, p);
+                    self.tool_release(plane, geo, p, w);
+                }
+            }
+        } else if resp.hovered() {
+            if let Some(p) = latest {
+                let w = self.world_at(plane, geo, p);
+                if let Pending::PointSource { preview, .. } = &mut self.pending {
+                    *preview = Some(w);
+                }
+            }
+        }
+    }
+
+    fn tool_press(&mut self, w: P3) {
+        match self.tool {
+            Tool::Smudge => {
+                let igrid = self.igrid;
+                let field = match self.smudge_spare.take() {
+                    Some(f) if *f.grid() == igrid => f,
+                    _ => GridField::zeros(igrid),
+                };
+                self.mapping.temporary = Some(field);
+                self.pending = Pending::Smudge {
+                    path: vec![w],
+                    prev: w,
+                };
+                self.tool_note = None;
+            }
+            Tool::Draw => {
+                let first = match std::mem::replace(&mut self.pending, Pending::Idle) {
+                    Pending::DrawWaiting { first } => Some(first),
+                    _ => None,
+                };
+                self.pending = Pending::Draw {
+                    line: vec![w],
+                    first,
+                };
+            }
+            Tool::ShrinkExpand => self.pending = Pending::Ring { centre: w },
+            Tool::Crosshair | Tool::PointToPoint | Tool::FixedPoint => {}
+        }
+    }
+
+    fn tool_drag(&mut self, w: P3, now_s: f64) {
+        let radius = self.radius_mm;
+        match &mut self.pending {
+            Pending::Smudge { path, prev } => {
+                let Some(field) = self.mapping.temporary.as_mut() else {
+                    return;
+                };
+                if smudge_step(field, *prev, w, radius) {
+                    path.push(w);
+                    *prev = w;
+                    self.map_rev += 1;
+                    self.sched.note_change(now_s);
+                } else {
+                    self.cancel_pending();
+                    self.tool_note = Some(
+                        "The smudge reached the edge of the correction grid and was cancelled."
+                            .into(),
+                    );
+                }
+            }
+            Pending::Draw { line, .. } => draw_add(line, w),
+            Pending::Ring { centre } => *centre = w,
+            _ => {}
+        }
+    }
+
+    fn pane_axes(&self, plane: RefinePlane, geo: PaneGeo, p: egui::Pos2) -> (P3, P3) {
+        let o = self.world_at(plane, geo, p);
+        let r = self.world_at(plane, geo, p + egui::vec2(1.0, 0.0));
+        let u = self.world_at(plane, geo, p - egui::vec2(0.0, 1.0));
+        (
+            [r[0] - o[0], r[1] - o[1], r[2] - o[2]],
+            [u[0] - o[0], u[1] - o[1], u[2] - o[2]],
+        )
+    }
+
+    fn tool_release(&mut self, plane: RefinePlane, geo: PaneGeo, p: egui::Pos2, w: P3) {
+        let pending = std::mem::replace(&mut self.pending, Pending::Idle);
+        match (self.tool, pending) {
+            (Tool::Smudge, Pending::Smudge { path, .. }) => {
+                let source = resample_curve(&path, SAMPLE_STEP_MM);
+                let target = match &self.mapping.temporary {
+                    Some(f) => source.iter().map(|s| invert_point(f, *s)).collect(),
+                    None => source.clone(),
+                };
+                self.drop_temporary();
+                self.queue(NewCorrection {
+                    kind: "smudge",
+                    name: CorrectionName::Numbered("smudge"),
+                    source,
+                    target,
+                    undo_current: true,
+                });
+            }
+            (Tool::Draw, Pending::Draw { line, first }) => self.finish_draw(plane, line, first),
+            (Tool::PointToPoint, Pending::PointSource { source, .. }) => {
+                self.queue(NewCorrection {
+                    kind: "point",
+                    name: CorrectionName::Numbered("point"),
+                    source: vec![source],
+                    target: vec![w],
+                    undo_current: true,
+                });
+            }
+            (Tool::PointToPoint, _) => {
+                self.pending = Pending::PointSource {
+                    source: w,
+                    preview: None,
+                };
+            }
+            (Tool::ShrinkExpand, Pending::Ring { .. }) => {
+                let (right, up) = self.pane_axes(plane, geo, p);
+                let (source, target) = ring(
+                    w,
+                    right,
+                    up,
+                    self.radius_mm,
+                    self.ring_mode,
+                    self.ring_amount_pct,
+                );
+                let base = match self.ring_mode {
+                    RingMode::Shrink => "Shrink",
+                    RingMode::Expand => "Expand",
+                };
+                self.queue(NewCorrection {
+                    kind: self.ring_mode.kind(),
+                    name: CorrectionName::Numbered(base),
+                    source,
+                    target,
+                    undo_current: true,
+                });
+            }
+            (Tool::FixedPoint, _) => {
+                self.queue(NewCorrection {
+                    kind: "fixed",
+                    name: CorrectionName::Numbered("fixed point"),
+                    source: vec![w],
+                    target: vec![w],
+                    undo_current: false,
+                });
+            }
+            (_, other) => self.pending = other,
+        }
+    }
+
+    fn finish_draw(&mut self, plane: RefinePlane, line: Vec<P3>, first: Option<Vec<P3>>) {
+        let line = resample_curve(&line, SAMPLE_STEP_MM);
+        if line.len() < 2 {
+            self.tool_note = Some("The line is too short; draw at least 2 mm.".into());
+            if let Some(first) = first {
+                self.pending = Pending::DrawWaiting { first };
+            }
+            return;
+        }
+        match self.draw_mode {
+            DrawMode::ToFollowingLine => match first {
+                Some(first) => {
+                    let target = resample_count(&curve_points(&line), first.len());
+                    self.queue(NewCorrection {
+                        kind: "draw",
+                        name: CorrectionName::Numbered("drawing"),
+                        source: first,
+                        target,
+                        undo_current: true,
+                    });
+                }
+                None => {
+                    self.pending = Pending::DrawWaiting { first: line };
+                    self.tool_note = Some("Now draw the line it belongs on.".into());
+                }
+            },
+            DrawMode::ToNearest | DrawMode::FromNearest => {
+                let (grid, contours) = self.structure_contours_at(plane);
+                let Some(snap) = snap_to_structure(&line, &grid, &contours) else {
+                    self.tool_note = Some(
+                        "No shown atlas structure is cut by this slice; nothing was stored.".into(),
+                    );
+                    return;
+                };
+                let structure = self
+                    .atlas
+                    .loaded
+                    .as_ref()
+                    .and_then(|l| l.names.get(snap.structure).cloned())
+                    .unwrap_or_else(|| format!("structure {}", snap.structure));
+                let set = self
+                    .atlas
+                    .sets
+                    .get(self.atlas.sel)
+                    .map_or_else(|| "atlas".to_owned(), |s| s.name.clone());
+                let (source, target) = match self.draw_mode {
+                    DrawMode::FromNearest => (snap.points, line),
+                    _ => (line, snap.points),
+                };
+                self.queue(NewCorrection {
+                    kind: "draw",
+                    name: CorrectionName::Plain(format!("{set}_{structure}")),
+                    source,
+                    target,
+                    undo_current: true,
+                });
+            }
+        }
+    }
+
+    fn structure_contours_at(&self, plane: RefinePlane) -> (PaneGrid, Vec<(usize, Vec<Segment>)>) {
+        let grid = PaneGrid::new(&self.fixed, plane, self.slice_of(plane), self.step_full);
+        let mut out = Vec::new();
+        if !self.show_outlines {
+            return (grid, out);
+        }
+        let mut pts = Vec::new();
+        match self.frame {
+            RefineFrame::Template => fixed_points(&grid, &mut pts),
+            RefineFrame::Native => mapped_points(&grid, &self.mapping, false, &mut pts),
+        }
+        let bounds = points_bounds(&pts);
+        let mut scratch = Vec::new();
+        let mut segs = Vec::new();
+        for (id, mask) in &self.atlas.shown {
+            structure_contours(
+                mask,
+                &pts,
+                grid.nu,
+                grid.nv,
+                &bounds,
+                &mut scratch,
+                &mut segs,
+            );
+            if !segs.is_empty() {
+                out.push((*id, segs.clone()));
+            }
+        }
+        (grid, out)
     }
 
     fn slice_of(&self, plane: RefinePlane) -> usize {
@@ -989,7 +1867,14 @@ impl WarpRefinePanel {
         let mut layout = None;
         let mut reset = false;
         let mut radius = 1.0;
+        let pending = !self.pending.is_idle();
+        let (mut undo, mut redo, mut save, mut cancel) = (false, false, false, false);
         ctx.input_mut(|i| {
+            undo = take_key(i, egui::Key::Z, false, false, true);
+            redo = take_key(i, egui::Key::Y, false, false, true)
+                || take_key(i, egui::Key::Z, false, true, true);
+            save = take_key(i, egui::Key::Enter, false, false, true);
+            cancel = pending && take_key(i, egui::Key::Escape, false, false, false);
             for (key, plane) in [
                 (egui::Key::Num1, RefinePlane::Axial),
                 (egui::Key::Num2, RefinePlane::Coronal),
@@ -1027,7 +1912,22 @@ impl WarpRefinePanel {
                 false
             });
         });
+        if cancel {
+            self.cancel_pending();
+        }
+        if undo {
+            self.undo();
+        }
+        if redo {
+            self.redo();
+        }
+        if save {
+            self.request_save(false);
+        }
         if let Some(l) = layout {
+            if l != self.layout {
+                self.cancel_pending();
+            }
             self.layout = l;
         }
         if reset {
@@ -1228,11 +2128,15 @@ impl WarpRefinePanel {
         }
         let geo0 = PaneGeo::new(rect, virt, self.zoom[pi], self.pan[pi], extent);
         self.pane_input(&ctx, &resp, rect, plane, geo0, now_s);
+        if self.tool != Tool::Crosshair {
+            self.tool_input(&ctx, &resp, plane, geo0, now_s);
+        }
         let slice = self.slice_of(plane);
         let grid = PaneGrid::new(&self.fixed, plane, slice, step);
         let up = self.render_pane(plane, grid);
         self.upload(&ctx, plane);
         let geo = PaneGeo::new(rect, virt, self.zoom[pi], self.pan[pi], extent);
+        self.geos[pi] = Some(geo);
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         painter.rect_filled(rect, 0.0, pal.canvas);
         if let Some(tex) = &self.tex[pi] {
@@ -1245,6 +2149,7 @@ impl WarpRefinePanel {
         }
         self.paint_outlines(&painter, plane, geo);
         self.paint_crosshair(&painter, &pal, plane, geo, rect);
+        self.paint_marks(&painter, &pal, plane, geo);
         let hovered = resp.hovered();
         if hovered {
             if let Some(p) = resp.hover_pos() {
@@ -1341,6 +2246,106 @@ impl WarpRefinePanel {
         );
     }
 
+    fn paint_line(
+        &self,
+        painter: &egui::Painter,
+        plane: RefinePlane,
+        geo: PaneGeo,
+        pts: &[P3],
+        stroke: egui::Stroke,
+    ) {
+        if pts.len() < 2 {
+            return;
+        }
+        let line: Vec<egui::Pos2> = pts.iter().map(|p| self.screen_of(plane, geo, *p)).collect();
+        painter.add(egui::Shape::line(line, stroke));
+    }
+
+    fn paint_marks(
+        &self,
+        painter: &egui::Painter,
+        pal: &Palette,
+        plane: RefinePlane,
+        geo: PaneGeo,
+    ) {
+        let em = self.em;
+        let r = MARKER_EM * em;
+        let thin = egui::Stroke::new(STROKE_THIN_EM * em * 1.5, pal.accent);
+        let src_stroke = egui::Stroke::new(STROKE_THIN_EM * em * 1.5, pal.warn);
+        for (ci, c) in self.editor.record().corrections.iter().enumerate() {
+            let colour = if c.include {
+                pal.accent
+            } else {
+                pal.text_muted
+            };
+            if self.show_targets {
+                for t in c.target.iter().filter(|t| self.near_slice(plane, **t)) {
+                    painter.circle_filled(self.screen_of(plane, geo, *t), r, colour);
+                }
+            }
+            if self.show_sources {
+                for s in c.source.iter().filter(|s| self.near_slice(plane, **s)) {
+                    painter.circle_stroke(self.screen_of(plane, geo, *s), r, src_stroke);
+                }
+            }
+            if self.selected == Some(ci) {
+                let arrow = egui::Stroke::new(STROKE_THIN_EM * em * 2.0, pal.warn);
+                for (s, t) in c.source.iter().zip(&c.target) {
+                    let a = self.screen_of(plane, geo, *s);
+                    let b = self.screen_of(plane, geo, *t);
+                    painter.arrow(a, b - a, arrow);
+                }
+            }
+        }
+        match &self.pending {
+            Pending::Smudge { path, .. } if self.drag_plane == Some(plane) => {
+                self.paint_line(painter, plane, geo, path, thin);
+            }
+            Pending::Draw { line, first } => {
+                if self.drag_plane == Some(plane) {
+                    self.paint_line(painter, plane, geo, line, thin);
+                }
+                if let Some(f) = first
+                    .as_ref()
+                    .filter(|f| f.iter().all(|p| self.near_slice(plane, *p)))
+                {
+                    self.paint_line(painter, plane, geo, f, src_stroke);
+                }
+            }
+            Pending::DrawWaiting { first } if first.iter().all(|p| self.near_slice(plane, *p)) => {
+                self.paint_line(painter, plane, geo, first, src_stroke);
+            }
+            Pending::PointSource { source, preview } => {
+                if self.near_slice(plane, *source) {
+                    let a = self.screen_of(plane, geo, *source);
+                    painter.circle_stroke(a, r, src_stroke);
+                    if let Some(t) = preview.filter(|t| self.near_slice(plane, *t)) {
+                        let b = self.screen_of(plane, geo, t);
+                        painter.arrow(a, b - a, thin);
+                    }
+                }
+            }
+            Pending::Ring { centre } if self.drag_plane == Some(plane) => {
+                let c = self.screen_of(plane, geo, *centre);
+                let (right, up) = self.pane_axes(plane, geo, c);
+                let (source, target) = ring(
+                    *centre,
+                    right,
+                    up,
+                    self.radius_mm,
+                    self.ring_mode,
+                    self.ring_amount_pct,
+                );
+                for (s, t) in source.iter().zip(&target) {
+                    let a = self.screen_of(plane, geo, *s);
+                    let b = self.screen_of(plane, geo, *t);
+                    painter.arrow(a, b - a, thin);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn set_cross_from_screen(&mut self, plane: RefinePlane, geo: PaneGeo, p: egui::Pos2) {
         let (u, v) = geo.uv_of(p);
         let slice = self.slice_of(plane);
@@ -1393,6 +2398,7 @@ impl WarpRefinePanel {
             adjust_zoom_right_drag(&mut self.zoom[pi], resp.drag_delta().y);
         }
         let primary_plain = plain
+            && self.tool == Tool::Crosshair
             && (resp.clicked_by(egui::PointerButton::Primary)
                 || resp.dragged_by(egui::PointerButton::Primary));
         if primary_plain {
@@ -1453,8 +2459,13 @@ impl WarpRefinePanel {
         let (n, l) = self.fit.map_or_else(
             || {
                 (
-                    self.record.corrections.iter().filter(|c| c.include).count(),
-                    self.record.landmark_count(),
+                    self.editor
+                        .record()
+                        .corrections
+                        .iter()
+                        .filter(|c| c.include)
+                        .count(),
+                    self.editor.record().landmark_count(),
                 )
             },
             |f| (f.corrections, f.landmarks),
@@ -1472,6 +2483,12 @@ impl WarpRefinePanel {
         }
         if self.hold_automatic {
             parts.push("showing the automatic normalization".into());
+        }
+        if self.stale() && !self.auto_update {
+            parts.push("press Calculate to update the panes".into());
+        }
+        if self.editor.dirty() {
+            parts.push("unsaved changes".into());
         }
         parts.join(" · ")
     }
@@ -1499,6 +2516,7 @@ impl WarpRefinePanel {
         dismissed.retain(|d| {
             self.fit_error.as_ref() == Some(d)
                 || self.atlas.error.as_ref() == Some(d)
+                || self.host_error.as_ref().map(|h| &h.1) == Some(d)
                 || self
                     .subjects
                     .iter()
@@ -1507,9 +2525,14 @@ impl WarpRefinePanel {
         });
         self.dismissed_errors = dismissed;
         let pending = self
-            .fit_error
+            .host_error
             .iter()
-            .map(|e| ("The correction could not be computed", e))
+            .map(|(t, e)| (*t, e))
+            .chain(
+                self.fit_error
+                    .iter()
+                    .map(|e| ("The correction could not be computed", e)),
+            )
             .chain(
                 self.subjects
                     .get(self.subj_sel)
@@ -1577,9 +2600,16 @@ impl WarpRefinePanel {
                 ui.colored_label(colour, format!("minimum Jacobian {j:.2}"))
                     .on_hover_text("Smallest volume change of the correction on the interaction grid: below 0.2 the image is strongly compressed, at 0 or below it folds.");
             }
-            if self.fit_rx.is_some() {
+            if self.worker.busy() {
                 ui.spinner();
                 ui.label("Computing the correction…");
+            }
+            if self.job.is_some() {
+                ui.spinner();
+                ui.label(self.job_label);
+            }
+            if let Some(n) = self.tool_note.as_ref().or(self.host_note.as_ref()) {
+                ui.label(egui::RichText::new(n).color(pal.text_muted));
             }
             if let Some(e) = &self.fit_error {
                 ui.colored_label(pal.err, format!("Correction: {e}"));
@@ -1640,6 +2670,10 @@ impl WarpRefinePanel {
             ui.label(egui::RichText::new(self.frame.label()).strong())
                 .on_hover_text(hover);
         });
+        ui.separator();
+        self.tools_ui(ui);
+        ui.separator();
+        self.corrections_ui(ui, &pal);
         ui.separator();
         ui.label(egui::RichText::new("Subject image").strong());
         let mut sel = self.subj_sel;
@@ -1823,23 +2857,7 @@ impl WarpRefinePanel {
             }
         }
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Radius").strong());
-            let mut r = self.radius_mm;
-            if ui
-                .add(
-                    egui::Slider::new(&mut r, RADIUS_MIN_MM..=RADIUS_MAX_MM)
-                        .suffix(" mm")
-                        .fixed_decimals(1),
-                )
-                .on_hover_text(
-                    "Radius of the next correction, drawn as a ring at the pointer (keys + and -).",
-                )
-                .changed()
-            {
-                self.radius_mm = r.clamp(RADIUS_MIN_MM, RADIUS_MAX_MM);
-            }
-        });
+        self.advanced_ui(ui);
         ui.separator();
         egui::CollapsingHeader::new("Keys and mouse")
             .default_open(false)
@@ -1857,8 +2875,379 @@ impl WarpRefinePanel {
             });
         widgets::info_icon(
             ui,
-            "The correction tools, the corrections table, saving and the native-frame switch are not part of this view yet.",
+            "Snap and the switch between the template and the native frame are not part of this view yet.",
         );
+    }
+
+    fn tools_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Tool").strong());
+        let mut chosen = self.tool;
+        ui.horizontal_wrapped(|ui| {
+            for t in Tool::ALL {
+                ui.selectable_value(&mut chosen, t, t.label())
+                    .on_hover_text(t.tooltip());
+            }
+        });
+        self.set_tool(chosen);
+        match self.tool {
+            Tool::Draw => {
+                let mut mode = self.draw_mode;
+                egui::ComboBox::from_id_salt("warp_refine_draw_mode")
+                    .selected_text(mode.label())
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for m in DrawMode::ALL {
+                            ui.selectable_value(&mut mode, m, m.label())
+                                .on_hover_text(m.tooltip());
+                        }
+                    })
+                    .response
+                    .on_hover_text(self.draw_mode.tooltip());
+                self.set_draw_mode(mode);
+            }
+            Tool::ShrinkExpand => {
+                ui.horizontal(|ui| {
+                    for m in [RingMode::Shrink, RingMode::Expand] {
+                        ui.selectable_value(&mut self.ring_mode, m, m.label())
+                            .on_hover_text(match m {
+                                RingMode::Shrink => "The ring points move towards the centre.",
+                                RingMode::Expand => "The ring points move away from the centre.",
+                            });
+                    }
+                });
+                let (lo, hi) = RING_AMOUNT_RANGE_PCT;
+                ui.add(
+                    egui::Slider::new(&mut self.ring_amount_pct, lo..=hi)
+                        .suffix(" %")
+                        .fixed_decimals(0)
+                        .text("Amount"),
+                )
+                .on_hover_text("How far the ring points move, as a share of the radius.");
+            }
+            _ => {}
+        }
+        ui.horizontal(|ui| {
+            ui.label("Radius");
+            let mut r = self.radius_mm;
+            if ui
+                .add(
+                    egui::Slider::new(&mut r, RADIUS_MIN_MM..=RADIUS_MAX_MM)
+                        .suffix(" mm")
+                        .fixed_decimals(1),
+                )
+                .on_hover_text(
+                    "Radius of the next correction, drawn as a ring at the pointer (keys + and -).",
+                )
+                .changed()
+            {
+                self.radius_mm = r.clamp(RADIUS_MIN_MM, RADIUS_MAX_MM);
+            }
+        });
+    }
+
+    fn corrections_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Corrections").strong());
+            if ui
+                .add_enabled(self.can_undo(), egui::Button::new("Undo"))
+                .on_hover_text("Undo the last change of the corrections (Ctrl + Z).")
+                .clicked()
+            {
+                self.undo();
+            }
+            if ui
+                .add_enabled(self.can_redo(), egui::Button::new("Redo"))
+                .on_hover_text("Redo the change undone last (Ctrl + Y).")
+                .clicked()
+            {
+                self.redo();
+            }
+        });
+        let count = self.editor.record().corrections.len();
+        if count == 0 {
+            ui.label(egui::RichText::new("No corrections yet.").weak());
+        }
+        let row_h = ui.text_style_height(&egui::TextStyle::Body) * 1.6;
+        let mut action: Option<(usize, &'static str)> = None;
+        let mut include_to = None;
+        let mut radius_to = None;
+        let mut rename = None;
+        egui::ScrollArea::vertical()
+            .id_salt("warp_refine_corrections")
+            .max_height(row_h * 8.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui::Grid::new("warp_refine_corrections_grid")
+                    .num_columns(5)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (i, c) in self.editor.record().corrections.iter().enumerate() {
+                            let mut inc = c.include;
+                            if ui
+                                .checkbox(&mut inc, "")
+                                .on_hover_text("Include this correction in the fit.")
+                                .changed()
+                            {
+                                include_to = Some((i, inc));
+                            }
+                            let mut text = match &self.name_edit {
+                                Some((k, s)) if *k == i => s.clone(),
+                                _ => c.name.clone(),
+                            };
+                            let h = ui.spacing().interact_size.y;
+                            let resp = ui
+                                .add_sized(
+                                    [self.em * 9.0, h],
+                                    egui::TextEdit::singleline(&mut text),
+                                )
+                            .on_hover_text("Name of the correction; it must be unique.");
+                            if resp.changed() || resp.gained_focus() {
+                                self.name_edit = Some((i, text.clone()));
+                            }
+                            if resp.lost_focus() {
+                                rename = Some((i, text));
+                            }
+                            let mut r = c.radius_mm;
+                            let dv = ui
+                                .add(
+                                    egui::DragValue::new(&mut r)
+                                        .range(RADIUS_MIN_MM..=RADIUS_MAX_MM)
+                                        .speed(0.2)
+                                        .fixed_decimals(1)
+                                        .suffix(" mm"),
+                                )
+                                .on_hover_text("Radius of every point of this correction.");
+                            if dv.changed() {
+                                radius_to = Some((i, r, dv.dragged()));
+                            }
+                            if dv.drag_stopped() || dv.lost_focus() {
+                                action = Some((i, "seal"));
+                            }
+                            let label = format!(
+                                "{} {}",
+                                c.target.len(),
+                                if c.target.len() == 1 { "point" } else { "points" }
+                            );
+                            let shown = self.selected == Some(i);
+                            if ui
+                                .selectable_label(shown, label)
+                                .on_hover_text(format!(
+                                    "{} correction. Click to centre the panes on it and draw its arrows from the source to the target points.",
+                                    c.kind
+                                ))
+                                .clicked()
+                            {
+                                action = Some((i, if shown { "unselect" } else { "select" }));
+                            }
+                            if ui
+                                .button("×")
+                                .on_hover_text("Delete this correction.")
+                                .clicked()
+                            {
+                                action = Some((i, "delete"));
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        if let Some((i, inc)) = include_to {
+            let changed = self.editor.set_include(i, inc);
+            self.edited(changed);
+        }
+        if let Some((i, r, dragging)) = radius_to {
+            let changed = self.editor.set_radius(i, r, dragging);
+            self.edited(changed);
+        }
+        if let Some((i, name)) = rename {
+            self.name_edit = None;
+            match self.editor.rename(i, &name) {
+                Ok(changed) => {
+                    self.table_note = None;
+                    self.edited(changed);
+                }
+                Err(e) => self.table_note = Some(e),
+            }
+        }
+        match action {
+            Some((_, "seal")) => self.editor.end_gesture(),
+            Some((i, "select")) => self.select(Some(i)),
+            Some((_, "unselect")) => self.selected = None,
+            Some((i, "delete")) => {
+                let changed = self.editor.delete(i);
+                self.edited(changed);
+            }
+            _ => {}
+        }
+        if let Some(n) = &self.table_note {
+            ui.colored_label(pal.err, n);
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.show_sources, "Sources")
+                .on_hover_text("Mark the source points near each pane's slice (rings).");
+            ui.checkbox(&mut self.show_targets, "Targets")
+                .on_hover_text("Mark the target points near each pane's slice (dots).");
+        });
+    }
+
+    fn advanced_ui(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Advanced")
+            .default_open(false)
+            .show(ui, |ui| {
+                let mut s = self.editor.record().stiffness;
+                let resp = ui
+                    .add(
+                        egui::Slider::new(&mut s, 0.0..=STIFFNESS_MAX)
+                            .step_by(0.1)
+                            .fixed_decimals(1)
+                            .text("Stiffness"),
+                    )
+                    .on_hover_text("Regularisation of the fit: 0 moves every source exactly onto its target, larger values give a smoother correction.");
+                if resp.changed() {
+                    let changed = self.editor.set_stiffness(s, resp.dragged());
+                    self.edited(changed);
+                }
+                if resp.drag_stopped() {
+                    self.editor.end_gesture();
+                }
+                let (lo, hi) = FIELD_SPACING_RANGE_MM;
+                let mut sp = self.editor.record().field_spacing_mm;
+                let resp = ui
+                    .add(
+                        egui::Slider::new(&mut sp, lo..=hi)
+                            .step_by(0.1)
+                            .fixed_decimals(1)
+                            .suffix(" mm")
+                            .text("Field spacing"),
+                    )
+                    .on_hover_text("Spacing of the grid on which the view evaluates the correction.");
+                if resp.changed() {
+                    let changed = self.editor.set_field_spacing(sp, resp.dragged());
+                    self.edited(changed);
+                }
+                if resp.drag_stopped() {
+                    self.editor.end_gesture();
+                }
+                let mut auto = self.auto_update;
+                if ui
+                    .checkbox(&mut auto, "Auto update")
+                    .on_hover_text("Refit the correction after every change; off: only on Calculate.")
+                    .changed()
+                {
+                    self.set_auto_update(auto);
+                }
+                ui.checkbox(&mut self.modifiable, "Modifiable corrections")
+                    .on_hover_text("A new correction also moves the target points of the earlier ones, so they follow it.");
+                if ui
+                    .add_enabled(!self.auto_update && self.stale(), egui::Button::new("Calculate"))
+                    .on_hover_text("Fit the correction to the current corrections now.")
+                    .clicked()
+                {
+                    self.calculate();
+                }
+            });
+    }
+
+    fn save_row(&mut self, ui: &mut egui::Ui) {
+        let pal = ui_tokens::palette_for(ui);
+        let idle = self.job.is_none();
+        let dirty = self.editor.dirty();
+        let h = ui.text_style_height(&egui::TextStyle::Button) * 1.8;
+        let gap = ui.spacing().item_spacing.x;
+        let w = ui.available_width();
+        ui.horizontal(|ui| {
+            let save = egui::Button::new(
+                egui::RichText::new("Save")
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(pal.accent_fill)
+            .min_size(egui::vec2((w - gap) * 0.5, h));
+            if ui
+                .add_enabled(idle && dirty, save)
+                .on_hover_text(
+                    "Save the corrections and apply them to the normalization (Ctrl + Enter).",
+                )
+                .clicked()
+            {
+                self.request_save(false);
+            }
+            if ui
+                .add_enabled(
+                    idle,
+                    egui::Button::new("Save and approve").min_size(egui::vec2((w - gap) * 0.5, h)),
+                )
+                .on_hover_text("Save the corrections and approve the normalization.")
+                .clicked()
+            {
+                self.request_save(true);
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(idle && dirty, egui::Button::new("Discard"))
+                .on_hover_text("Drop the changes since the last save.")
+                .clicked()
+            {
+                self.discard();
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new("Revert to automatic normalization"))
+                .on_hover_text("Remove the saved correction from the normalization; asks first.")
+                .clicked()
+            {
+                self.request_revert();
+            }
+        });
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some((fold, _, _)) = &self.fold_ask {
+            let text = fold_question(fold);
+            let mut choice = None;
+            egui::Window::new("Save a folding correction?")
+                .id(egui::Id::new("warp_refine_fold"))
+                .collapsible(false)
+                .resizable(false)
+                .min_width(28.0 * self.em)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(text);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save anyway").clicked() {
+                            choice = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(false);
+                        }
+                    });
+                });
+            if let Some(c) = choice {
+                self.confirm_fold(c);
+            }
+        }
+        if self.revert_ask {
+            let mut choice = None;
+            egui::Window::new("Revert to the automatic normalization?")
+                .id(egui::Id::new("warp_refine_revert"))
+                .collapsible(false)
+                .resizable(false)
+                .min_width(28.0 * self.em)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label("The saved correction is removed from the normalization and the normalized images. The corrections stay in the record and in this view.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Revert").clicked() {
+                            choice = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(false);
+                        }
+                    });
+                });
+            if let Some(c) = choice {
+                self.confirm_revert(c);
+            }
+        }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) -> WarpRefineOutput {
@@ -1872,12 +3261,23 @@ impl WarpRefinePanel {
             .resizable(true)
             .default_size(self.em * 22.0)
             .show(ui, |ui| {
+                egui::Panel::bottom(base.with("save"))
+                    .show_separator_line(false)
+                    .show(ui, |ui| self.save_row(ui));
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.controls(ui));
             });
         egui::Panel::bottom(base.with("status")).show(ui, |ui| self.status_bar(ui));
         egui::CentralPanel::default().show(ui, |ui| self.central(ui, now_s));
+        if self.drag_plane.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
+            if matches!(self.pending, Pending::Smudge { .. } | Pending::Draw { .. }) {
+                self.cancel_pending();
+            } else {
+                self.drag_plane = None;
+            }
+        }
+        self.dialogs(&ctx);
         self.error_window(&ctx);
         std::mem::take(&mut self.out)
     }
@@ -1936,6 +3336,480 @@ mod tests {
 
     fn close(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
         (0..3).all(|k| (a[k] - b[k]).abs() <= tol)
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    fn ctrl_key(k: egui::Key, shift: bool) -> egui::Event {
+        egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                ctrl: true,
+                command: true,
+                shift,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn run_out(
+        p: &mut WarpRefinePanel,
+        ctx: &egui::Context,
+        frame: u32,
+        events: Vec<egui::Event>,
+    ) -> WarpRefineOutput {
+        let mut out = WarpRefineOutput::default();
+        ctx.run_ui(raw(frame, egui::vec2(1400.0, 800.0), events), |ui| {
+            out = p.show(ui);
+        })
+        .textures_delta
+        .clear();
+        out
+    }
+
+    struct Session {
+        _dir: tempfile::TempDir,
+        p: WarpRefinePanel,
+        ctx: egui::Context,
+        frame: u32,
+    }
+
+    impl Session {
+        fn new() -> Self {
+            let (dir, fx) = fixture();
+            let mut p = WarpRefinePanel::new(fx.request).unwrap();
+            p.set_crosshair([0.0, -12.0, -8.0]);
+            let mut s = Self {
+                _dir: dir,
+                p,
+                ctx: egui::Context::default(),
+                frame: 0,
+            };
+            s.settle();
+            s
+        }
+
+        fn step(&mut self, events: Vec<egui::Event>) -> WarpRefineOutput {
+            let out = run_out(&mut self.p, &self.ctx, self.frame, events);
+            self.frame += 1;
+            out
+        }
+
+        fn settle(&mut self) {
+            for _ in 0..800 {
+                let out = self.step(Vec::new());
+                assert_eq!(out, WarpRefineOutput::default());
+                if !self.p.is_busy() && self.frame > 2 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("the panel did not settle");
+        }
+
+        fn at(&self, x: f64, y: f64) -> egui::Pos2 {
+            let ax = RefinePlane::Axial;
+            let z = self.p.crosshair()[2];
+            self.p
+                .screen_of(ax, self.p.geos[ax.index()].unwrap(), [x, y, z])
+        }
+
+        fn click(&mut self, pos: egui::Pos2) {
+            self.step(vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+            self.step(vec![button(pos, false)]);
+        }
+
+        fn drag(&mut self, from: egui::Pos2, to: egui::Pos2, steps: u32) {
+            self.step(vec![egui::Event::PointerMoved(from), button(from, true)]);
+            for k in 1..=steps {
+                let q = from + (to - from) * (k as f32 / steps as f32);
+                self.step(vec![egui::Event::PointerMoved(q)]);
+            }
+            self.step(vec![button(to, false)]);
+        }
+
+        fn last(&self) -> &CorrectionEdit {
+            self.p.record().corrections.last().unwrap()
+        }
+    }
+
+    #[test]
+    fn a_smudge_drag_pulls_the_image_live_and_stores_its_path() {
+        let mut s = Session::new();
+        s.p.set_tool(Tool::Smudge);
+        let z = s.p.crosshair()[2];
+        let (a, b) = (s.at(-20.0, -13.0), s.at(-14.0, -13.0));
+        let probe = [-14.0, -13.0, z];
+        let before = s.p.shown_point(probe);
+        s.step(vec![egui::Event::PointerMoved(a), button(a, true)]);
+        for k in 1..=6 {
+            s.step(vec![egui::Event::PointerMoved(
+                a + (b - a) * (k as f32 / 6.0),
+            )]);
+        }
+        assert!(s.p.mapping.temporary.as_ref().is_some_and(|w| !w.is_zero()));
+        assert!(!close(s.p.shown_point(probe), before, 0.5));
+        s.step(vec![button(b, false)]);
+        assert!(s.p.mapping.temporary.is_none());
+        s.settle();
+        assert_eq!(s.p.record().corrections.len(), 2);
+        let c = s.last().clone();
+        assert_eq!((c.name.as_str(), c.kind.as_str()), ("smudge_1", "smudge"));
+        assert_eq!(c.source.len(), 7);
+        assert_eq!(c.radius_mm, RADIUS_DEFAULT_MM);
+        assert!(!close(c.target[6], [-14.0, -13.0, z], 0.2));
+        assert!(c.target.iter().all(|t| (t[2] - z).abs() < 1e-6));
+        assert!(s.p.is_dirty());
+        s.p.set_tool(Tool::Smudge);
+        s.step(vec![egui::Event::PointerMoved(a), button(a, true)]);
+        s.step(vec![egui::Event::PointerMoved(b)]);
+        s.step(vec![key(egui::Key::Escape, false)]);
+        assert!(s.p.mapping.temporary.is_none());
+        s.step(vec![button(b, false)]);
+        s.settle();
+        assert_eq!(s.p.record().corrections.len(), 2);
+    }
+
+    #[test]
+    fn point_fixed_and_ring_tools_follow_their_rules() {
+        let mut s = Session::new();
+        let z = s.p.crosshair()[2];
+        let current = s.p.mapping.correction.clone();
+        s.p.set_tool(Tool::PointToPoint);
+        s.click(s.at(-10.0, -15.0));
+        assert!(matches!(s.p.pending, Pending::PointSource { .. }));
+        s.click(s.at(-6.0, -15.0));
+        s.settle();
+        let c = s.last().clone();
+        assert_eq!((c.name.as_str(), c.kind.as_str()), ("point_2", "point"));
+        assert!(close(c.target[0], [-6.0, -15.0, z], 0.05));
+        let want = crate::warp_refine_tools::through(current.as_ref(), [-10.0, -15.0, z]);
+        assert!(close(c.source[0], want, 0.05), "{:?} {want:?}", c.source[0]);
+        assert!(!close(c.source[0], [-10.0, -15.0, z], 0.05));
+        s.p.set_tool(Tool::FixedPoint);
+        s.click(s.at(5.0, -20.0));
+        s.settle();
+        let c = s.last().clone();
+        assert_eq!(
+            (c.name.as_str(), c.kind.as_str()),
+            ("fixed point_1", "fixed")
+        );
+        assert_eq!(c.source, c.target);
+        s.p.set_tool(Tool::ShrinkExpand);
+        s.p.set_ring(RingMode::Expand, 40.0);
+        s.click(s.at(10.0, -10.0));
+        s.settle();
+        let c = s.last().clone();
+        assert_eq!((c.name.as_str(), c.kind.as_str()), ("Expand_1", "expand"));
+        assert_eq!(c.target.len(), 12);
+        for t in &c.target {
+            let d = ((t[0] - 10.0).powi(2) + (t[1] + 10.0).powi(2)).sqrt();
+            assert!((d - RADIUS_DEFAULT_MM * 1.4).abs() < 0.1, "{d}");
+        }
+        s.p.set_tool(Tool::PointToPoint);
+        s.click(s.at(0.0, 0.0));
+        let right = s.at(0.0, 0.0);
+        s.step(vec![egui::Event::PointerButton {
+            pos: right,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        assert!(s.p.pending.is_idle());
+        assert_eq!(s.p.record().corrections.len(), 4);
+    }
+
+    #[test]
+    fn drawing_moves_a_line_onto_the_nearest_structure_or_a_second_line() {
+        let mut s = Session::new();
+        s.p.set_tool(Tool::Draw);
+        s.drag(s.at(-20.0, -16.0), s.at(-20.0, -10.0), 12);
+        s.settle();
+        let c = s.last().clone();
+        assert_eq!(c.kind, "draw");
+        assert!(c.name.starts_with("Synthetic nuclei_"), "{}", c.name);
+        assert!(c.source.len() >= 5);
+        assert_eq!(c.source.len(), c.target.len());
+        for t in &c.target {
+            let d = ((t[0] + 12.0).powi(2) + (t[1] + 13.0).powi(2)).sqrt();
+            assert!((d - 6.0).abs() < 1.5, "{t:?} {d}");
+        }
+        s.p.set_draw_mode(DrawMode::FromNearest);
+        s.drag(s.at(-20.0, -16.0), s.at(-20.0, -10.0), 12);
+        s.settle();
+        let d = s.last().clone();
+        assert_eq!(d.name, format!("{}_2", c.name));
+        assert!(
+            close(d.target[0], [-20.0, -16.0, -8.0], 0.05),
+            "{:?}",
+            d.target[0]
+        );
+        s.p.set_draw_mode(DrawMode::ToFollowingLine);
+        s.drag(s.at(10.0, -20.0), s.at(10.0, -12.0), 10);
+        assert!(matches!(s.p.pending, Pending::DrawWaiting { .. }));
+        s.drag(s.at(14.0, -21.0), s.at(14.0, -9.0), 10);
+        s.settle();
+        let e = s.last().clone();
+        assert_eq!(e.name, "drawing_1");
+        assert_eq!(e.source.len(), e.target.len());
+        assert!(
+            close(e.target[0], [14.0, -21.0, -8.0], 0.3),
+            "{:?}",
+            e.target[0]
+        );
+        let n = s.p.record().corrections.len();
+        s.p.set_draw_mode(DrawMode::ToNearest);
+        s.p.show_outlines = false;
+        s.drag(s.at(-20.0, -16.0), s.at(-20.0, -10.0), 12);
+        s.settle();
+        assert_eq!(s.p.record().corrections.len(), n);
+        assert!(s
+            .p
+            .tool_note
+            .as_deref()
+            .unwrap()
+            .contains("nothing was stored"));
+    }
+
+    #[test]
+    fn keys_undo_and_redo_and_table_edits_refit() {
+        let mut s = Session::new();
+        s.p.set_tool(Tool::FixedPoint);
+        s.click(s.at(5.0, -20.0));
+        s.settle();
+        assert_eq!(s.p.record().corrections.len(), 2);
+        s.step(vec![ctrl_key(egui::Key::Z, false)]);
+        s.settle();
+        assert_eq!(s.p.record().corrections.len(), 1);
+        assert!(!s.p.is_dirty());
+        s.step(vec![ctrl_key(egui::Key::Y, false)]);
+        s.settle();
+        assert_eq!(s.p.record().corrections.len(), 2);
+        s.step(vec![ctrl_key(egui::Key::Z, false)]);
+        s.step(vec![ctrl_key(egui::Key::Z, true)]);
+        s.settle();
+        assert_eq!(s.p.record().corrections.len(), 2);
+        let bump = s.p.correction_at(BUMP_CENTRE_RAS);
+        assert!(bump[0].abs() > 0.5);
+        s.p.set_auto_update(false);
+        let changed = s.p.editor.set_include(0, false);
+        s.p.edited(changed);
+        s.settle();
+        assert!(s.p.stale());
+        assert!(s.p.status_text().contains("Calculate"));
+        assert!(close(s.p.correction_at(BUMP_CENTRE_RAS), bump, 1e-9));
+        s.p.calculate();
+        s.settle();
+        assert!(!s.p.stale());
+        assert!(s.p.correction_at(BUMP_CENTRE_RAS)[0].abs() < 0.05);
+        let changed = s.p.editor.set_radius(1, 30.0, false);
+        s.p.edited(changed);
+        assert!(s.p.editor.rename(1, "pin").unwrap());
+        s.p.set_auto_update(true);
+        s.settle();
+        assert!(!s.p.stale());
+        assert_eq!(s.p.record().corrections[1].name, "pin");
+        s.p.select(Some(1));
+        let pin = s.p.record().corrections[1].target[0];
+        assert!(close(s.p.crosshair(), pin, 1e-9));
+        s.p.discard();
+        assert!(!s.p.is_dirty());
+        assert_eq!(s.p.record().corrections.len(), 1);
+    }
+
+    struct Mock {
+        fold: bool,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl WarpRefineHost for Mock {
+        fn check(&self, record: &RecordEdit) -> Result<Option<FoldWarning>, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("check {}", record.corrections.len()));
+            Ok(self.fold.then_some(FoldWarning {
+                places: 3,
+                volume_mm3: 1.5,
+                jacobian_min: -0.2,
+            }))
+        }
+
+        fn save(&self, record: &RecordEdit, approve: bool) -> Result<String, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("save {} {approve}", record.corrections.len()));
+            Ok("Saved 2 corrections.".into())
+        }
+
+        fn revert(&self) -> Result<String, String> {
+            self.calls.lock().unwrap().push("revert".into());
+            if self.fold {
+                Err("no refinement".into())
+            } else {
+                Ok("The automatic normalization was restored.".into())
+            }
+        }
+    }
+
+    #[test]
+    fn save_asks_about_a_fold_and_goes_through_the_host() {
+        let mut s = Session::new();
+        let host = Arc::new(Mock {
+            fold: true,
+            calls: Mutex::new(Vec::new()),
+        });
+        s.p.set_host(Some(host.clone()));
+        s.p.set_tool(Tool::FixedPoint);
+        s.click(s.at(5.0, -20.0));
+        s.settle();
+        s.step(vec![ctrl_key(egui::Key::Enter, false)]);
+        s.settle();
+        let fold = s.p.fold_pending().unwrap();
+        assert_eq!(
+            fold_question(&fold),
+            "The correction folds the image at 3 places (1.5 mm³); save anyway?"
+        );
+        assert!(s.p.is_dirty());
+        s.p.confirm_fold(true);
+        s.settle();
+        assert_eq!(*host.calls.lock().unwrap(), vec!["check 2", "save 2 false"]);
+        assert!(!s.p.is_dirty());
+        assert_eq!(s.p.host_note(), Some("Saved 2 corrections."));
+        s.p.request_save(true);
+        s.settle();
+        s.p.confirm_fold(false);
+        assert_eq!(host.calls.lock().unwrap().len(), 3);
+        s.p.request_revert();
+        s.p.confirm_revert(true);
+        s.settle();
+        assert_eq!(host.calls.lock().unwrap().last().unwrap(), "revert");
+        assert_eq!(s.p.host_error(), Some("no refinement"));
+    }
+
+    #[test]
+    fn a_queued_correction_is_undone_first_and_a_revert_leaves_the_view_unsaved() {
+        let mut s = Session::new();
+        let host = Arc::new(Mock {
+            fold: false,
+            calls: Mutex::new(Vec::new()),
+        });
+        s.p.set_host(Some(host.clone()));
+        let n = s.p.record().corrections.len();
+        let z = s.p.crosshair()[2];
+        s.p.queued.push_back((
+            NewCorrection {
+                kind: "fixed",
+                name: CorrectionName::Numbered("fixed point"),
+                source: vec![[5.0, -20.0, z]],
+                target: vec![[5.0, -20.0, z]],
+                undo_current: false,
+            },
+            RADIUS_DEFAULT_MM,
+        ));
+        assert!(s.p.can_undo());
+        assert!(s.p.undo());
+        s.settle();
+        assert_eq!(s.p.record().corrections.len(), n);
+        s.p.set_tool(Tool::FixedPoint);
+        s.click(s.at(5.0, -20.0));
+        s.settle();
+        s.p.request_save(false);
+        s.settle();
+        assert!(!s.p.is_dirty());
+        s.p.request_revert();
+        s.p.confirm_revert(true);
+        s.settle();
+        assert!(s.p.is_dirty());
+        assert!(s
+            .p
+            .host_note()
+            .unwrap()
+            .ends_with("Save applies them again."));
+        s.p.request_save(false);
+        s.settle();
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            vec![
+                "check 2",
+                "save 2 false",
+                "revert",
+                "check 2",
+                "save 2 false"
+            ]
+        );
+        assert!(!s.p.is_dirty());
+    }
+
+    #[test]
+    fn without_a_host_save_and_revert_are_handed_to_the_caller() {
+        let mut s = Session::new();
+        s.p.set_tool(Tool::FixedPoint);
+        s.click(s.at(5.0, -20.0));
+        s.settle();
+        s.p.request_save(true);
+        let out = s.step(Vec::new());
+        assert_eq!(out.save.map(|r| r.corrections.len()), Some(2));
+        assert!(out.approve);
+        assert!(!s.p.is_dirty());
+        s.p.request_revert();
+        s.p.confirm_revert(true);
+        assert!(s.step(Vec::new()).revert);
+    }
+
+    #[test]
+    fn the_fit_worker_keeps_only_the_latest_job() {
+        let (_d, fx) = fixture();
+        let p = WarpRefinePanel::new(fx.request.clone()).unwrap();
+        let mut w = FitWorker::new();
+        let rec = p.record().clone();
+        for _ in 0..5 {
+            w.submit(rec.clone(), p.igrid);
+        }
+        let mut last = None;
+        for _ in 0..2000 {
+            if let Ok(Some(r)) = w.poll() {
+                last = Some(r.generation);
+            }
+            if !w.busy() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!w.busy());
+        assert_eq!(last, Some(5));
+    }
+
+    #[test]
+    fn a_superseded_atlas_load_stops() {
+        let (_d, fx) = fixture();
+        let set = &fx.request.atlas_sets[0];
+        let current = Arc::new(AtomicU64::new(3));
+        let token = CancelToken {
+            current: Arc::clone(&current),
+            mine: 2,
+        };
+        let err = load_atlas_set(set, None, Some(&token)).err().unwrap();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        let live = CancelToken { current, mine: 3 };
+        assert!(load_atlas_set(set, None, Some(&live)).is_ok());
+        let state = AtlasState::default();
+        let t1 = state.next_token();
+        let t2 = state.next_token();
+        assert!(t1.cancelled() && !t2.cancelled());
+        drop(state);
+        assert!(t2.cancelled());
     }
 
     #[test]
@@ -2113,7 +3987,7 @@ mod tests {
         p.set_record(RecordEdit::empty(RefineFrame::Template))
             .unwrap();
         let mut frame = 1;
-        while p.fit_rx.is_some() && frame < 400 {
+        while p.worker.busy() && frame < 400 {
             std::thread::sleep(Duration::from_millis(10));
             run(&mut p, &ctx, frame, Vec::new());
             frame += 1;
@@ -2231,50 +4105,68 @@ mod tests {
             full.push((p.frame_time_ms().unwrap().0, wall));
             t += 1.0;
         }
-        let ig = p.igrid;
-        let r = (p.radius_mm() / ig.spacing()[0]).round() as i64;
-        let sigma2 = 2.0 * (r as f64 / 2.0).powi(2);
-        let mut centre = flip_xy(BUMP_CENTRE_RAS);
+        p.set_tool(Tool::Smudge);
+        let ax = RefinePlane::Axial;
+        let geo = p.geos[ax.index()].unwrap();
+        let z = p.crosshair()[2];
+        let start = p.screen_of(ax, geo, [BUMP_CENTRE_RAS[0], BUMP_CENTRE_RAS[1], z]);
+        let step = p.screen_of(
+            ax,
+            geo,
+            [BUMP_CENTRE_RAS[0] + 0.4, BUMP_CENTRE_RAS[1] + 0.2, z],
+        ) - start;
         let mut panes_ms = Vec::new();
         let mut wall_ms = Vec::new();
         let mut factors = Vec::new();
+        let mut pos = start;
+        let mut events = vec![egui::Event::PointerMoved(pos), button(pos, true)];
         for _ in 0..90 {
-            let step = [0.4, 0.2, 0.0];
-            let c_idx = ig.point_to_index(centre).map(|v| v.round() as i64);
-            p.edit_temporary(t, |w| {
-                let size = ig.size();
-                for dk in -r..=r {
-                    for dj in -r..=r {
-                        for di in -r..=r {
-                            let (i, j, k) = (c_idx[0] + di, c_idx[1] + dj, c_idx[2] + dk);
-                            if i < 0
-                                || j < 0
-                                || k < 0
-                                || i >= size[0] as i64
-                                || j >= size[1] as i64
-                                || k >= size[2] as i64
-                            {
-                                continue;
-                            }
-                            let g = (-((di * di + dj * dj + dk * dk) as f64) / sigma2).exp();
-                            let v = &mut w.data_mut()
-                                [ig.linear_index(i as usize, j as usize, k as usize)];
-                            for a in 0..3 {
-                                v[a] -= (step[a] * g) as f32;
-                            }
-                        }
-                    }
-                }
-            });
-            centre = [centre[0] + step[0], centre[1] + step[1], centre[2]];
-            let wall = frame(&mut p, t);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
+                time: Some(t),
+                events: std::mem::take(&mut events),
+                ..Default::default()
+            };
+            let w = Instant::now();
+            ctx.run_ui(raw, |ui| {
+                let _ = p.show(ui);
+            })
+            .textures_delta
+            .clear();
+            let wall = w.elapsed().as_secs_f64() * 1000.0;
             if let Some((ms, f)) = p.frame_time_ms() {
                 panes_ms.push(ms);
                 factors.push(f);
             }
             wall_ms.push(wall);
             t += 1.0 / 60.0;
+            pos += step;
+            events.push(egui::Event::PointerMoved(pos));
         }
+        events.push(button(pos, false));
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
+            time: Some(t),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| {
+            let _ = p.show(ui);
+        })
+        .textures_delta
+        .clear();
+        while p.is_busy() {
+            std::thread::sleep(Duration::from_millis(5));
+            t += 0.005;
+            frame(&mut p, t);
+        }
+        let smudge = p.record().corrections.last().unwrap();
+        eprintln!(
+            "smudge stored: {} with {} landmark pairs; refit {:.0} ms",
+            smudge.name,
+            smudge.source.len(),
+            p.fit_summary().map_or(f64::NAN, |s| s.seconds * 1000.0)
+        );
         t += 1.0;
         frame(&mut p, t);
         let after = p.frame_time_ms();
@@ -2312,7 +4204,7 @@ mod tests {
                 });
             }
             p.set_record(rec).unwrap();
-            while p.fit_rx.is_some() {
+            while p.worker.busy() {
                 std::thread::sleep(Duration::from_millis(5));
                 t += 0.005;
                 frame(&mut p, t);

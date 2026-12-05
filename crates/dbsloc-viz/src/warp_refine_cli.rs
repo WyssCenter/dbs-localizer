@@ -11,7 +11,9 @@ use eframe::egui;
 
 use crate::error::VizResult;
 use crate::ui_tokens;
-use crate::warp_refine_app::{LoadProgress, WarpRefinePanel, WarpRefineRequest};
+use crate::warp_refine_app::{
+    HostFactory, LoadProgress, WarpRefineOutput, WarpRefinePanel, WarpRefineRequest,
+};
 
 const SCREENSHOT_MIN_FRAMES: u32 = 20;
 const SCREENSHOT_TIMEOUT_FRAMES: u32 = 3000;
@@ -26,6 +28,13 @@ struct Args {
 }
 
 pub fn run_from_args(args: impl IntoIterator<Item = String>) -> i32 {
+    run_from_args_with(args, None)
+}
+
+pub fn run_from_args_with(
+    args: impl IntoIterator<Item = String>,
+    hosts: Option<HostFactory>,
+) -> i32 {
     let args = Args::parse_from(
         std::iter::once("dbs-localizer refine-normalization".to_owned()).chain(args),
     );
@@ -59,10 +68,13 @@ pub fn run_from_args(args: impl IntoIterator<Item = String>) -> i32 {
         Box::new(move |cc| {
             crate::brand::install_fonts(&cc.egui_ctx);
             crate::brand::apply_theme(&cc.egui_ctx);
-            Ok(
-                Box::new(Shell::start(req, screenshot, failed_shell, &cc.egui_ctx))
-                    as Box<dyn eframe::App>,
-            )
+            Ok(Box::new(Shell::start(
+                req,
+                hosts,
+                screenshot,
+                failed_shell,
+                &cc.egui_ctx,
+            )) as Box<dyn eframe::App>)
         }),
     );
     match result {
@@ -94,6 +106,7 @@ struct Shell {
 impl Shell {
     fn start(
         req: Result<WarpRefineRequest, String>,
+        hosts: Option<HostFactory>,
         screenshot: Option<PathBuf>,
         failed: Arc<AtomicBool>,
         ctx: &egui::Context,
@@ -116,8 +129,13 @@ impl Shell {
         let (tx, rx) = channel();
         let p = Arc::clone(&progress);
         let ctx = ctx.clone();
+        let host = hosts.as_ref().and_then(|f| f(&req));
         std::thread::spawn(move || {
-            let _ = tx.send(WarpRefinePanel::load(req, &p));
+            let loaded = WarpRefinePanel::load(req, &p).map(|mut panel| {
+                panel.set_host(host);
+                panel
+            });
+            let _ = tx.send(loaded);
             ctx.request_repaint();
         });
         Self {
@@ -223,7 +241,11 @@ impl eframe::App for Shell {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
             State::Ready(panel) => {
-                let _ = panel.show(ui);
+                if panel.is_saving() && ctx.input(|i| i.viewport().close_requested()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                let out = panel.show(ui);
+                print_output(&out);
             }
             State::Failed(msg) => {
                 let pal = ui_tokens::palette_for(ui);
@@ -249,4 +271,13 @@ impl eframe::App for Shell {
         }
         self.screenshot_hook(&ctx);
     }
+}
+
+fn print_output(out: &WarpRefineOutput) {
+    let value = match (&out.save, out.revert) {
+        (Some(record), _) => serde_json::json!({ "save": record, "approve": out.approve }),
+        (None, true) => serde_json::json!({ "revert": true }),
+        _ => return,
+    };
+    println!("{value}");
 }

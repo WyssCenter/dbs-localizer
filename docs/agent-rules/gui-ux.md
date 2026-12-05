@@ -62,7 +62,7 @@ Refine localization (`dbsloc_viz::refine_app::shortcut_rows()`, `specs/08` §11.
 | Single pane axial / coronal / sagittal, the three voxel-aligned planes | `1` / `2` / `3`, `0` |
 | Reset zoom and pan | `R` |
 
-Refine normalization (`dbsloc_viz::warp_refine_app::shortcut_rows()`, `specs/19` §9.2, `specs/08` §11.1.10; viewer core of package 7, tools in package 8; only while the view is shown and no text field has focus; the hold keys only while the pointer is over a pane; the panel keeps no state between sessions yet, the host's choice in package 11, `specs/19` §17):
+Refine normalization (`dbsloc_viz::warp_refine_app::shortcut_rows()`, `specs/19` §9.2, `specs/08` §11.1.10; viewer core of package 7, tools, table and undo of package 8; only while the view is shown and no text field has focus; the hold keys only while the pointer is over a pane; the panel keeps no state between sessions yet, the host's choice in package 11, `specs/19` §17):
 
 | Action | Shortcut |
 |--------|----------|
@@ -74,7 +74,11 @@ Refine normalization (`dbsloc_viz::warp_refine_app::shortcut_rows()`, `specs/19`
 | Show the automatic normalization while held | `O` |
 | Radius of the next correction larger / smaller | `+` or `=` / `-` |
 | Step the hovered pane's slice | mouse wheel |
-| Move the crosshair (no tool chosen) | left click or drag |
+| Use the chosen tool (no tool: move the crosshair) | left click or drag |
+| Cancel the action in progress | `Esc`, right click |
+| Undo the last change of the corrections | `Ctrl` + `Z` |
+| Redo | `Ctrl` + `Y`, `Ctrl` + `Shift` + `Z` |
+| Save the corrections | `Ctrl` + `Enter` |
 | Window and level of the subject image | `Shift` + left drag |
 | Zoom | right drag, pinch, `Ctrl` + wheel |
 | Pan | middle drag, `Alt` + left drag |

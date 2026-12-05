@@ -54,7 +54,6 @@ pub(crate) struct GridField {
 }
 
 impl GridField {
-    #[cfg(test)]
     pub(crate) fn zeros(grid: Grid) -> Self {
         Self {
             data: vec![[0.0; 3]; grid.num_voxels()],
@@ -78,9 +77,37 @@ impl GridField {
         out
     }
 
-    #[cfg(test)]
     pub(crate) fn data_mut(&mut self) -> &mut [[f32; 3]] {
         &mut self.data
+    }
+
+    pub(crate) fn grid(&self) -> &Grid {
+        &self.grid
+    }
+
+    pub(crate) fn include_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+        self.active = Some(match self.active {
+            Some((a, b)) => (
+                [a[0].min(lo[0]), a[1].min(lo[1]), a[2].min(lo[2])],
+                [b[0].max(hi[0]), b[1].max(hi[1]), b[2].max(hi[2])],
+            ),
+            None => (lo, hi),
+        });
+    }
+
+    pub(crate) fn clear(&mut self) {
+        let Some((lo, hi)) = self.active.take() else {
+            return;
+        };
+        let size = self.grid.size();
+        for k in lo[2].max(0)..=hi[2].min(size[2] as i64 - 1) {
+            for j in lo[1].max(0)..=hi[1].min(size[1] as i64 - 1) {
+                for i in lo[0].max(0)..=hi[0].min(size[0] as i64 - 1) {
+                    let idx = self.grid.linear_index(i as usize, j as usize, k as usize);
+                    self.data[idx] = [0.0; 3];
+                }
+            }
+        }
     }
 
     pub(crate) fn refresh_active(&mut self) {
@@ -238,6 +265,19 @@ impl PaneGrid {
 
     pub(crate) fn len(&self) -> usize {
         self.nu * self.nv
+    }
+
+    #[cfg(test)]
+    pub(crate) fn axis_aligned(nu: usize, nv: usize, origin: P3, step: f64) -> Self {
+        Self {
+            plane: RefinePlane::Axial,
+            slice: 0,
+            nu,
+            nv,
+            origin,
+            du: [step, 0.0, 0.0],
+            dv: [0.0, step, 0.0],
+        }
     }
 
     pub(crate) fn point(&self, a: f64, b: f64) -> P3 {

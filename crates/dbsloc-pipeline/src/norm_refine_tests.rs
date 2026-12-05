@@ -2123,3 +2123,280 @@ fn a_native_lead_dbs_session_is_imported_in_the_native_frame_and_exported_back()
     let p = ras_to_lps(t[0]);
     assert!(dist(dense.apply(p), inv.apply(p)) < 0.05);
 }
+
+fn changes(corrections: Vec<Correction>, stiffness: f64) -> RecordChanges {
+    RecordChanges {
+        frame: Frame::Template,
+        stiffness,
+        field_spacing_mm: 2.0,
+        corrections,
+    }
+}
+
+fn without_times(mut v: Value) -> Value {
+    if let Some(o) = v.as_object_mut() {
+        o.remove("software");
+        if let Some(Value::Object(a)) = o.get_mut("applied") {
+            a.remove("at");
+            a.remove("timings");
+        }
+        if let Some(Value::Array(cs)) = o.get_mut("corrections") {
+            for c in cs {
+                if let Some(c) = c.as_object_mut() {
+                    c.remove("created");
+                }
+            }
+        }
+    }
+    v
+}
+
+#[test]
+fn a_save_from_the_view_writes_what_the_command_line_save_writes() {
+    let cli = case("view_cli");
+    let view = case("view_gui");
+    let pairs = vec![
+        corr("point_1", "point", 15.0, &sources()[..1], &targets()[..1]),
+        corr("smudge_1", "smudge", 12.0, &sources()[1..], &targets()[1..]),
+    ];
+    write_record(&cli.sub, &record(pairs.clone(), 0.1));
+    let a = save(&cli.sub, &cli.opts, &mut |_| {}).unwrap();
+    let b = save_changes(
+        &view.sub,
+        &view.opts,
+        &changes(pairs, 0.1),
+        false,
+        &mut |_| {},
+    )
+    .unwrap()
+    .report;
+    assert_eq!(a.action, b.action);
+    assert_eq!(a.landmarks, b.landmarks);
+    let files = |s: &Subject| {
+        [
+            derivatives::norm_forward(s, SPACE),
+            derivatives::norm_inverse(s, SPACE),
+            derivatives::norm_forward_automatic(s, SPACE),
+        ]
+    };
+    for (p, q) in files(&cli.sub).iter().zip(files(&view.sub).iter()) {
+        assert_eq!(
+            std::fs::read(p).unwrap(),
+            std::fs::read(q).unwrap(),
+            "{}",
+            p.display()
+        );
+    }
+    let ra: Value =
+        serde_json::from_slice(&std::fs::read(derivatives::refinement_record(&cli.sub)).unwrap())
+            .unwrap();
+    let rb: Value =
+        serde_json::from_slice(&std::fs::read(derivatives::refinement_record(&view.sub)).unwrap())
+            .unwrap();
+    assert!(rb["corrections"][0]["created"].is_string(), "{rb}");
+    assert_eq!(without_times(ra), without_times(rb));
+    assert_eq!(
+        approval(&stage_approval_path(&view.sub.locks_dir(), "refine")),
+        Some(false)
+    );
+}
+
+#[test]
+fn merged_changes_keep_the_creation_time_and_drop_a_snap_whose_points_moved() {
+    let mut kept = corr("a", "point", 15.0, &sources()[..1], &targets()[..1]);
+    kept.created = Some("2026-01-01T00:00:00Z".into());
+    kept.snap = Some(json!({"mode": "last"}));
+    let mut moved = corr("b", "point", 15.0, &sources()[1..2], &targets()[1..2]);
+    moved.snap = Some(json!({"mode": "last"}));
+    moved.created = Some("2026-01-02T00:00:00Z".into());
+    let mut old = record(vec![kept.clone(), moved.clone()], 0.1);
+    old.state = Some(RefineState::Applied);
+    old.imported_from = Some(json!({"leaddbs": true}));
+    let mut renamed_radius = kept.clone();
+    renamed_radius.radius_mm = 20.0;
+    renamed_radius.include = false;
+    let mut shifted = moved.clone();
+    shifted.target[0][0] += 1.0;
+    let fresh = corr("c", "fixed", 15.0, &targets()[2..], &targets()[2..]);
+    let mut ch = changes(vec![renamed_radius, shifted, fresh], 2.5);
+    ch.field_spacing_mm = 3.0;
+    let r = merge_changes(Some(&old), &ch, SPACE);
+    assert_eq!(r.stiffness, 2.5);
+    assert_eq!(r.field_spacing_mm, 3.0);
+    assert_eq!(r.state, Some(RefineState::Applied));
+    assert_eq!(r.imported_from, old.imported_from);
+    assert_eq!(r.corrections.len(), 3);
+    assert_eq!(
+        r.corrections[0].created.as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+    assert_eq!(r.corrections[0].snap, kept.snap);
+    assert_eq!(r.corrections[0].radius_mm, 20.0);
+    assert!(!r.corrections[0].include);
+    assert_eq!(r.corrections[1].snap, None);
+    assert_eq!(
+        r.corrections[1].created.as_deref(),
+        Some("2026-01-02T00:00:00Z")
+    );
+    assert!(r.corrections[2].created.is_some());
+    let new = merge_changes(None, &ch, SPACE);
+    assert_eq!(new.version, RECORD_VERSION);
+    assert_eq!(new.space.as_deref(), Some(SPACE));
+    assert_eq!(new.state, None);
+}
+
+#[test]
+fn a_failed_save_from_the_view_restores_the_previous_record() {
+    let c = case("view_fail");
+    let first = vec![corr(
+        "point_1",
+        "point",
+        15.0,
+        &sources()[..1],
+        &targets()[..1],
+    )];
+    save_changes(&c.sub, &c.opts, &changes(first, 0.1), false, &mut |_| {}).unwrap();
+    let path = derivatives::refinement_record(&c.sub);
+    let before = std::fs::read(&path).unwrap();
+    std::fs::write(
+        derivatives::norm_forward_automatic(&c.sub, SPACE),
+        b"not a transform",
+    )
+    .unwrap();
+    let second = vec![corr(
+        "point_2",
+        "point",
+        15.0,
+        &sources()[1..2],
+        &targets()[1..2],
+    )];
+    let mut lines = Vec::new();
+    let err = save_changes(
+        &c.sub,
+        &c.opts,
+        &changes(second, 0.1),
+        true,
+        &mut collect(&mut lines),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("cannot read the composite"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(
+        approval(&stage_approval_path(&c.sub.locks_dir(), "refine")),
+        Some(false)
+    );
+    let invalid = vec![corr("bad", "point", 1.0, &sources()[..1], &targets()[..1])];
+    assert!(save_changes(&c.sub, &c.opts, &changes(invalid, 0.1), false, &mut |_| {}).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn save_and_approve_from_the_view_approves_refine_and_normalize() {
+    let c = case("view_approve");
+    let pairs = vec![corr(
+        "point_1",
+        "point",
+        15.0,
+        &sources()[..1],
+        &targets()[..1],
+    )];
+    let out = save_changes(&c.sub, &c.opts, &changes(pairs, 0.1), true, &mut |_| {}).unwrap();
+    assert_eq!((out.report.action, out.approval_error), ("applied", None));
+    let locks = c.sub.locks_dir();
+    assert_eq!(approval(&stage_approval_path(&locks, "refine")), Some(true));
+    assert_eq!(
+        approval(&stage_approval_path(&locks, "normalize")),
+        Some(true)
+    );
+    let mlog: Value =
+        serde_json::from_slice(&std::fs::read(derivatives::norm_method_log(&c.sub)).unwrap())
+            .unwrap();
+    assert!(mlog["refinement"].is_object(), "{mlog}");
+}
+
+#[test]
+fn the_check_before_a_save_reports_the_fold_without_writing() {
+    let c = case("view_check");
+    let fold = vec![corr(
+        "smudge_1",
+        "smudge",
+        5.0,
+        &[[9.0, -1.0, 3.0]],
+        &[[1.0, -1.0, 3.0]],
+    )];
+    let check = check_changes(&c.sub, &c.opts, &changes(fold, 0.0)).unwrap();
+    assert!(check.folds(), "{check:?}");
+    assert!(check.folded_voxels > 0);
+    assert!(check.folded_mm3 > 0.0);
+    assert!(!derivatives::refinement_record(&c.sub).exists());
+    let calm = vec![corr(
+        "point_1",
+        "point",
+        15.0,
+        &sources()[..1],
+        &targets()[..1],
+    )];
+    let check = check_changes(&c.sub, &c.opts, &changes(calm, 0.1)).unwrap();
+    assert!(!check.folds(), "{check:?}");
+}
+
+#[test]
+fn save_and_approve_of_an_unchanged_applied_record_only_approves() {
+    let c = case("view_approve_same");
+    let pairs = vec![corr(
+        "point_1",
+        "point",
+        15.0,
+        &sources()[..1],
+        &targets()[..1],
+    )];
+    save_changes(
+        &c.sub,
+        &c.opts,
+        &changes(pairs.clone(), 0.1),
+        false,
+        &mut |_| {},
+    )
+    .unwrap();
+    let path = derivatives::refinement_record(&c.sub);
+    let record_before = std::fs::read(&path).unwrap();
+    let forward_before = std::fs::read(derivatives::norm_forward(&c.sub, SPACE)).unwrap();
+    let out = save_changes(
+        &c.sub,
+        &c.opts,
+        &changes(pairs.clone(), 0.1),
+        true,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(out.report.action, "approved");
+    assert_eq!(std::fs::read(&path).unwrap(), record_before);
+    assert_eq!(
+        std::fs::read(derivatives::norm_forward(&c.sub, SPACE)).unwrap(),
+        forward_before
+    );
+    let locks = c.sub.locks_dir();
+    assert_eq!(approval(&stage_approval_path(&locks, "refine")), Some(true));
+    assert_eq!(
+        approval(&stage_approval_path(&locks, "normalize")),
+        Some(true)
+    );
+    revert(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let out = save_changes(&c.sub, &c.opts, &changes(pairs, 0.1), true, &mut |_| {}).unwrap();
+    assert_eq!(out.report.action, "applied");
+    let empty = case("view_approve_empty");
+    let out = save_changes(
+        &empty.sub,
+        &empty.opts,
+        &changes(Vec::new(), 0.1),
+        true,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(out.report.action, "approved");
+    assert!(!derivatives::refinement_record(&empty.sub).exists());
+    assert!(!derivatives::norm_forward_automatic(&empty.sub, SPACE).exists());
+}
