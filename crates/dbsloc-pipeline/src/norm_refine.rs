@@ -163,7 +163,7 @@ impl Record {
     }
 }
 
-fn fail(message: impl Into<String>) -> PipelineError {
+pub(crate) fn fail(message: impl Into<String>) -> PipelineError {
     PipelineError::Message(message.into())
 }
 
@@ -209,7 +209,7 @@ pub fn read_record(path: &Path) -> PipelineResult<Option<Record>> {
     Ok(Some(record))
 }
 
-fn record_bytes(record: &Record) -> PipelineResult<Vec<u8>> {
+pub(crate) fn record_bytes(record: &Record) -> PipelineResult<Vec<u8>> {
     let text = serde_json::to_string_pretty(record)?;
     Ok((text + "\n").into_bytes())
 }
@@ -467,18 +467,18 @@ pub fn lock_inputs(sub: &Subject) -> Vec<PathBuf> {
     out
 }
 
-struct NormFiles {
-    space: String,
-    template: PathBuf,
-    forward: PathBuf,
-    inverse: PathBuf,
-    auto_forward: PathBuf,
-    auto_inverse: PathBuf,
-    method_log: PathBuf,
+pub(crate) struct NormFiles {
+    pub(crate) space: String,
+    pub(crate) template: PathBuf,
+    pub(crate) forward: PathBuf,
+    pub(crate) inverse: PathBuf,
+    pub(crate) auto_forward: PathBuf,
+    pub(crate) auto_inverse: PathBuf,
+    pub(crate) method_log: PathBuf,
 }
 
 impl NormFiles {
-    fn refined(&self) -> bool {
+    pub(crate) fn refined(&self) -> bool {
         self.auto_forward.is_file() && self.auto_inverse.is_file()
     }
 
@@ -491,7 +491,7 @@ impl NormFiles {
     }
 }
 
-fn norm_files(sub: &Subject, opts: &RunOptions) -> PipelineResult<NormFiles> {
+pub(crate) fn norm_files(sub: &Subject, opts: &RunOptions) -> PipelineResult<NormFiles> {
     let wanted = opts
         .normalization_template
         .as_deref()
@@ -527,7 +527,7 @@ fn norm_files(sub: &Subject, opts: &RunOptions) -> PipelineResult<NormFiles> {
     })
 }
 
-fn read_chain(path: &Path) -> PipelineResult<TransformChain> {
+pub(crate) fn read_chain(path: &Path) -> PipelineResult<TransformChain> {
     read_transform_file(path).map_err(|e| {
         fail(format!(
             "refine: cannot read the composite {}: {e}",
@@ -541,12 +541,12 @@ fn write_chain(path: &Path, chain: &TransformChain) -> PipelineResult<()> {
         .map_err(|e| fail(format!("refine: cannot write {}: {e}", path.display())))
 }
 
-fn file_sha(path: &Path) -> PipelineResult<String> {
+pub(crate) fn file_sha(path: &Path) -> PipelineResult<String> {
     crate::sha256::file_sha256_hex(path)
         .map_err(|e| fail(format!("refine: cannot hash {}: {e}", path.display())))
 }
 
-fn template_grid(template: &Path) -> PipelineResult<Grid> {
+pub(crate) fn template_grid(template: &Path) -> PipelineResult<Grid> {
     fastwarp_reg::nifti_io::read_grid(template)
         .map_err(|e| fail(format!("refine: the template {}: {e}", template.display())))
 }
@@ -742,7 +742,7 @@ fn write_method_log_block(
     Ok(())
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     crate::version::utc_now_rfc3339()
 }
 
@@ -865,16 +865,28 @@ pub fn save(
     let started = Instant::now();
     let files = norm_files(sub, opts)?;
     let record_path = derivatives::refinement_record(sub);
-    let Some(mut record) = read_record(&record_path)? else {
-        let lead = derivatives::warpdrive_dir(sub).join("source.json");
-        return Err(record_error(
-            &record_path,
-            if lead.is_file() {
-                "no such file; the import of a Lead-DBS refinement (specs/19 §10.3) is not implemented yet"
-            } else {
-                "no such file"
-            },
-        ));
+    let mut record = match read_record(&record_path)? {
+        Some(r) => r,
+        None => match crate::norm_export::import_leaddbs(sub, &files.space, log)? {
+            crate::norm_export::Imported::Record(r) => *r,
+            crate::norm_export::Imported::Hardened => {
+                return Ok(RefineReport {
+                    action: "none",
+                    record: record_path,
+                    state: None,
+                    corrections: 0,
+                    landmarks: 0,
+                    applied: None,
+                    images: 0,
+                    warnings: Vec::new(),
+                    invalidation: None,
+                    reconstruction: None,
+                })
+            }
+            crate::norm_export::Imported::Nothing => {
+                return Err(record_error(&record_path, "no such file"));
+            }
+        },
     };
     if let Some(space) = record.space.as_deref().filter(|s| *s != files.space) {
         return Err(no_norm(space));
@@ -975,6 +987,9 @@ pub fn save(
     }
     let (invalidation, reconstruction) = after_change(sub, opts, &files, remap_before, log);
     locked?;
+    if let Some(note) = crate::norm_export::export_stale_note(&record) {
+        log(note);
+    }
     record_methods(sub, &record, crate::methods_text::RefineEvent::Saved, log);
     Ok(RefineReport {
         action: "applied",
@@ -1061,6 +1076,12 @@ pub fn revert(
     let locked = write_lock(sub, opts);
     let (invalidation, reconstruction) = after_change(sub, opts, &files, remap_before, log);
     locked?;
+    if let Some(note) = record
+        .as_ref()
+        .and_then(crate::norm_export::export_stale_note)
+    {
+        log(note);
+    }
     if let Some(rec) = &record {
         record_methods(sub, rec, crate::methods_text::RefineEvent::Reverted, log);
     }
@@ -1129,12 +1150,14 @@ impl Reapplied {
             Reapplied::Applied {
                 corrections,
                 warnings,
+                record,
                 ..
             } => {
                 let mut out = vec![format!(
                     "dbsloc: note: normalize: the refinement ({corrections} corrections) was applied again on the new normalization; its approval is withdrawn for review in Refine normalization"
                 )];
                 out.extend(warnings.iter().cloned());
+                out.extend(crate::norm_export::export_stale_note(record));
                 out
             }
             Reapplied::Failed(reason) => vec![format!(

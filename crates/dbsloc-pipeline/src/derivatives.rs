@@ -430,6 +430,22 @@ pub fn norm_inverse_automatic(sub: &Subject, space: &str) -> PathBuf {
     ))
 }
 
+pub const DESC_LEADDBS_ANTS: &str = "ants";
+
+pub fn norm_forward_leaddbs(sub: &Subject, space: &str) -> PathBuf {
+    norm_transform_dir(sub).join(format!(
+        "sub-{}_from-{ANCHOR_NATIVE}_to-{space}_desc-{DESC_LEADDBS_ANTS}.nii.gz",
+        sub.subj_id
+    ))
+}
+
+pub fn norm_inverse_leaddbs(sub: &Subject, space: &str) -> PathBuf {
+    norm_transform_dir(sub).join(format!(
+        "sub-{}_from-{space}_to-{ANCHOR_NATIVE}_desc-{DESC_LEADDBS_ANTS}.nii.gz",
+        sub.subj_id
+    ))
+}
+
 pub fn warpdrive_dir(sub: &Subject) -> PathBuf {
     sub.subj_dir.join("warpdrive")
 }
@@ -510,6 +526,10 @@ pub fn coreg_method_log(sub: &Subject) -> PathBuf {
 
 pub fn norm_method_log(sub: &Subject) -> PathBuf {
     norm_log_dir(sub).join(format!("sub-{}_desc-normmethod.json", sub.subj_id))
+}
+
+pub fn norm_leaddbs_export_log(sub: &Subject) -> PathBuf {
+    norm_log_dir(sub).join(format!("sub-{}_desc-leaddbsexport.json", sub.subj_id))
 }
 
 pub fn brainshift_method_log(sub: &Subject) -> PathBuf {

@@ -518,7 +518,7 @@ pub fn coregister(rec: &Value, anchor: Option<&str>) -> Option<Paragraph> {
 }
 
 pub fn normalize(rec: &Value, anchor: Option<&str>) -> Option<Paragraph> {
-    let method = text(&rec["method"]) == Some(NORM_METHOD_SYN);
+    let method = crate::norm_export::recorded_norm_method(rec) == Some(NORM_METHOD_SYN);
     let space = text(&rec["template_space"]);
     let channels: Vec<String> = rec["channels"]
         .as_array()

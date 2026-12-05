@@ -147,6 +147,18 @@ new warp (post-operative MRI); manual corrections, rolls and reviews are kept. I
 step says so and `reconstruct` must run again. When the normalization is computed again, the saved
 landmarks are applied again to the new warp, the reconstruction is moved along, and the
 registration review of the normalization notes that its images include the refinement.
+
+To open the result in Lead-DBS, `dbsloc norm export-leaddbs my-study 01` writes the normalization
+as the two dense warp files Lead-DBS reads (`normalization/transformations/…_desc-ants.nii.gz`),
+with the refinement's landmarks in `warpdrive/` for Lead-DBS's *WarpDrive*, and labels the
+normalization log with Lead-DBS's method name so that Lead-DBS offers *WarpDrive* on this subject
+(only while the normalization is not approved there). The export is never part of a run; after a
+later change to the normalization the step notes that the exported files are out of date. It
+does not overwrite warp files that Lead-DBS wrote itself; move them away first. In the
+other direction, when `warpdrive/` holds a *WarpDrive* session from Lead-DBS and there is no
+refinement record yet, `dbsloc norm refine` imports its corrections and fits them on this
+program's normalization (a session that Lead-DBS already merged into its warp files holds no
+corrections and is not imported).
 Specification: [`specs/19_refine_normalization.md`](../../specs/19_refine_normalization.md).
 
 ## Reconstruction

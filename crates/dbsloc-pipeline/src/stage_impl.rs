@@ -2503,8 +2503,7 @@ pub fn approved_outputs_match(sub: &Subject, opts: &RunOptions) -> Result<(), St
     let record = read_norm_channels(sub);
     let have = record
         .as_ref()
-        .and_then(|r| r.get("method"))
-        .and_then(Value::as_str)
+        .and_then(crate::norm_export::recorded_norm_method)
         .unwrap_or(NORM_METHOD_ANTS_SYN);
     if have != NORM_METHOD_ANTS_SYN {
         return Err(format!(

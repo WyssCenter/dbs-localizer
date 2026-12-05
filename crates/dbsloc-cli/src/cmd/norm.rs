@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 use dbsloc_pipeline::error::PipelineError;
+use dbsloc_pipeline::norm_export;
 use dbsloc_pipeline::norm_refine::{self, RefineReport};
 use dbsloc_pipeline::options::RunOptions;
 use dbsloc_pipeline::paths;
@@ -19,6 +20,17 @@ use crate::run::options::{build, resolve_choices, RunInputs, StepBackendFlags};
 pub enum NormCmd {
     /// apply the saved refinement of the normalization (warpdrive/sub-<id>_desc-refinement.json) as the Save button of Refine normalization does, or go back to the automatic normalization with --revert
     Refine(RefineArgs),
+    /// write the normalization as the dense warp pair Lead-DBS reads (normalization/transformations/sub-<id>_from-anchorNative_to-<space>_desc-ants.nii.gz and its inverse), with the refinement's landmarks for WarpDrive, and label the normalization log so Lead-DBS offers WarpDrive
+    ExportLeaddbs(ExportArgs),
+}
+
+#[derive(Args)]
+pub struct ExportArgs {
+    pub dataset_root: PathBuf,
+    pub subj_id: String,
+    /// output folder of the pipeline that holds sub-<id>/ with the locks and every derived file (default: <dataset_root>/derivatives/leaddbs); a relative path is taken from the current directory. Environment variable: DBSLOC_OUTPUT_DIR
+    #[arg(long, value_name = "DIR")]
+    pub output_dir: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -36,6 +48,7 @@ pub struct RefineArgs {
 pub fn run(cmd: NormCmd) -> CmdResult {
     match cmd {
         NormCmd::Refine(a) => refine(&a),
+        NormCmd::ExportLeaddbs(a) => export(&a),
     }
 }
 
@@ -46,18 +59,22 @@ fn pipeline_fail(e: &PipelineError) -> Fail {
     }
 }
 
-fn options_for(a: &RefineArgs, root: &std::path::Path) -> Result<RunOptions, Fail> {
+fn options_for(
+    output_dir: Option<&std::path::Path>,
+    subj_id: &str,
+    root: &std::path::Path,
+) -> Result<RunOptions, Fail> {
     let choices = resolve_choices(None, None, None, StepBackendFlags::default(), None)?;
     build(
         &RunInputs {
             dataset_root: root,
-            output_dir: a.output_dir.as_deref(),
+            output_dir,
             leaddbs_atlases_dir: None,
             postop_modality: None,
             vat_backend: None,
             vat_labels: &[],
             vat_stats_atlas: None,
-            subj_id: &a.subj_id,
+            subj_id,
             stages: Vec::new(),
             template: None,
             template_t2: None,
@@ -102,7 +119,7 @@ fn summary_line(r: &RefineReport) -> Option<String> {
 
 fn refine(a: &RefineArgs) -> CmdResult {
     let root = paths::absolute(&a.dataset_root);
-    let opts = options_for(a, &root)?;
+    let opts = options_for(a.output_dir.as_deref(), &a.subj_id, &root)?;
     let sub = opts.resolve_subject().map_err(|e| bids_fail(&e))?;
     let mut log = |line: String| err_line(&line);
     let report = if a.revert {
@@ -114,6 +131,19 @@ fn refine(a: &RefineArgs) -> CmdResult {
     if let Some(line) = summary_line(&report) {
         err_line(&line);
     }
+    out_json(
+        &serde_json::to_value(&report).map_err(|e| Fail::new(1, format!("dbsloc: error: {e}")))?,
+    );
+    Ok(0)
+}
+
+fn export(a: &ExportArgs) -> CmdResult {
+    let root = paths::absolute(&a.dataset_root);
+    let opts = options_for(a.output_dir.as_deref(), &a.subj_id, &root)?;
+    let sub = opts.resolve_subject().map_err(|e| bids_fail(&e))?;
+    let mut log = |line: String| err_line(&line);
+    let report =
+        norm_export::export_leaddbs(&sub, &opts, &mut log).map_err(|e| pipeline_fail(&e))?;
     out_json(
         &serde_json::to_value(&report).map_err(|e| Fail::new(1, format!("dbsloc: error: {e}")))?,
     );

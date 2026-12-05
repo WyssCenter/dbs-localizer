@@ -154,6 +154,63 @@ def test_refine_normalization_apply_and_revert(tmp_path: Path) -> None:
     methods = (sub / "log" / "sub-01_desc-methods.txt").read_text(encoding="utf-8")
     assert "Oxenford" in methods
 
+    exported = _call("norm", "export-leaddbs", str(tmp_path), "01")
+    assert exported.returncode == 0, exported.stdout + exported.stderr
+    report = json.loads(exported.stdout)
+    assert report["refined"] is True, report
+    dense_fwd = xf / f"sub-01_from-anchorNative_to-{_SPACE}_desc-ants.nii.gz"
+    dense_inv = xf / f"sub-01_from-{_SPACE}_to-anchorNative_desc-ants.nii.gz"
+    assert dense_fwd.is_file() and dense_inv.is_file()
+    log = json.loads(
+        (sub / "normalization" / "log" / "sub-01_desc-normmethod.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert log["method"] == "ANTs (Avants 2008)"
+    assert log["dbsloc_method"] == "ants_syn"
+    assert (sub / "warpdrive" / "source.json").is_file()
+    apply_bin = which_ants_binary("antsApplyTransforms")
+    inverse_composite = next(p for p in plain if "_to-anchorNative_" in p.name)
+    forward_composite = next(p for p in plain if "_from-anchorNative_" in p.name)
+    for dense, composite, ref in (
+        (dense_fwd, forward_composite, Path(report["template_reference"])),
+        (dense_inv, inverse_composite, Path(report["anchor_reference"])),
+    ):
+        out = tmp_path / f"ants_{dense.name}"
+        subprocess.run(
+            [
+                str(apply_bin),
+                "-d",
+                "3",
+                "-r",
+                str(ref),
+                "-o",
+                f"[{out},1]",
+                "-t",
+                str(composite),
+                "--float",
+            ],
+            check=True,
+            capture_output=True,
+            env=_env(),
+            timeout=600,
+        )
+        ours_img = nib.load(str(dense))
+        ants_img = nib.load(str(out))
+        ours = np.asarray(ours_img.dataobj, dtype=np.float64).reshape(-1, 3, order="F")
+        ants = np.asarray(ants_img.dataobj, dtype=np.float64)
+        ants = ants.reshape(ours_img.shape[:3] + (3,), order="F").reshape(
+            -1, 3, order="F"
+        )
+        assert int(ours_img.header["intent_code"]) == 1007, dense.name
+        assert int(ants_img.header["intent_code"]) == 1007, dense.name
+        assert np.allclose(ours_img.affine, ants_img.affine, atol=1e-4), dense.name
+        diff = np.abs(ours - ants).max()
+        assert diff < 1e-3, (dense.name, diff)
+    replay = _call("norm", "refine", str(tmp_path), "01")
+    assert replay.returncode == 0, replay.stdout + replay.stderr
+    assert "no longer match the normalization" in replay.stderr, replay.stderr
+
     reverted = _refine(tmp_path, "--revert")
     assert reverted["state"] == "reverted", reverted
     assert not list(xf.glob("*desc-automatic*.h5"))
