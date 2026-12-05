@@ -1,96 +1,237 @@
 # Installation
 
-Every release on the [Releases page](https://github.com/WyssCenter/dbs-localizer/releases) has a
-package for each supported system. Each package contains the desktop application
-`dbs-localizer`, the command-line tool `dbsloc` and everything they need: the registration tools
-(ANTs), the DICOM converter (dcm2niix), a brain template and atlases. Each file is published with
-a `.sha256` file that holds its checksum.
+## Requirements
 
-| File | System |
+| Item | Requirement |
 | --- | --- |
-| `dbs-localizer-setup.exe` | Windows 10 or 11, 64-bit |
-| `dbs-localizer_<version>_amd64.deb` | Debian 13 or newer, Ubuntu 24.04 or newer (x86_64) |
-| `dbsloc-linux.tar.gz` | other 64-bit (x86_64) Linux distributions, for example Arch or Fedora |
-| `dbsloc-mac.tar.gz` | macOS on Apple silicon (arm64) |
+| Python | 3.11 or later. One `abi3` wheel per platform serves every Python version from 3.11 on. |
+| NumPy | 2.0 or later. It is the only runtime dependency. |
+| GPU | A hardware GPU with a Vulkan, Metal or DirectX 12 driver. See [GPU and memory](guide/gpu.md). |
+| ANTsPy (optional) | To read and write images in Python and to pass them as `ANTsImage`. The Python functions read no images from disk; the [command line](cli.md) reads NIfTI files itself. |
 
-## Installing a package
+The resampling functions {func}`~fastwarp.compose_field` and {func}`~fastwarp.apply_transforms`
+run on the CPU and need no GPU. Every other function that registers images needs one.
 
-```{include} ../README.md
-:start-after: <!-- docs:install -->
-:end-before: <!-- /docs:install -->
-```
+## Platforms
 
-## Installing from the command line
+FastWarp is published on [PyPI](https://pypi.org/project/fastwarp/) as wheels for these
+platforms. The minimum operating system is the one the wheel tag states; the GPU API is the one
+FastWarp tries by default.
 
-Without a browser download, `install.sh` can fetch the archive itself (Linux and macOS). Download
-the script, read it, then run it:
+| Platform | Wheel tag | Minimum OS | GPU API |
+| --- | --- | --- | --- |
+| Linux x86_64 | `manylinux_2_28_x86_64` | glibc 2.28 | Vulkan |
+| Linux aarch64 | `manylinux_2_28_aarch64` | glibc 2.28 | Vulkan |
+| macOS on Apple silicon | `macosx_11_0_arm64` | macOS 11 | Metal |
+| macOS on Intel | `macosx_11_0_x86_64` | macOS 11 | Metal (wheel cross-built on an Apple silicon runner and not tested) |
+| Windows x86_64 | `win_amd64` | | Vulkan, then DirectX 12 |
 
-```bash
-curl -fsSLO https://raw.githubusercontent.com/WyssCenter/dbs-localizer/main/scripts/install.sh
-bash install.sh              # the latest release
-bash install.sh -v v0.2.0    # a given release
-```
+On other platforms, `pip` builds FastWarp from the source distribution, which needs a Rust
+toolchain (see [From source](#from-source)). Which of these wheels are tested, and how, is
+described under [Testing](testing.md#what-the-release-workflow-tests).
 
-The script downloads the archive and its `.sha256` file from the release and installs only when
-the checksum matches. It uses the GitHub CLI when that is installed and signed in, a token in
-`GH_TOKEN` (or `GITHUB_TOKEN`) when one is set, and a plain download otherwise.
+## From PyPI
 
-- **Archive with checksum:** `bash install.sh -a dbsloc-linux.tar.gz` installs a downloaded
-  archive after checking the `.sha256` beside it.
-- **Another folder:** `-d <folder>` installs into that folder instead of `~/.local`.
+::::{tab-set}
+:sync-group: installer
 
-`install.sh` checks the CPU architecture (x86_64 on Linux, arm64 on macOS), extracts the new
-release into a staging folder, checks that its programs run there, and only then replaces an
-installed release.
-
-## Checking a download
-
-Every release lists the SHA-256 of its files in `SHA256SUMS` (and per file in `<file>.sha256`).
-In the folder with the downloads:
+:::{tab-item} pip
+:sync: pip
 
 ```bash
-sha256sum -c --ignore-missing SHA256SUMS
+pip install fastwarp
 ```
+:::
 
-On macOS, print the checksum with `shasum -a 256 dbsloc-mac.tar.gz`; on Windows with
-`(Get-FileHash dbs-localizer-setup.exe).Hash.ToLower()`; then compare it with the line in
-`SHA256SUMS`.
+:::{tab-item} uv
+:sync: uv
 
-A checksum shows that the download is complete. The build provenance attestation also shows that
-the file was built by the release workflow of this repository from the tag. With the
-[GitHub CLI](https://cli.github.com/) (replace `vX.Y.Z` with the release):
+In a uv project:
 
 ```bash
-gh attestation verify dbs-localizer-setup.exe --repo WyssCenter/dbs-localizer \
-  --signer-workflow WyssCenter/dbs-localizer/.github/workflows/release.yml \
-  --source-ref refs/tags/vX.Y.Z
+uv add fastwarp
 ```
 
-The same command works for the `.deb` and the `.tar.gz` archives.
+In an existing environment:
 
-## Where the files go
+```bash
+uv pip install fastwarp
+```
+:::
 
-| Package | Program files | Commands |
-| --- | --- | --- |
-| Windows installer | `%LOCALAPPDATA%\Programs\Wyss DBS Localizer` (no administrator rights needed) | the install folder is added to your user `PATH`; Start menu and desktop shortcuts |
-| Debian package | `/opt/dbs-localizer` | `/usr/bin`; menu entry and icon |
-| Linux and macOS archives with `install.sh` | `~/.local/lib/dbsloc` | launchers in `~/.local/bin`; on Linux also a menu entry and icon |
+::::
 
-To remove the software: on Windows under *Settings → Apps*; the Debian package with
-`sudo apt remove dbs-localizer`; an archive installation with `install.sh -u`.
+To work with ANTsPy images, install ANTsPy as well; its package name is `antspyx`:
 
-Settings, logs, downloads and caches are kept in your user folders, not in the program folder;
-[Outputs and file layout](outputs.md#files-outside-the-dataset) lists them.
+::::{tab-set}
+:sync-group: installer
 
-Every package carries `LICENSE`, `NOTICE`, the `LICENSES/` folder and `THIRD_PARTY_LICENSES.md`
-(the licences of the Rust libraries built into the programs), and names the tag of the public
-repository it was built from.
+:::{tab-item} pip
+:sync: pip
+
+```bash
+pip install antspyx
+```
+:::
+
+:::{tab-item} uv
+:sync: uv
+
+```bash
+uv add antspyx
+```
+:::
+
+::::
+
+ANTsPy 0.6.3, the version this repository tests with, has wheels for Python 3.11 to 3.13 on
+Linux x86_64, macOS (Apple silicon and Intel) and Windows. Elsewhere, for example on Linux
+aarch64 or with Python 3.14, pip builds it from its source distribution, which needs a C++
+compiler. FastWarp itself has wheels for every Python from 3.11 on.
+
+## Command line
+
+The command `fastwarp` comes with the Python package: `pip install fastwarp` installs it next to
+the Python functions. With uv you can also install only the command, in an environment of its
+own, or run it without installing it:
+
+::::{tab-set}
+:sync-group: installer
+
+:::{tab-item} pip
+:sync: pip
+
+```bash
+pip install fastwarp
+fastwarp --help
+```
+:::
+
+:::{tab-item} uv
+:sync: uv
+
+```bash
+uv tool install fastwarp
+fastwarp --help
+```
+
+Without installing:
+
+```bash
+uvx fastwarp --help
+```
+:::
+
+::::
+
+The command line needs release 0.2.0 or later (see the [changelog](changelog.md)); release
+0.1.0 does not have it. To run the development version, install FastWarp
+[from source](#from-source), or run the command from source without installing it:
+
+```bash
+uvx --from "git+https://github.com/WyssCenter/fastwarp.git" fastwarp --help
+```
+
+From release 0.2.0 the command line also comes as a standalone program that needs no Python, with
+installer scripts for Linux, macOS and Windows; see [Command line: install](cli.md#install).
+
+## From a GitHub release
+
+Each [GitHub release](https://github.com/WyssCenter/fastwarp/releases) carries the same wheels,
+the source distribution and a `SHA256SUMS` file. With the
+[GitHub CLI](https://cli.github.com/):
+
+```bash
+gh release download -R WyssCenter/fastwarp -D wheels
+cd wheels
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+Then install the wheel for your platform from that folder:
+
+::::{tab-set}
+:sync-group: installer
+
+:::{tab-item} pip
+:sync: pip
+
+```bash
+pip install --no-index --find-links . fastwarp
+```
+:::
+
+:::{tab-item} uv
+:sync: uv
+
+```bash
+uv pip install --no-index --find-links . fastwarp
+```
+:::
+
+::::
+
+The first command downloads every file of the latest release. `--no-index` takes FastWarp from
+that folder only; NumPy must already be installed, or drop `--no-index` to fetch it from PyPI.
 
 ## From source
 
-Building from source needs Git, Rust (the version is pinned in `rust-toolchain.toml`) and the
-C/C++ build tools of your system. The source tree contains the bundled programs and data under
-`resources/` and finds them on its own, so no download is needed. The
-[contributing guide](contributing.md#development-setup) lists the tools for each system, the
-build commands, the build profiles and how to build an archive like the release downloads; the
-[licence page](licence.md) explains the build without the optional PaCER component.
+Building needs the Rust toolchain that `rust-toolchain.toml` pins (version 1.99.0);
+[rustup](https://rustup.rs) installs it on first use. The build backend is
+[maturin](https://www.maturin.rs).
+
+::::{tab-set}
+:sync-group: installer
+
+:::{tab-item} pip
+:sync: pip
+
+```bash
+pip install "git+https://github.com/WyssCenter/fastwarp.git"
+```
+:::
+
+:::{tab-item} uv
+:sync: uv
+
+```bash
+uv pip install "git+https://github.com/WyssCenter/fastwarp.git"
+```
+
+Only the command line, installed or run once:
+
+```bash
+uv tool install "git+https://github.com/WyssCenter/fastwarp.git"
+uvx --from "git+https://github.com/WyssCenter/fastwarp.git" fastwarp --help
+```
+:::
+
+::::
+
+For a development checkout with the tests, see [Contributing](contributing.md) and
+[Testing](testing.md).
+
+## Check the installation
+
+```python
+import fastwarp
+
+print(fastwarp.__version__)
+print(fastwarp.gpu_available())
+print(fastwarp.gpu_info())
+```
+
+On a laptop with an Intel Arc 140V integrated GPU this prints:
+
+```{code-block} text
+:class: fw-output
+0.1.0
+True
+{'name': 'Intel(R) Arc(TM) 140V GPU (16GB)', 'backend': 'Vulkan', 'device_type': 'IntegratedGpu', 'driver': 'Intel Corporation', 'memory_budget_bytes': 8049165516}
+```
+
+{func}`~fastwarp.gpu_info` names the GPU FastWarp would use, its graphics API, its type and
+driver, and the memory budget of the capacity check. Without a usable GPU,
+{func}`~fastwarp.gpu_available` returns `False` and {func}`~fastwarp.gpu_info` raises
+{class}`~fastwarp.GpuUnavailableError` with the reason. [GPU and memory](guide/gpu.md) explains
+how the GPU is chosen and how to choose another one, and
+[Troubleshooting](troubleshooting.md#no-gpu-is-found) what to do when no GPU is found.
