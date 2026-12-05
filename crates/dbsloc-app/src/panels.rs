@@ -595,6 +595,7 @@ pub enum StagePanelAction {
     ReviewStage(Stage),
     RerunStep(Stage),
     RefineLocalization,
+    RefineNormalization,
     OpenStimulation,
     /// Run the request for every ticked subject, one after another.
     RunBatch(RunRequest),
@@ -1238,6 +1239,7 @@ pub struct StagePanel {
     pub run_button_id: Option<egui::Id>,
     pub review_preparing: Option<Stage>,
     pub refine_activity: RefineActivity,
+    pub norm_refine_activity: RefineActivity,
     pub run_wait: Option<&'static str>,
     /// Graphics status and the driver notice, shared with the start screen.
     pub gpu_help: crate::gpu_status::GpuHelp,
@@ -1416,13 +1418,19 @@ impl StagePanel {
                 && !state.stage.overwrite_results
                 && readiness.stage_output_exists(meta.stage);
 
-            let review = card_review(
+            let mut review = card_review(
                 readiness,
                 &state.stage,
                 meta.stage,
                 self.running,
                 self.review_preparing,
                 self.refine_activity,
+            );
+            review.norm_refine = card_norm_refine(
+                readiness,
+                meta.stage,
+                self.running,
+                self.norm_refine_activity,
             );
             let card = stage_card(
                 ui,
@@ -2433,6 +2441,11 @@ fn normalize_options(
         "Register the T1w and a T2w against the template together when the subject has both and \
          a T2 template is available. Untick for T1w only.",
     );
+    ui.checkbox(
+        &mut state.stage.refine_after_normalize,
+        REFINE_AFTER_NORMALIZE_LABEL,
+    )
+    .on_hover_text(REFINE_AFTER_NORMALIZE_HOVER);
     let voxel = state
         .norm_grid
         .voxel_mm(state.normalization_template.as_deref());
@@ -2807,6 +2820,7 @@ pub(crate) enum CardAction {
     ReviewStage(Stage),
     RerunStep,
     RefineLocalization,
+    RefineNormalization,
     OpenFolder,
 }
 
@@ -2817,6 +2831,7 @@ pub(crate) fn card_to_panel_action(card: CardAction, stage: Stage) -> StagePanel
         CardAction::ReviewStage(target) => StagePanelAction::ReviewStage(target),
         CardAction::RerunStep => StagePanelAction::RerunStep(stage),
         CardAction::RefineLocalization => StagePanelAction::RefineLocalization,
+        CardAction::RefineNormalization => StagePanelAction::RefineNormalization,
         CardAction::OpenFolder => StagePanelAction::OpenStageFolder(stage),
     }
 }
@@ -2828,6 +2843,7 @@ pub(crate) struct CardReview {
     pub preparing: Option<Stage>,
     pub warnings: Vec<UpstreamReviewWarning>,
     pub refine: CardRefine,
+    pub norm_refine: CardRefine,
     pub reco_sides: Vec<RecoSideSummary>,
     pub output_folder: bool,
 }
@@ -2900,6 +2916,7 @@ pub(crate) enum RefineActivity {
     Idle,
     Preparing,
     Saving,
+    Converting,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -2948,9 +2965,72 @@ pub(crate) fn card_review(
         preparing,
         warnings: settings.upstream_review_warnings(readiness, stage),
         refine,
+        norm_refine: CardRefine::default(),
         reco_sides,
         output_folder: stage_output_folder(stage).is_some() && readiness.stage_output_exists(stage),
     }
+}
+
+pub(crate) fn card_norm_refine(
+    readiness: &PipelineReadiness,
+    stage: Stage,
+    running: bool,
+    activity: RefineActivity,
+) -> CardRefine {
+    let shown = stage == Stage::Normalize && readiness.stage_output_exists(Stage::Normalize);
+    CardRefine {
+        shown,
+        enabled: shown && !running && activity == RefineActivity::Idle,
+        activity,
+        corrected: false,
+        rerun_replaces: false,
+    }
+}
+
+pub(crate) const REFINE_AFTER_NORMALIZE_LABEL: &str = "Refine by hand after Normalize";
+pub(crate) const REFINE_AFTER_NORMALIZE_HOVER: &str = "Pause the run after Normalize and open Refine normalization for the subject, so that the normalization can be corrected by hand before the later steps run";
+pub(crate) const NORM_REFINE_BUTTON_LABEL: &str = "Refine normalization";
+pub(crate) const NORM_REFINE_BUTTON_HOVER: &str = "Correct the normalization to the template by hand with landmark tools (smudge, draw, point, shrink and expand); the automatic normalization is kept and can be restored";
+pub(crate) const NORM_REFINE_PREPARING_TEXT: &str = "Opening the normalization…";
+pub(crate) const NORM_REFINE_SAVING_TEXT: &str = "Saving the corrections…";
+pub(crate) const NORM_REFINE_CONVERTING_TEXT: &str = "Carrying the corrections to the other frame…";
+pub(crate) const NORM_REFINE_DURING_RUN: &str = "Available when the run has finished.";
+pub(crate) const NORM_REFINE_BUSY_HOVER: &str =
+    "Refine normalization is busy. Runs wait until it has finished.";
+
+fn norm_refine_row(
+    ui: &mut egui::Ui,
+    refine: &CardRefine,
+    pal: &tokens::Palette,
+    action: &mut CardAction,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let busy_text = match refine.activity {
+            RefineActivity::Idle => None,
+            RefineActivity::Preparing => Some(NORM_REFINE_PREPARING_TEXT),
+            RefineActivity::Saving => Some(NORM_REFINE_SAVING_TEXT),
+            RefineActivity::Converting => Some(NORM_REFINE_CONVERTING_TEXT),
+        };
+        if let Some(text) = busy_text {
+            let size = em(ui);
+            ui.add(egui::Spinner::new().size(size))
+                .on_hover_text(NORM_REFINE_BUSY_HOVER);
+            ui.add(
+                egui::Label::new(egui::RichText::new(text).small().color(pal.text_muted))
+                    .selectable(false),
+            )
+            .on_hover_text(NORM_REFINE_BUSY_HOVER);
+            return;
+        }
+        if ui
+            .add_enabled(refine.enabled, egui::Button::new(NORM_REFINE_BUTTON_LABEL))
+            .on_hover_text(NORM_REFINE_BUTTON_HOVER)
+            .on_disabled_hover_text(NORM_REFINE_DURING_RUN)
+            .clicked()
+        {
+            *action = CardAction::RefineNormalization;
+        }
+    });
 }
 
 pub(crate) const REVIEW_BUTTON_LABEL: &str = "Review registration";
@@ -3038,7 +3118,7 @@ fn refine_row(
         let busy_text = match refine.activity {
             RefineActivity::Idle => None,
             RefineActivity::Preparing => Some(REFINE_PREPARING_TEXT),
-            RefineActivity::Saving => Some(REFINE_SAVING_TEXT),
+            RefineActivity::Saving | RefineActivity::Converting => Some(REFINE_SAVING_TEXT),
         };
         if let Some(text) = busy_text {
             let size = em(ui);
@@ -3247,6 +3327,9 @@ pub(crate) fn stage_card(
                         );
                     }
                 });
+            }
+            if review.norm_refine.shown {
+                norm_refine_row(ui, &review.norm_refine, pal, &mut card_action);
             }
             if review.refine.shown {
                 refine_row(
@@ -6000,6 +6083,33 @@ mod tests {
             card_to_panel_action(CardAction::RefineLocalization, Stage::Reconstruct),
             StagePanelAction::RefineLocalization
         ));
+        assert!(matches!(
+            card_to_panel_action(CardAction::RefineNormalization, Stage::Normalize),
+            StagePanelAction::RefineNormalization
+        ));
+    }
+
+    #[test]
+    fn the_normalize_card_offers_refine_normalization_once_the_normalization_exists() {
+        let mut r = PipelineReadiness {
+            has_norm_nifti: true,
+            ..full_readiness()
+        };
+        let idle = RefineActivity::Idle;
+        let card = card_norm_refine(&r, Stage::Normalize, false, idle);
+        assert!(card.shown && card.enabled);
+        assert!(!card_norm_refine(&r, Stage::Reconstruct, false, idle).shown);
+        assert!(!card_norm_refine(&r, Stage::Normalize, true, idle).enabled);
+        let busy = card_norm_refine(&r, Stage::Normalize, false, RefineActivity::Saving);
+        assert!(busy.shown && !busy.enabled);
+        r.has_norm_nifti = false;
+        assert!(!card_norm_refine(&r, Stage::Normalize, false, idle).shown);
+        let settings = StageSettings::default();
+        assert!(
+            !card_review(&r, &settings, Stage::Normalize, false, None, idle)
+                .norm_refine
+                .shown
+        );
     }
 
     #[test]

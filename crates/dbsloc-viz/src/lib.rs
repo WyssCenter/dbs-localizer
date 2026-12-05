@@ -97,8 +97,6 @@ pub mod volume_preview;
 pub mod vta_mesh;
 #[cfg(feature = "warp-refine-embed")]
 pub mod warp_refine_app;
-#[cfg(feature = "warp-refine-viewer")]
-pub mod warp_refine_cli;
 #[cfg(all(feature = "warp-refine-embed", any(test, feature = "test-support")))]
 pub mod warp_refine_fixture;
 #[cfg(feature = "warp-refine-embed")]

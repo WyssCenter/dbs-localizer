@@ -7,8 +7,8 @@ The pipeline runs its steps in a fixed order. On the command line they have thes
 `orientation`, `vat`, `visualize`
 
 `bids` finds the subject's scans in the dataset. `brainshift` (brain-shift correction) is off by
-default ([Brain-shift correction](#brain-shift-correction)), and `refine` (Refine normalization) is skipped by a
-run ([Refine normalization](#refine-normalization)). Each step uses the results of the steps before it; when a step is
+default ([Brain-shift correction](#brain-shift-correction)), and `refine` (Refine normalization) runs only when it is asked for
+([Refine normalization](#refine-normalization)). Each step uses the results of the steps before it; when a step is
 computed again, the approvals of the steps after it are withdrawn ([Running steps
 again](rerun.md)). The registration steps run on the graphics card or with the bundled ANTs
 programs on the processor ([Engine](pipeline.md#engine)); `--preprocess-backend`,
@@ -135,11 +135,37 @@ can be taken back. A record can also be made in the subject's own space (`"frame
 as *WarpDrive*'s *Inverse* view): its landmarks are points of the anchor image, and the correction
 is applied there, before the warp to the template.
 
-The editor that draws the corrections comes in a later version. For now the step applies a
-saved refinement record, `warpdrive/sub-<id>_desc-refinement.json`, with
-`dbsloc norm refine my-study 01`; `--revert` goes back to the automatic normalization and keeps
-the record. A run skips the step (`skip:refine: off`, or, when `--stages` names it, a note that it
-needs the application). Applying a refinement writes the corrected warps under the normal names,
+In the application the corrections are drawn in the *Refine normalization* tab. Open it with
+*Refine normalization* on the *Normalize* step card (shown once the normalization exists) or with
+*Refine…* in the registration review of the normalization after a run. To correct every subject
+during a run, tick *Refine by hand after Normalize* in the options of the *Normalize* step: the run
+then pauses after the normalization (and the brain-shift correction, when it is on) and opens the
+tab. Saving the corrections lets the run go on; *Close without changes* leaves the normalization
+as it is and lets the run go on (it asks first when there are unsaved corrections); *Stop the run*
+ends the run there. With the review set to *After all subjects* the run does not pause; open the
+tab from the step card when the run has finished. The pause also happens with the review *Off*,
+because it was asked for explicitly.
+
+The tab shows the template (or, in the native frame, the anchor image) in three panes with the
+subject image through the corrected normalization, the template as an overlay and the outlines of
+the chosen atlas set (DISTAL Minimal by default). The tools are *Smudge*, *Draw* (to or from the
+nearest structure, or to a line you draw), *Point to point*, *Shrink / Expand* and *Fixed point*;
+the corrections table edits each correction's name, radius and whether it is included, and
+*Undo* / *Redo* step through every change. *Frame* switches between *Template space* and *Native
+space* and carries the corrections to the other frame; the result counts as unsaved until it is
+saved. *Save*, *Save and approve* and *Revert to automatic normalization* do the same as the
+command below. The tab follows the subject selection like *Refine localization*: with unsaved
+corrections it asks first, and while a run waits for it or a save runs it stays on its subject.
+While a run goes on, the tab only shows the normalization (except when the run waits for this
+subject); correct and save when the run has finished. A run that computes the normalization (or a
+step before it) again closes the tab. *Open Refine
+normalization in separate window* (or `F11`) shows it in its own window. The *Snap* tool comes in a
+later version.
+
+On the command line the step applies a saved refinement record,
+`warpdrive/sub-<id>_desc-refinement.json`, with `dbsloc norm refine my-study 01`; `--revert` goes
+back to the automatic normalization and keeps the record. `dbsloc run` skips the step
+(`skip:refine: off`, or, when `--stages` names it, a note that it needs the application). Applying a refinement writes the corrected warps under the normal names,
 keeps the automatic ones as `…_desc-automatic_…`, warps the normalized scans again and writes the
 approval of `refine` as not approved; `dbsloc lock approve my-study 01 refine` approves it and the
 normalization, as Lead-DBS's *Approve Normalization* does. It warns when the correction folds the

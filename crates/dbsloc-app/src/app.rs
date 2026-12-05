@@ -15,8 +15,7 @@ use std::time::{Duration, Instant};
 
 use dbsloc_pipeline::batch::{ReviewPolicy, SubjectTally};
 use dbsloc_pipeline::{
-    protocol::RunEvent, run_pipeline_channel, run_pipeline_channel_with_review, stages::Stage,
-    PngWriter, ReviewSetup,
+    protocol::RunEvent, run_pipeline_channel_with_review, stages::Stage, PngWriter, ReviewSetup,
 };
 use dbsloc_ui::{BatchPhase, BatchQueue, QueuedRun, ReviewMode, SubjectChecks, SubjectResult};
 use eframe::egui;
@@ -36,7 +35,9 @@ use crate::panels::{
     StagePanelAction, StageSettings, SubjectPanel, OUTPUT_DIRECTORY_HOVER,
 };
 use crate::refine::{pipeline_edits, report_lines, RefineOwner, RefineTab, RefineTabOutput};
+use crate::refine_norm::{GateMsg, NormRefineOutput, NormRefineTab};
 use crate::review::{BridgeMsg, ReviewOutput, ReviewOwner, ReviewPanel};
+use dbsloc_pipeline::norm_refine::GateOutcome;
 
 /// Colour tokens, shared with the embedded scene viewer so one window never
 /// mixes two palettes.
@@ -52,10 +53,11 @@ pub enum TabKind {
     Refine,
     Stimulation,
     Group,
+    RefineNormalization,
 }
 
 impl TabKind {
-    pub const ALL: [TabKind; 8] = [
+    pub const ALL: [TabKind; 9] = [
         TabKind::Subjects,
         TabKind::Pipeline,
         TabKind::Output,
@@ -64,6 +66,7 @@ impl TabKind {
         TabKind::Refine,
         TabKind::Stimulation,
         TabKind::Group,
+        TabKind::RefineNormalization,
     ];
 
     fn title(self) -> &'static str {
@@ -76,13 +79,18 @@ impl TabKind {
             TabKind::Refine => "Refine localization",
             TabKind::Stimulation => "Stimulation",
             TabKind::Group => "Group analysis",
+            TabKind::RefineNormalization => "Refine normalization",
         }
     }
 
     pub fn is_transient(self) -> bool {
         matches!(
             self,
-            TabKind::Review | TabKind::Refine | TabKind::Stimulation | TabKind::Group
+            TabKind::Review
+                | TabKind::Refine
+                | TabKind::Stimulation
+                | TabKind::Group
+                | TabKind::RefineNormalization
         )
     }
 
@@ -99,6 +107,9 @@ impl TabKind {
             }
             TabKind::Group => {
                 "Cohort of patients: groups, clinical variables, the group stimulation and the group 3D view"
+            }
+            TabKind::RefineNormalization => {
+                "Correct the normalization to the template by hand with landmark tools"
             }
         }
     }
@@ -799,6 +810,16 @@ pub struct DbslocApp {
     prepare_owner: Option<ReviewOwner>,
     review_finishing: Arc<AtomicUsize>,
     refine_tab: RefineTab,
+    norm_tab: NormRefineTab,
+    norm_prepare: Option<mpsc::Receiver<crate::refine_norm::Prepared>>,
+    norm_prepare_owner: Option<RefineOwner>,
+    norm_prepare_follow: bool,
+    norm_prepare_gate: bool,
+    norm_prepare_epoch: u64,
+    norm_gate_rx: Option<mpsc::Receiver<GateMsg>>,
+    screenshot_norm: bool,
+    screenshot_norm_gate: bool,
+    screenshot_norm_since: Option<u32>,
     stimulation_tab: crate::stimulation_panel::StimulationTab,
     fibre_files: crate::connectivity::FibreFiles,
     group_tab: crate::group_panel::GroupTab,
@@ -1040,6 +1061,12 @@ pub(crate) const IMPORT_LOCKED_REFINE: &str = "Refine localization is open. Save
 pub(crate) const IMPORT_LOCKED_REFINE_SAVING: &str =
     "Wait until the corrected lead has been saved, then import the images.";
 
+pub(crate) const IMPORT_LOCKED_NORM: &str = "Close Refine normalization first: it shows the \
+     normalization of the current dataset.";
+
+pub(crate) const IMPORT_LOCKED_NORM_SAVING: &str =
+    "Wait until the normalization corrections have been saved, then import the images.";
+
 pub(crate) const IMPORT_LOCKED_GROUP: &str = "The group analysis is computing volumes of tissue \
      activated. Wait until it has finished or cancel it, then import the images.";
 
@@ -1057,6 +1084,8 @@ pub(crate) struct ImportBlockState {
     pub review_finishing: bool,
     pub refine_open: bool,
     pub refine_saving: bool,
+    pub norm_open: bool,
+    pub norm_saving: bool,
     pub group_calculating: bool,
 }
 
@@ -1073,6 +1102,10 @@ pub(crate) fn import_block(s: ImportBlockState) -> Option<&'static str> {
         Some(IMPORT_LOCKED_REFINE_SAVING)
     } else if s.refine_open {
         Some(IMPORT_LOCKED_REFINE)
+    } else if s.norm_saving {
+        Some(IMPORT_LOCKED_NORM_SAVING)
+    } else if s.norm_open {
+        Some(IMPORT_LOCKED_NORM)
     } else if s.group_calculating {
         Some(IMPORT_LOCKED_GROUP)
     } else {
@@ -1082,8 +1115,8 @@ pub(crate) fn import_block(s: ImportBlockState) -> Option<&'static str> {
 
 pub(crate) const OUTPUT_LOCKED_RUN: &str =
     "A run is in progress. Wait until it has finished or stop it, then change the output directory.";
-pub(crate) const OUTPUT_LOCKED_SESSION: &str = "Close Registration review and Refine localization \
-     first: they show the results of the current output directory.";
+pub(crate) const OUTPUT_LOCKED_SESSION: &str = "Close Registration review, Refine localization \
+     and Refine normalization first: they show the results of the current output directory.";
 
 const STIMULATION_SETTLE_TIMEOUT_FRAMES: u32 = 36_000;
 
@@ -1112,6 +1145,26 @@ enum RefineSaveMsg {
 pub(crate) const RUN_WAIT_REFINE_PREPARING: &str =
     "Wait until Refine localization has opened the lead.";
 pub(crate) const RUN_WAIT_REFINE_DIRTY: &str = "Save or discard the lead corrections first.";
+
+fn unsaved_quit_text(lead: bool, norm: bool) -> (&'static str, &'static str, &'static str) {
+    match (lead, norm) {
+        (true, true) => (
+            "Unsaved corrections",
+            "Unsaved lead corrections and normalization corrections will be lost. Quit anyway?",
+            "Return to the application and keep the corrections",
+        ),
+        (false, true) => (
+            "Unsaved normalization corrections",
+            "Unsaved normalization corrections will be lost. Quit anyway?",
+            "Return to Refine normalization and keep the corrections",
+        ),
+        _ => (
+            "Unsaved lead corrections",
+            "Unsaved lead corrections will be lost. Quit anyway?",
+            "Return to Refine localization and keep the corrections",
+        ),
+    }
+}
 
 fn refine_owner_matches(owner: &RefineOwner, bids_dir: &str, selected: Option<&str>) -> bool {
     let subject = selected.map(|s| s.strip_prefix("sub-").unwrap_or(s));
@@ -1194,6 +1247,11 @@ fn refine_follow_busy(j: RefineFollowJobs) -> bool {
 }
 
 pub(crate) const RUN_WAIT_REFINE_SAVING: &str = "Wait until the corrected lead has been saved.";
+pub(crate) const RUN_WAIT_NORM_PREPARING: &str =
+    "Wait until Refine normalization has opened the normalization.";
+pub(crate) const RUN_WAIT_NORM_SAVING: &str =
+    "Wait until the normalization corrections have been saved.";
+pub(crate) const RUN_WAIT_NORM_DIRTY: &str = "Save or discard the normalization corrections first.";
 
 #[derive(Debug, Clone, Copy, Default)]
 struct RunWaitState {
@@ -1202,6 +1260,9 @@ struct RunWaitState {
     refine_saving: bool,
     refine_preparing: bool,
     refine_dirty: bool,
+    norm_preparing: bool,
+    norm_saving: bool,
+    norm_dirty: bool,
     importing: bool,
 }
 
@@ -1216,6 +1277,12 @@ fn run_wait_for(s: RunWaitState) -> Option<&'static str> {
         Some(RUN_WAIT_REFINE_PREPARING)
     } else if s.refine_dirty {
         Some(RUN_WAIT_REFINE_DIRTY)
+    } else if s.norm_saving {
+        Some(RUN_WAIT_NORM_SAVING)
+    } else if s.norm_preparing {
+        Some(RUN_WAIT_NORM_PREPARING)
+    } else if s.norm_dirty {
+        Some(RUN_WAIT_NORM_DIRTY)
     } else if s.importing {
         Some(RUN_WAIT_IMPORT)
     } else {
@@ -1258,6 +1325,7 @@ fn pipeline_run_options(
     review_on: bool,
     both_postop: bool,
 ) -> dbsloc_pipeline::options::RunOptions {
+    let refine_normalization = req.stages.contains(&Stage::Refine);
     let postop_modality = if both_postop {
         crate::import_wizard::pipeline_postop_modality(req.postop_modality)
     } else {
@@ -1288,6 +1356,7 @@ fn pipeline_run_options(
         output_dir,
         leaddbs_atlases_dir: req.leaddbs_atlases_dir,
         vat_labels: req.vat_labels,
+        refine_normalization,
         ..dbsloc_pipeline::options::RunOptions::new(bids_dir, subject)
     }
 }
@@ -1366,6 +1435,8 @@ enum ScreenshotAction {
     RefinePopout,
     StimulationPopout,
     GroupPopout,
+    RefineNormalization,
+    RefineNormalizationGate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1397,6 +1468,8 @@ impl ScreenshotAction {
             "group" => Self::Group,
             "review-popout" => Self::ReviewPopout,
             "refine-popout" => Self::RefinePopout,
+            "refine-normalization" => Self::RefineNormalization,
+            "refine-normalization-gate" => Self::RefineNormalizationGate,
             "stimulation-popout" => Self::StimulationPopout,
             "group-popout" => Self::GroupPopout,
             "help" => Self::Help,
@@ -1906,6 +1979,19 @@ impl DbslocApp {
             prepare_owner: None,
             review_finishing: Arc::new(AtomicUsize::new(0)),
             refine_tab: RefineTab::default(),
+            norm_tab: NormRefineTab::default(),
+            norm_prepare: None,
+            norm_prepare_owner: None,
+            norm_prepare_follow: false,
+            norm_prepare_gate: false,
+            norm_prepare_epoch: 0,
+            norm_gate_rx: None,
+            screenshot_norm: matches!(
+                screenshot_action,
+                ScreenshotAction::RefineNormalization | ScreenshotAction::RefineNormalizationGate
+            ),
+            screenshot_norm_gate: screenshot_action == ScreenshotAction::RefineNormalizationGate,
+            screenshot_norm_since: None,
             stimulation_tab: crate::stimulation_panel::StimulationTab::default(),
             fibre_files: crate::connectivity::FibreFiles::default(),
             group_tab: crate::group_panel::GroupTab::default(),
@@ -2198,6 +2284,20 @@ impl DbslocApp {
             self.log_panel
                 .push("Refine localization closed: the run recomputes the lead");
         }
+        if stages.iter().any(|s| {
+            matches!(
+                s,
+                Stage::Preprocess | Stage::Precoreg | Stage::Coregister | Stage::Normalize
+            )
+        }) && self.norm_tab.has_session()
+        {
+            self.norm_tab.close_with_notice(
+                "Refine normalization was closed because the run computes the normalization \
+                 again. Open it again when the run has finished.",
+            );
+            self.log_panel
+                .push("Refine normalization closed: the run computes the normalization again");
+        }
     }
 
     /// Start the pipeline for `subj` (a `sub-<id>` folder name) on a worker thread.
@@ -2226,25 +2326,35 @@ impl DbslocApp {
 
         self.pipeline_cancel.store(false, Ordering::SeqCst);
         self.review_panel.end_run();
+        let (gate_tx, gate_rx) = mpsc::channel::<GateMsg>();
+        let gate_hook = crate::refine_norm::make_hook(gate_tx, ctx.clone());
+        self.norm_gate_rx = Some(gate_rx);
+        let review_on = kind != ReviewKind::Off;
         let review = match kind {
             ReviewKind::Hook => {
                 let (to_ui, from_pipeline) = mpsc::channel::<BridgeMsg>();
                 self.review_rx = Some(from_pipeline);
-                Some(ReviewSetup {
+                ReviewSetup {
                     hook: crate::review::make_hook(to_ui, ctx.clone()),
                     png: PngWriter::default(),
-                })
+                    refine: Some(gate_hook),
+                }
             }
             ReviewKind::Defer => {
                 self.review_rx = None;
-                Some(crate::review::defer_setup())
+                crate::review::defer_setup()
             }
             ReviewKind::Off => {
                 self.review_rx = None;
-                None
+                ReviewSetup {
+                    hook: Arc::new(|_request, _cancel| {
+                        dbsloc_pipeline::checkreg::ReviewOutcome::Decided
+                    }),
+                    png: PngWriter::default(),
+                    refine: Some(gate_hook),
+                }
             }
         };
-        let review_on = review.is_some();
         let defer = kind == ReviewKind::Defer;
         let plan_tx = match &plan {
             StagePlan::Fixed => {
@@ -2308,7 +2418,7 @@ impl DbslocApp {
                     template_text.as_deref(),
                 );
                 req.stages = stages_with_precoreg(
-                    &settings.selected_runnable_stages(&readiness),
+                    &settings.with_refine(&settings.selected_runnable_stages(&readiness)),
                     &readiness,
                 );
                 let _ = plan_tx.send(req.stages.clone());
@@ -2348,12 +2458,7 @@ impl DbslocApp {
                 review_on,
                 both_postop,
             );
-            let _ = match review {
-                Some(review) => {
-                    run_pipeline_channel_with_review(&opts, &tx_raw, Some(cancel.as_ref()), review)
-                }
-                None => run_pipeline_channel(&opts, &tx_raw, Some(cancel.as_ref())),
-            };
+            let _ = run_pipeline_channel_with_review(&opts, &tx_raw, Some(cancel.as_ref()), review);
         }));
     }
 
@@ -2710,7 +2815,10 @@ impl DbslocApp {
         if let Some(wait) = self.run_wait() {
             return Some(wait);
         }
-        if self.review_panel.session_stage().is_some() || self.refine_tab.has_session() {
+        if self.review_panel.session_stage().is_some()
+            || self.refine_tab.has_session()
+            || self.norm_tab.has_session()
+        {
             return Some(OUTPUT_LOCKED_SESSION);
         }
         if self.stimulation_tab.is_open() || self.stimulation_tab.is_preparing() {
@@ -2908,6 +3016,31 @@ impl DbslocApp {
         if self.screenshot_refine && self.frames == 2 {
             self.setup_refine_shot();
         }
+        if self.screenshot_norm && self.frames == 2 {
+            self.show_landing = false;
+            self.guided = false;
+            if self.screenshot_norm_gate {
+                if let Some(owner) = self.selected_owner() {
+                    let (reply, _answer) = mpsc::channel();
+                    self.norm_tab.begin_gate(owner.clone(), reply);
+                    self.begin_norm_prepare(ctx, false, Some(owner), true);
+                }
+            } else {
+                self.apply_stage_action(StagePanelAction::RefineNormalization, ctx);
+            }
+        }
+        if self.screenshot_norm
+            && self.screenshot_norm_since.is_none()
+            && self.norm_prepare.is_none()
+            && self.norm_tab.is_settled()
+        {
+            self.screenshot_norm_since = Some(self.frames);
+        }
+        if self.screenshot_norm_since == Some(self.frames.saturating_sub(59)) {
+            if let Some(text) = self.norm_tab.timing_text() {
+                eprintln!("dbs-localizer: refine-normalization: {text}");
+            }
+        }
         if self.screenshot_group && self.frames == 2 {
             self.show_landing = false;
             self.guided = false;
@@ -3021,6 +3154,11 @@ impl DbslocApp {
                         && self
                             .group_scene_since
                             .is_some_and(|f| self.frames >= f + 300))));
+        let norm_settled = !self.screenshot_norm
+            || self.frames >= STIMULATION_SETTLE_TIMEOUT_FRAMES
+            || self
+                .screenshot_norm_since
+                .is_some_and(|f| self.frames >= f + 60);
         let stimulation_settled = !self.screenshot_stimulation
             || self.frames >= STIMULATION_SETTLE_TIMEOUT_FRAMES
             || (!scene_shot_pending && self.stimulation_tab.is_settled());
@@ -3051,6 +3189,7 @@ impl DbslocApp {
         if self.frames >= 60
             && report_settled
             && run_settled
+            && norm_settled
             && review_settled
             && stimulation_settled
             && group_settled
@@ -3205,7 +3344,7 @@ impl DbslocApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             if quit_needs_confirm(
                 self.stage_panel.running,
-                self.refine_tab.is_dirty(),
+                self.unsaved_corrections(),
                 self.importing(),
                 self.quit_approved,
             ) {
@@ -3225,13 +3364,13 @@ impl DbslocApp {
                 self.import_quit_dialog(ctx);
             } else if std::mem::take(&mut self.quit_waits_for_import) {
                 self.quit_cancels_import = false;
-                if !self.refine_tab.is_dirty() {
+                if !self.unsaved_corrections() {
                     self.confirm_quit = false;
                     self.quit_approved = true;
                     self.persist_state_if_changed(true);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-            } else if self.refine_tab.is_dirty() {
+            } else if self.unsaved_corrections() {
                 self.refine_quit_dialog(ctx);
             } else {
                 self.confirm_quit = false;
@@ -3302,6 +3441,8 @@ impl DbslocApp {
         self.pipeline_cancel.store(true, Ordering::SeqCst);
         self.review_panel.end_run();
         self.review_rx = None;
+        self.norm_tab.answer_gate(GateOutcome::Cancelled);
+        self.norm_gate_rx = None;
         let Some(runner) = self._runner_thread.as_ref() else {
             return;
         };
@@ -3319,7 +3460,7 @@ impl DbslocApp {
             return;
         }
         self.quit_after_run = false;
-        if self.refine_tab.is_dirty() {
+        if self.unsaved_corrections() {
             self.confirm_quit = true;
             return;
         }
@@ -3413,19 +3554,17 @@ impl DbslocApp {
     fn refine_quit_dialog(&mut self, ctx: &egui::Context) {
         let mut quit = false;
         let mut stay = false;
-        egui::Window::new("Unsaved lead corrections")
+        let (title, text, back) =
+            unsaved_quit_text(self.refine_tab.is_dirty(), self.norm_tab.is_dirty());
+        egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label("Unsaved lead corrections will be lost. Quit anyway?");
+                ui.label(text);
                 ui.add_space(em(ui) * 0.4);
                 ui.horizontal(|ui| {
-                    if ui
-                        .button("Keep editing")
-                        .on_hover_text("Return to Refine localization and keep the corrections")
-                        .clicked()
-                    {
+                    if ui.button("Keep editing").on_hover_text(back).clicked() {
                         stay = true;
                     }
                     if ui
@@ -3447,8 +3586,15 @@ impl DbslocApp {
         }
     }
 
+    fn unsaved_corrections(&self) -> bool {
+        self.refine_tab.is_dirty() || self.norm_tab.is_dirty()
+    }
+
     fn run_wait(&self) -> Option<&'static str> {
         run_wait_for(RunWaitState {
+            norm_preparing: self.norm_prepare.is_some() && !self.norm_prepare_follow,
+            norm_saving: self.norm_tab.is_saving() || self.norm_tab.is_switching(),
+            norm_dirty: self.norm_tab.is_dirty(),
             review_preparing: self.review_prepare.is_some(),
             review_finishing: self.review_finishing.load(Ordering::SeqCst) > 0,
             refine_saving: self.refine_busy.load(Ordering::SeqCst) > 0,
@@ -3777,6 +3923,278 @@ impl DbslocApp {
         }
     }
 
+    fn norm_refusal(&self) -> Option<&'static str> {
+        if self.stage_panel.running {
+            Some("A run is in progress. Wait until it has finished or stop it first.")
+        } else if self.batch.is_some() {
+            Some(BATCH_ACTIVE)
+        } else if self.norm_prepare.is_some() {
+            Some(RUN_WAIT_NORM_PREPARING)
+        } else if self.norm_tab.is_saving() || self.norm_tab.is_switching() {
+            Some(RUN_WAIT_NORM_SAVING)
+        } else if self.norm_tab.is_dirty() {
+            Some("Save or discard the corrections in the open Refine normalization tab first.")
+        } else if self.importing() {
+            Some(RUN_WAIT_IMPORT)
+        } else {
+            None
+        }
+    }
+
+    fn norm_options(&self, owner: &RefineOwner) -> Option<dbsloc_pipeline::options::RunOptions> {
+        let req = self
+            .stage_panel
+            .build_request(&self.state, &[Stage::Normalize])?;
+        let template = self
+            .state
+            .normalization_template
+            .as_deref()
+            .map(PathBuf::from);
+        Some(pipeline_run_options(
+            req,
+            owner.bids_dir.clone(),
+            self.state.output_dir_for(&owner.bids_dir),
+            owner.subject.clone(),
+            template,
+            false,
+            has_both_postop(self.readiness.get()),
+        ))
+    }
+
+    fn selected_owner(&self) -> Option<RefineOwner> {
+        let subj = self.state.selected_subject.as_deref()?;
+        Some(RefineOwner {
+            bids_dir: PathBuf::from(&self.state.bids_dir),
+            subject: subj.strip_prefix("sub-").unwrap_or(subj).to_owned(),
+        })
+    }
+
+    fn begin_norm_prepare(
+        &mut self,
+        ctx: &egui::Context,
+        follow: bool,
+        owner: Option<RefineOwner>,
+        gate: bool,
+    ) {
+        let refuse = |app: &mut Self, reason: &str| {
+            if gate {
+                app.norm_tab
+                    .answer_gate(GateOutcome::Failed(reason.to_owned()));
+                app.push_error("Refine normalization", reason);
+            } else if follow {
+                let target = app.selection_target();
+                app.norm_tab.show_empty(target, Some(reason.to_owned()));
+            } else {
+                app.push_error("Refine normalization", reason);
+            }
+        };
+        if !gate {
+            if let Some(reason) = self.norm_refusal() {
+                refuse(self, reason);
+                return;
+            }
+        }
+        let Some(owner) = owner.or_else(|| self.selected_owner()) else {
+            refuse(self, "Select a subject first.");
+            return;
+        };
+        let Some(opts) = self.norm_options(&owner) else {
+            refuse(
+                self,
+                "The settings of the Normalize step could not be read for this subject.",
+            );
+            return;
+        };
+        if follow || gate {
+            self.norm_tab.show_opening(crate::follow::Target::new(
+                owner.bids_dir.clone(),
+                Some(&owner.subject),
+            ));
+        }
+        self.norm_prepare_follow = follow;
+        self.norm_prepare_gate = gate;
+        self.note_jobs();
+        self.norm_prepare_epoch = self.job_epoch;
+        self.norm_prepare_owner = Some(owner);
+        let (tx, rx) = mpsc::channel::<crate::refine_norm::Prepared>();
+        self.norm_prepare = Some(rx);
+        self.log_panel
+            .push("◔ Normalize: opening Refine normalization");
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(crate::refine_norm::prepare_job(opts));
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_norm_tab(&mut self, focus: bool) {
+        self.show_landing = false;
+        self.guided = false;
+        if focus || self.dock.find_tab(&TabKind::RefineNormalization).is_none() {
+            self.focus_tab(TabKind::RefineNormalization);
+        }
+    }
+
+    fn poll_norm_prepare(&mut self) {
+        let Some(rx) = &self.norm_prepare else {
+            return;
+        };
+        let msg = match rx.try_recv() {
+            Ok(msg) => msg,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("the preparation stopped unexpectedly".to_owned())
+            }
+        };
+        self.norm_prepare = None;
+        let follow = std::mem::take(&mut self.norm_prepare_follow);
+        let gate = std::mem::take(&mut self.norm_prepare_gate);
+        let Some(owner) = self.norm_prepare_owner.take() else {
+            return;
+        };
+        let target = crate::follow::Target::new(owner.bids_dir.clone(), Some(&owner.subject));
+        let gate_open = self.norm_tab.gate_owner() == Some(&owner);
+        let awaited = self.norm_tab.awaits(&owner);
+        let (panel, owner, opts) = match msg {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                let text = format!("The normalization could not be shown: {e}");
+                if gate_open {
+                    self.norm_tab.answer_gate(GateOutcome::Failed(format!(
+                        "the normalization could not be shown: {e}"
+                    )));
+                    self.norm_tab.show_empty(target, Some(text.clone()));
+                    self.push_error("Refine normalization", text);
+                } else if follow || gate {
+                    if awaited {
+                        self.norm_tab.show_empty(target, Some(text));
+                    }
+                } else {
+                    self.push_error("Refine normalization", text);
+                }
+                return;
+            }
+        };
+        if gate {
+            if gate_open {
+                let subject = owner.subject.clone();
+                self.norm_tab.begin(panel, owner, opts);
+                self.log_panel.push(format!(
+                    "◔ Refine normalization: the run waits for sub-{subject}"
+                ));
+                self.open_norm_tab(true);
+            } else if awaited {
+                self.norm_tab
+                    .show_empty(target, Some(crate::refine_norm::GATE_GONE.to_owned()));
+            }
+            return;
+        }
+        let current = refine_owner_matches(
+            &owner,
+            &self.state.bids_dir,
+            self.state.selected_subject.as_deref(),
+        );
+        let action = prepared_refine_action(PreparedRefineState {
+            follow,
+            current,
+            awaited,
+            running: self.stage_panel.running,
+            importing: self.importing(),
+            job_since_start: self.job_epoch != self.norm_prepare_epoch,
+        });
+        match action {
+            PreparedRefineAction::Drop => {
+                self.log_panel
+                    .push("dbsloc: refine normalization: subject changed while preparing, discarded");
+            }
+            PreparedRefineAction::DropAndRetry => {
+                self.log_panel
+                    .push("dbsloc: refine normalization: subject changed while preparing, discarded");
+                if awaited {
+                    self.norm_tab.show_retry(target, None);
+                }
+            }
+            PreparedRefineAction::RefuseRun => self.push_error(
+                "Refine normalization",
+                "A run started while the normalization was opening, so Refine normalization was not opened. Open it again when the run has finished.",
+            ),
+            PreparedRefineAction::RetryAfterJob => self.norm_tab.show_retry(
+                target,
+                Some(
+                    "A run or an image import started while the normalization was opening. It opens when that has finished."
+                        .to_owned(),
+                ),
+            ),
+            PreparedRefineAction::OpenQuietly => {
+                let subject = owner.subject.clone();
+                self.norm_tab.begin(panel, owner, opts);
+                self.log_panel.push(format!(
+                    "◔ Normalize: Refine normalization shows sub-{subject}"
+                ));
+            }
+            PreparedRefineAction::Open => {
+                self.norm_tab.begin(panel, owner, opts);
+                self.log_panel
+                    .push("◔ Normalize: Refine normalization ready");
+                self.open_norm_tab(true);
+            }
+        }
+    }
+
+    fn poll_norm_gate(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.norm_gate_rx else {
+            return;
+        };
+        let mut pending = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            pending.push(msg);
+        }
+        for msg in pending {
+            let owner = crate::refine_norm::owner_of(&msg.request);
+            self.norm_tab.begin_gate(owner.clone(), msg.reply);
+            self.progress.on_review_requested(Stage::Refine);
+            if self.norm_tab.shows(&owner) {
+                self.log_panel.push(format!(
+                    "◔ Refine normalization: the run waits for sub-{}",
+                    owner.subject
+                ));
+                self.open_norm_tab(true);
+            } else {
+                self.begin_norm_prepare(ctx, false, Some(owner), true);
+            }
+        }
+    }
+
+    fn apply_norm_output(&mut self, out: NormRefineOutput) {
+        for e in out.errors {
+            self.push_error("Refine normalization", e);
+        }
+        if out.focus {
+            self.focus_tab(TabKind::RefineNormalization);
+        }
+        if let Some((owner, applied)) = out.applied {
+            self.log_panel
+                .push(crate::refine_norm::applied_line(&owner, applied));
+            self.readiness.invalidate();
+        }
+        if let Some(answer) = out.answered {
+            self.progress.on_review_answered(Stage::Refine);
+            self.log_panel.push(if out.stop_run {
+                "◔ Refine normalization: the run stops".to_owned()
+            } else {
+                format!("◔ Refine normalization: {answer}, the run goes on")
+            });
+        }
+        if out.stop_run && self.stage_panel.running {
+            self.pipeline_cancel.store(true, Ordering::SeqCst);
+            self.stage_panel.stopping = true;
+        }
+        if out.closed {
+            self.log_panel
+                .push("Refine normalization closed without changes");
+        }
+    }
+
     fn start_refine_save(
         &mut self,
         edits: Vec<dbsloc_viz::refine_app::SideEdit>,
@@ -4090,11 +4508,15 @@ impl DbslocApp {
         if self.dock.find_tab(&TabKind::Refine).is_none() {
             self.refine_tab.forget_target();
         }
+        if self.dock.find_tab(&TabKind::RefineNormalization).is_none() {
+            self.norm_tab.forget_target();
+        }
         let generation = self.readiness.generation();
         if self.follow_readiness_seen != generation {
             self.follow_readiness_seen = generation;
             self.stimulation_tab.mark_stale();
             self.refine_tab.mark_stale();
+            self.norm_tab.mark_stale();
         }
         let selected = self.selection_target();
         let run_active = self.stage_panel.running || self.batch.is_some();
@@ -4110,8 +4532,14 @@ impl DbslocApp {
         if stim == Follow::Soon {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        if self.screenshot_refine {
+        if self.screenshot_refine || self.screenshot_norm {
             return;
+        }
+        let norm_busy = run_active || self.norm_prepare.is_some() || self.importing();
+        match self.norm_tab.follow_selection(&selected, norm_busy, ready) {
+            Follow::Load => self.begin_norm_prepare(ctx, true, None, false),
+            Follow::Soon => ctx.request_repaint_after(Duration::from_millis(250)),
+            _ => {}
         }
         let refine_busy = refine_follow_busy(RefineFollowJobs {
             run_active,
@@ -4423,6 +4851,13 @@ impl DbslocApp {
                 )),
             }
         }
+        if let Some(owner) = out.refine {
+            let owner = RefineOwner {
+                bids_dir: owner.bids_dir,
+                subject: owner.subject,
+            };
+            self.begin_norm_prepare(ctx, false, Some(owner), false);
+        }
         if let Some((stage, approved)) = out.answered {
             self.progress.on_review_answered(stage);
             self.log_panel.push(format!(
@@ -4635,6 +5070,9 @@ impl DbslocApp {
             ) || self.refine_tab.has_session(),
             refine_saving: self.refine_busy.load(Ordering::SeqCst) > 0
                 || self.refine_save.is_some(),
+            norm_open: (self.norm_prepare.is_some() && !self.norm_prepare_follow)
+                || self.norm_tab.has_session(),
+            norm_saving: self.norm_tab.is_saving() || self.norm_tab.is_switching(),
             group_calculating: self.group_tab.is_calculating(),
         })
     }
@@ -4899,6 +5337,9 @@ impl DbslocApp {
             }
             StagePanelAction::ReviewStage(stage) => self.start_review_prepare(stage, ctx),
             StagePanelAction::RefineLocalization => self.start_refine_prepare(ctx),
+            StagePanelAction::RefineNormalization => {
+                self.begin_norm_prepare(ctx, false, None, false)
+            }
             StagePanelAction::OpenStimulation => self.start_stimulation(ctx),
             StagePanelAction::RerunStep(stage) => {
                 if self.stage_panel.running {
@@ -5572,6 +6013,12 @@ impl DbslocApp {
                     )];
                     refine_rows.extend_from_slice(dbsloc_viz::refine_app::shortcut_rows());
                     shortcut_group(ui, "Refine localization", &refine_rows);
+                    let mut norm_rows: Vec<(&str, &str)> = vec![(
+                        "F11",
+                        "Open Refine normalization in a separate window; there, F11 toggles full screen and Esc leaves it",
+                    )];
+                    norm_rows.extend_from_slice(dbsloc_viz::warp_refine_app::shortcut_rows());
+                    shortcut_group(ui, "Refine normalization", &norm_rows);
                     shortcut_group(
                         ui,
                         "Image preview",
@@ -5595,6 +6042,7 @@ struct TabBusy {
     refine: bool,
     stimulation: bool,
     group: bool,
+    norm: bool,
 }
 
 fn tab_closeable(tab: TabKind, busy: TabBusy) -> bool {
@@ -5604,6 +6052,7 @@ fn tab_closeable(tab: TabKind, busy: TabBusy) -> bool {
         TabKind::Refine => !busy.refine,
         TabKind::Stimulation => !busy.stimulation,
         TabKind::Group => !busy.group,
+        TabKind::RefineNormalization => !busy.norm,
     }
 }
 
@@ -5616,6 +6065,9 @@ struct AppTabs<'a> {
     scene_panel: &'a mut ScenePanel,
     review_panel: &'a mut ReviewPanel,
     refine_tab: &'a mut RefineTab,
+    norm_tab: &'a mut NormRefineTab,
+    norm_preparing: bool,
+    norm_output: NormRefineOutput,
     stimulation_tab: &'a mut crate::stimulation_panel::StimulationTab,
     stim_env: crate::stimulation_panel::StimEnv,
     stimulation_output: crate::stimulation_panel::StimOutput,
@@ -5665,6 +6117,10 @@ impl TabViewer for AppTabs<'_> {
                     || self.refine_preparing,
                 stimulation: self.stimulation_tab.is_open() || self.stimulation_tab.is_preparing(),
                 group: self.group_tab.is_busy(),
+                norm: self.norm_tab.has_session()
+                    || self.norm_tab.is_saving()
+                    || self.norm_tab.gate_owner().is_some()
+                    || self.norm_preparing,
             },
         )
     }
@@ -5714,6 +6170,10 @@ impl TabViewer for AppTabs<'_> {
             TabKind::Group => {
                 let out = self.group_tab.show(ui, &self.ctx, &self.group_env);
                 self.group_output.merge(out);
+            }
+            TabKind::RefineNormalization => {
+                let out = self.norm_tab.show(ui, &self.ctx);
+                self.norm_output.merge(out);
             }
         }
     }
@@ -5873,6 +6333,8 @@ impl eframe::App for DbslocApp {
                     self.stimulation_tab.run_ended();
                     self.review_panel.end_run();
                     self.review_rx = None;
+                    self.norm_gate_rx = None;
+                    self.norm_tab.drop_gate();
                     self.open_viewer_after_reconstruct = false;
                     self.open_viewer_after_visualize = false;
                     self.finish_batch_subject(false);
@@ -5888,6 +6350,8 @@ impl eframe::App for DbslocApp {
             self.stimulation_tab.run_ended();
             self.review_panel.end_run();
             self.review_rx = None;
+            self.norm_gate_rx = None;
+            self.norm_tab.drop_gate();
             self.open_viewer_after_reconstruct = false;
             self.open_viewer_after_visualize = false;
             crate::app_log::error("the pipeline stopped without reporting the end of the run");
@@ -5903,9 +6367,11 @@ impl eframe::App for DbslocApp {
         }
         self.quit_once_the_run_has_stopped(&ctx);
         self.poll_review_requests();
+        self.poll_norm_gate(&ctx);
         self.poll_review_prepare();
         self.note_jobs();
         self.poll_refine_prepare();
+        self.poll_norm_prepare();
         self.poll_refine_save(&ctx);
         self.follow_selection(&ctx);
         self.stage_panel.run_wait = self.run_wait();
@@ -5916,6 +6382,23 @@ impl eframe::App for DbslocApp {
         } else {
             RefineActivity::Idle
         };
+        self.stage_panel.norm_refine_activity = if self.norm_prepare.is_some() {
+            RefineActivity::Preparing
+        } else if self.norm_tab.is_switching() {
+            RefineActivity::Converting
+        } else if self.norm_tab.is_saving() {
+            RefineActivity::Saving
+        } else {
+            RefineActivity::Idle
+        };
+        self.review_panel.set_refine_block(self.norm_refusal());
+        let norm_lock = (self.stage_panel.running
+            && self
+                .norm_tab
+                .gate_owner()
+                .is_none_or(|g| !self.norm_tab.shows(g)))
+        .then(|| crate::refine_norm::RUN_LOCKED.to_owned());
+        self.norm_tab.set_locked(norm_lock);
         if reload_scene {
             self.focus_tab(TabKind::Scene);
             if let Err(e) = self
@@ -6024,6 +6507,9 @@ impl eframe::App for DbslocApp {
                     scene_panel: &mut self.scene_panel,
                     review_panel: &mut self.review_panel,
                     refine_tab: &mut self.refine_tab,
+                    norm_tab: &mut self.norm_tab,
+                    norm_preparing: self.norm_prepare.is_some(),
+                    norm_output: NormRefineOutput::default(),
                     stimulation_tab: &mut self.stimulation_tab,
                     stim_env,
                     stimulation_output: crate::stimulation_panel::StimOutput::default(),
@@ -6053,6 +6539,7 @@ impl eframe::App for DbslocApp {
                     std::mem::replace(&mut tabs.scene_action, ScenePanelAction::None);
                 let review_output = std::mem::take(&mut tabs.review_output);
                 let refine_output = std::mem::take(&mut tabs.refine_output);
+                let norm_output = std::mem::take(&mut tabs.norm_output);
                 let stimulation_output = std::mem::take(&mut tabs.stimulation_output);
                 let group_output = std::mem::take(&mut tabs.group_output);
                 drop(tabs);
@@ -6061,6 +6548,7 @@ impl eframe::App for DbslocApp {
 
                 self.apply_review_output(review_output, &ctx);
                 self.apply_refine_output(refine_output, &ctx);
+                self.apply_norm_output(norm_output);
                 self.apply_stage_action(stage_action, &ctx);
                 match scene_action {
                     ScenePanelAction::BrowseManifest => self.open_manifest_picker(&ctx),
@@ -6075,6 +6563,8 @@ impl eframe::App for DbslocApp {
         self.apply_review_output(popout_output, &ctx);
         let refine_popout = self.refine_tab.show_popout(&ctx);
         self.apply_refine_output(refine_popout, &ctx);
+        let norm_popout = self.norm_tab.show_popout(&ctx);
+        self.apply_norm_output(norm_popout);
         let stim_env = self.stim_env();
         let stim_popout = self.stimulation_tab.show_popout(&ctx, stim_env);
         self.apply_stimulation_output(stim_popout, &ctx);
@@ -6943,6 +7433,7 @@ mod tests {
             TabKind::Refine,
             TabKind::Stimulation,
             TabKind::Group,
+            TabKind::RefineNormalization,
         ] {
             assert!(tab_closeable(tab, idle));
         }
@@ -6951,7 +7442,9 @@ mod tests {
             refine: true,
             stimulation: true,
             group: true,
+            norm: true,
         };
+        assert!(!tab_closeable(TabKind::RefineNormalization, busy));
         assert!(!tab_closeable(TabKind::Review, busy));
         assert!(!tab_closeable(TabKind::Refine, busy));
         assert!(!tab_closeable(TabKind::Stimulation, busy));
@@ -7136,6 +7629,21 @@ mod tests {
             ),
             (
                 ImportBlockState {
+                    norm_open: true,
+                    ..none
+                },
+                IMPORT_LOCKED_NORM,
+            ),
+            (
+                ImportBlockState {
+                    norm_saving: true,
+                    norm_open: true,
+                    ..none
+                },
+                IMPORT_LOCKED_NORM_SAVING,
+            ),
+            (
+                ImportBlockState {
                     group_calculating: true,
                     ..none
                 },
@@ -7189,6 +7697,45 @@ mod tests {
             }),
             Some(RUN_WAIT_REFINE_DIRTY)
         );
+        for (state, reason) in [
+            (
+                RunWaitState {
+                    norm_dirty: true,
+                    importing: true,
+                    ..RunWaitState::default()
+                },
+                RUN_WAIT_NORM_DIRTY,
+            ),
+            (
+                RunWaitState {
+                    norm_preparing: true,
+                    norm_dirty: true,
+                    ..RunWaitState::default()
+                },
+                RUN_WAIT_NORM_PREPARING,
+            ),
+            (
+                RunWaitState {
+                    norm_saving: true,
+                    norm_preparing: true,
+                    ..RunWaitState::default()
+                },
+                RUN_WAIT_NORM_SAVING,
+            ),
+        ] {
+            assert_eq!(run_wait_for(state), Some(reason));
+        }
+        assert_eq!(
+            unsaved_quit_text(false, true).1,
+            "Unsaved normalization corrections will be lost. Quit anyway?"
+        );
+        assert_eq!(
+            unsaved_quit_text(true, false).1,
+            "Unsaved lead corrections will be lost. Quit anyway?"
+        );
+        assert!(unsaved_quit_text(true, true)
+            .1
+            .contains("lead corrections and normalization"));
 
         let ctx = egui::Context::default();
         let mut w = ImportWizard::new("");
@@ -7407,6 +7954,14 @@ mod tests {
     #[test]
     fn the_refine_screenshot_action_is_parsed_and_is_not_a_review_shot() {
         assert_eq!(ScreenshotAction::parse("refine"), ScreenshotAction::Refine);
+        assert_eq!(
+            ScreenshotAction::parse("refine-normalization"),
+            ScreenshotAction::RefineNormalization
+        );
+        assert_eq!(
+            ScreenshotAction::parse("refine-normalization-gate"),
+            ScreenshotAction::RefineNormalizationGate
+        );
         assert_eq!(
             ScreenshotAction::parse(" refine "),
             ScreenshotAction::Refine

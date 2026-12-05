@@ -1231,6 +1231,7 @@ mod driver_tests {
         let setup = ReviewSetup {
             hook,
             png: PngWriter::Viz,
+            refine: None,
         };
         let runner = move |o: &RunOptions,
                            stage: Stage,

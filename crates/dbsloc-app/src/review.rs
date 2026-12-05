@@ -72,8 +72,15 @@ pub fn defer_setup() -> dbsloc_pipeline::ReviewSetup {
     dbsloc_pipeline::ReviewSetup {
         hook: Arc::new(|_request, _cancel| ReviewOutcome::Decided),
         png: PngWriter::default(),
+        refine: Some(Arc::new(|_request, _cancel| {
+            dbsloc_pipeline::norm_refine::GateOutcome::Deferred
+        })),
     }
 }
+
+pub const REVIEW_REFINE_LABEL: &str = "Refine…";
+pub const REVIEW_REFINE_HOVER: &str = "Open Refine normalization for this subject to correct the normalization by hand. The review stays open; after a save, review the normalization again";
+pub const REVIEW_REFINE_DURING_RUN: &str = "Available when the run has finished. Tick Refine by hand after Normalize to correct the normalization during a run";
 
 pub fn review_header(stage: Stage, subj_id: &str) -> String {
     let title = STAGE_META
@@ -141,6 +148,7 @@ pub struct ReviewOutput {
     pub reviewed: Option<(Stage, bool)>,
     pub reviewed_owner: Option<ReviewOwner>,
     pub decided: bool,
+    pub refine: Option<ReviewOwner>,
 }
 
 impl ReviewOutput {
@@ -154,6 +162,9 @@ impl ReviewOutput {
             self.reviewed_owner = other.reviewed_owner;
         }
         self.decided |= other.decided;
+        if other.refine.is_some() {
+            self.refine = other.refine;
+        }
     }
 }
 
@@ -286,9 +297,14 @@ pub struct ReviewPanel {
     last_result: Option<String>,
     notice_error: Option<String>,
     popped_out: bool,
+    refine_block: Option<&'static str>,
 }
 
 impl ReviewPanel {
+    pub fn set_refine_block(&mut self, why: Option<&'static str>) {
+        self.refine_block = why;
+    }
+
     pub fn begin(&mut self, msg: BridgeMsg, owner: ReviewOwner) -> Result<(), String> {
         let BridgeMsg { request, verdict } = msg;
         let inner = match CheckregReviewPanel::from_manifest_path(&request.manifest) {
@@ -496,6 +512,8 @@ impl ReviewPanel {
     ) {
         let pal = palette(ui);
         let mut pop = false;
+        let mut refine = false;
+        let refine_block = self.refine_block;
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -522,6 +540,22 @@ impl ReviewPanel {
                 )
                 .selectable(false),
             );
+            if session.request.stage == Stage::Normalize
+                && ui
+                    .add_enabled(
+                        session.after_run && refine_block.is_none(),
+                        egui::Button::new(REVIEW_REFINE_LABEL),
+                    )
+                    .on_hover_text(REVIEW_REFINE_HOVER)
+                    .on_disabled_hover_text(
+                        refine_block
+                            .filter(|_| session.after_run)
+                            .unwrap_or(REVIEW_REFINE_DURING_RUN),
+                    )
+                    .clicked()
+            {
+                refine = true;
+            }
             if let Some(bar) = bar.as_deref_mut() {
                 bar.show(ui);
             }
@@ -540,6 +574,9 @@ impl ReviewPanel {
             callout(ui, pal.err, "Decision not recorded", |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(err).monospace().small()).wrap());
             });
+        }
+        if refine {
+            out.refine = Some(session.owner.clone());
         }
         let decisions = session.inner.show(ui);
         for decision in decisions {
@@ -1092,6 +1129,7 @@ mod tests {
             reviewed: None,
             reviewed_owner: None,
             decided: false,
+            refine: None,
         };
         a.merge(ReviewOutput {
             errors: vec!["two".to_owned()],
@@ -1099,7 +1137,9 @@ mod tests {
             reviewed: Some((Stage::Normalize, false)),
             reviewed_owner: None,
             decided: true,
+            refine: Some(owner()),
         });
+        assert_eq!(a.refine, Some(owner()));
         assert!(a.decided);
         assert_eq!(a.errors, vec!["one".to_owned(), "two".to_owned()]);
         assert_eq!(a.answered, Some((Stage::Coregister, true)));

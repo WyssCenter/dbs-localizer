@@ -28,7 +28,7 @@ It is intended for **research** on DBS imaging: clinical neuroscientists, neuros
 - **Prepare and align** the scans: bias-field correction, alignment of the post-operative scan to the pre-operative MRI, and non-linear registration to the MNI152NLin2009bAsym template (T1w and T2w together when both exist).
 - **Check registrations** on overlay slides inside the application, and approve or reject them.
 - **Reconstruct electrodes** from post-operative CT (TRAC/CORE or PaCER) or MRI, for 73 electrode models, and detect the orientation of directional leads (Boston Scientific and Abbott; experimental).
-- **Correct by hand** any lead that was traced wrongly, in the *Refine localization* view.
+- **Correct by hand** any lead that was traced wrongly, in the *Refine localization* view, and the normalization where it misses the deep brain structures, in the *Refine normalization* view (as Lead-DBS's *WarpDrive*).
 - **Model stimulation**: electric field and volume of activated tissue from stimulation settings, entered by hand or read from Medtronic Percept session reports (PDF).
 - **View in 3D**: leads, contacts and atlas structures (DISTAL Minimal and AHEAD atlases included).
 - **Analyse groups**: overlap with atlas structures, sweet-spot maps, fibre filtering, network mapping and correlations with clinical scores, using normative connectomes that it can download for you.
@@ -159,7 +159,7 @@ dbsloc reco show my-study 01                            # print the reconstructe
 ### Keyboard shortcuts
 
 <!-- docs:shortcuts -->
-Press `F1` in the application for the complete list, including the shortcuts of the registration review and the *Refine localization* view.
+Press `F1` in the application for the complete list, including the shortcuts of the registration review and the *Refine localization* and *Refine normalization* views.
 
 | Keys | Action |
 | --- | --- |

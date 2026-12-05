@@ -2130,6 +2130,7 @@ fn changes(corrections: Vec<Correction>, stiffness: f64) -> RecordChanges {
         stiffness,
         field_spacing_mm: 2.0,
         corrections,
+        converted_from: None,
     }
 }
 
@@ -2399,4 +2400,165 @@ fn save_and_approve_of_an_unchanged_applied_record_only_approves() {
     assert_eq!(out.report.action, "approved");
     assert!(!derivatives::refinement_record(&empty.sub).exists());
     assert!(!derivatives::norm_forward_automatic(&empty.sub, SPACE).exists());
+}
+
+fn gate_answer(
+    asked: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    outcome: GateOutcome,
+) -> impl Fn(&GateRequest, Option<&std::sync::atomic::AtomicBool>) -> GateOutcome + 'static {
+    let asked = std::sync::Arc::clone(asked);
+    move |req, _| {
+        asked.lock().unwrap().push(req.subj_id.clone());
+        outcome.clone()
+    }
+}
+
+#[test]
+fn the_stage_pauses_through_the_hook_and_maps_its_answer() {
+    let c = case("gate");
+    let mut opts = c.opts.clone();
+    assert_eq!(run_stage(&c.sub, &opts, None, None).unwrap(), off_outcome());
+    opts.refine_normalization = true;
+    assert_eq!(
+        run_stage(&c.sub, &opts, None, None).unwrap(),
+        stage_outcome(&opts)
+    );
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let answer = |outcome: GateOutcome| gate_answer(&asked, outcome);
+    let saved = answer(GateOutcome::Saved {
+        corrections: 2,
+        frame: Frame::Native,
+    });
+    assert_eq!(
+        run_stage(&c.sub, &opts, Some(&saved), None).unwrap(),
+        StageOutcome::done("ok:refine:2:native")
+    );
+    let same = answer(GateOutcome::NoChange);
+    let StageOutcome::Skipped { result, .. } = run_stage(&c.sub, &opts, Some(&same), None).unwrap()
+    else {
+        panic!("not skipped");
+    };
+    assert_eq!(result, NO_CHANGE_RESULT);
+    let later = answer(GateOutcome::Deferred);
+    let StageOutcome::Skipped { result, .. } =
+        run_stage(&c.sub, &opts, Some(&later), None).unwrap()
+    else {
+        panic!("not skipped");
+    };
+    assert_eq!(result, DEFERRED_RESULT);
+    let stop = answer(GateOutcome::Cancelled);
+    assert!(matches!(
+        run_stage(&c.sub, &opts, Some(&stop), None),
+        Err(PipelineError::Cancelled)
+    ));
+    let broken = answer(GateOutcome::Failed("no image".into()));
+    assert!(run_stage(&c.sub, &opts, Some(&broken), None)
+        .unwrap_err()
+        .to_string()
+        .contains("refine: no image"));
+    assert_eq!(asked.lock().unwrap().len(), 5);
+    std::fs::remove_file(derivatives::norm_forward(&c.sub, SPACE)).unwrap();
+    let sub = resolve_subject_with(&c.root, "1", false).unwrap();
+    assert!(run_stage(&sub, &opts, Some(&saved), None).is_err());
+    assert_eq!(asked.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn the_view_request_names_the_automatic_pair_and_the_images() {
+    let c = case("view_request");
+    let req = view_request(&c.sub, &c.opts).unwrap();
+    assert_eq!(req.space, SPACE);
+    assert_eq!(req.frame, Frame::Template);
+    assert!(req.record.is_none());
+    assert_eq!(req.forward_xfm, derivatives::norm_forward(&c.sub, SPACE));
+    assert_eq!(req.subject_images[0].key, "T1w");
+    assert_eq!(req.subject_images[0].label, "T1w (pre-op)");
+    assert_eq!(req.template_images[0].label, "Template T1w");
+    assert_eq!(req.dataset_root, c.root);
+    let pairs = vec![corr(
+        "point_1",
+        "point",
+        15.0,
+        &sources()[..1],
+        &targets()[..1],
+    )];
+    save_changes(&c.sub, &c.opts, &changes(pairs, 0.1), false, &mut |_| {}).unwrap();
+    let req = view_request(&c.sub, &c.opts).unwrap();
+    assert_eq!(
+        req.forward_xfm,
+        derivatives::norm_forward_automatic(&c.sub, SPACE)
+    );
+    assert_eq!(
+        req.inverse_xfm,
+        derivatives::norm_inverse_automatic(&c.sub, SPACE)
+    );
+    assert_eq!(req.record.unwrap().corrections.len(), 1);
+    let value = serde_json::to_value(view_request(&c.sub, &c.opts).unwrap()).unwrap();
+    for key in [
+        "subj_id",
+        "space",
+        "frame",
+        "forward_xfm",
+        "inverse_xfm",
+        "template_nii",
+        "record",
+        "subject_images",
+        "template_images",
+        "atlas_sets",
+        "dataset_root",
+    ] {
+        assert!(value.get(key).is_some(), "{key}");
+    }
+}
+
+#[test]
+fn a_frame_switch_from_the_view_saves_in_the_new_frame() {
+    let c = case("view_switch");
+    let pairs = vec![corr(
+        "point_1",
+        "point",
+        15.0,
+        &sources()[..1],
+        &targets()[..1],
+    )];
+    save_changes(
+        &c.sub,
+        &c.opts,
+        &changes(pairs.clone(), 0.1),
+        false,
+        &mut |_| {},
+    )
+    .unwrap();
+    let mut native = changes(pairs.clone(), 0.1);
+    native.frame = Frame::Native;
+    assert!(save_changes(&c.sub, &c.opts, &native, false, &mut |_| {})
+        .unwrap_err()
+        .to_string()
+        .contains("switch the frame first"));
+    let switched = convert_changes(&c.sub, &c.opts, &changes(pairs, 0.1), Frame::Native).unwrap();
+    assert_eq!(switched.frame, Frame::Native);
+    assert_eq!(switched.converted_from, Some(Frame::Template));
+    assert_ne!(switched.corrections[0].source, sources()[0..1].to_vec());
+    save_changes(&c.sub, &c.opts, &switched, false, &mut |_| {}).unwrap();
+    let rec = read_record(&derivatives::refinement_record(&c.sub))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.frame, Frame::Native);
+    assert_eq!(rec.state, Some(RefineState::Applied));
+    let back = convert_changes(
+        &c.sub,
+        &c.opts,
+        &RecordChanges {
+            frame: rec.frame,
+            stiffness: rec.stiffness,
+            field_spacing_mm: rec.field_spacing_mm,
+            corrections: rec.corrections.clone(),
+            converted_from: None,
+        },
+        Frame::Template,
+    )
+    .unwrap();
+    for (a, b) in back.corrections[0].source.iter().zip(&sources()[..1]) {
+        assert!((0..3).all(|k| (a[k] - b[k]).abs() < 1e-4), "{a:?} {b:?}");
+    }
 }

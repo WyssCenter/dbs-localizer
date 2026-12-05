@@ -95,6 +95,7 @@ pub enum PngWriter {
 pub struct ReviewSetup {
     pub hook: Arc<ReviewHook>,
     pub png: PngWriter,
+    pub refine: Option<Arc<crate::norm_refine::RefineHook>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1712,6 +1713,7 @@ mod tests {
         let setup = ReviewSetup {
             hook,
             png: tiny_png(),
+            refine: None,
         };
         run_coreg_checkreg(&sub, &opts, Some(&setup), None, None).unwrap();
         assert_eq!(

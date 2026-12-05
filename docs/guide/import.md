@@ -30,7 +30,7 @@ folder you add becomes its own subject.
 
 You cannot import while something else may write into a subject: a run or a run of several
 subjects, an open *Registration review* (or the clean-up that runs for a moment after it), an open
-*Refine localization* (or a correction being saved), or *Compute VTAs* in the group analysis. The
+*Refine localization* or *Refine normalization* (or a correction being saved), or *Compute VTAs* in the group analysis. The
 import buttons are then greyed out; hover over them to see why. If one of these starts while the
 import window is open, *Import* is greyed out and your choices are kept; import when it has
 finished. The other way round, while an import is writing files into the dataset, runs,

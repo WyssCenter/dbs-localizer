@@ -18,7 +18,7 @@ Every interactive control must have at least a tooltip. Frequently used actions 
 | Toggle sagittal slice | `3` |
 | Save scene screenshot | `Ctrl+S` |
 | Next/prev atlas structure | `↑` / `↓` |
-| Pop out the focused 3D Viewer or Registration review tab | `F11` |
+| Pop out the focused 3D Viewer, Registration review, Refine localization or Refine normalization tab | `F11` |
 | Focus the Registration review tab | `Ctrl+5` |
 | Open the *Import images* wizard (`specs/01` §8.4) | `Ctrl+I` |
 | Focus the *Refine localization* tab | `Ctrl+6` |
@@ -62,7 +62,7 @@ Refine localization (`dbsloc_viz::refine_app::shortcut_rows()`, `specs/08` §11.
 | Single pane axial / coronal / sagittal, the three voxel-aligned planes | `1` / `2` / `3`, `0` |
 | Reset zoom and pan | `R` |
 
-Refine normalization (`dbsloc_viz::warp_refine_app::shortcut_rows()`, `specs/19` §9.2, `specs/08` §11.1.10; viewer core of package 7, tools, table and undo of package 8; only while the view is shown and no text field has focus; the hold keys only while the pointer is over a pane; the panel keeps no state between sessions yet, the host's choice in package 11, `specs/19` §17):
+Refine normalization (`dbsloc_viz::warp_refine_app::shortcut_rows()`, `specs/19` §9.2, `specs/08` §11.1.10; viewer core of package 7, tools, table and undo of package 8, tab of package 11; only while the view is shown and no text field has focus; the hold keys only while the pointer is over a pane; the tab keeps no state between sessions, `specs/19` §17; the help window lists these rows with `F11`):
 
 | Action | Shortcut |
 |--------|----------|
