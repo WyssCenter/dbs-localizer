@@ -555,7 +555,7 @@ fn mods_are(m: &egui::Modifiers, alt: bool, shift: bool, ctrl: bool) -> bool {
     m.alt == alt && m.shift == shift && (m.ctrl || m.command) == ctrl
 }
 
-fn take_key(
+pub(crate) fn take_key(
     input: &mut egui::InputState,
     key: egui::Key,
     alt: bool,

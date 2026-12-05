@@ -103,6 +103,8 @@ pub mod warp_refine_cli;
 pub mod warp_refine_fixture;
 #[cfg(feature = "warp-refine-embed")]
 mod warp_refine_render;
+#[cfg(feature = "warp-refine-embed")]
+pub mod warp_refine_tools;
 /// Precomputed AHEAD atlas meshes for the web viewer (`docs/SERVER_CLIENT_PLAN.md` §6.3, D7).
 #[cfg(feature = "web")]
 pub mod web_atlas;

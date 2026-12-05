@@ -36,6 +36,7 @@ mod leaddbs_import;
 mod methods_window;
 mod panels;
 mod refine;
+mod refine_view_host;
 mod report_import;
 mod review;
 mod stimulation_panel;
@@ -70,7 +71,10 @@ fn main() {
         let code = match mode {
             ViewerMode::Scene => dbsloc_viz::scene_cli::run_from_args(rest),
             ViewerMode::Checkreg => dbsloc_viz::checkreg_cli::run_from_args(rest),
-            ViewerMode::RefineNormalization => dbsloc_viz::warp_refine_cli::run_from_args(rest),
+            ViewerMode::RefineNormalization => dbsloc_viz::warp_refine_cli::run_from_args_with(
+                rest,
+                Some(Box::new(refine_view_host::host_for)),
+            ),
         };
         std::process::exit(code);
     }
