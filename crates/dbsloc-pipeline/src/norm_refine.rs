@@ -215,11 +215,6 @@ pub(crate) fn record_bytes(record: &Record) -> PipelineResult<Vec<u8>> {
 }
 
 pub fn landmarks(record: &Record) -> PipelineResult<Vec<Landmark>> {
-    if record.frame == Frame::Native {
-        return Err(fail(
-            "refine: E_REFINE_record: the native frame (specs/19 §4.6) is not supported yet; save the refinement in template space",
-        ));
-    }
     if !(0.0..=STIFFNESS_MAX).contains(&record.stiffness) {
         return Err(fail(format!(
             "refine: E_REFINE_record: stiffness {} outside 0–{STIFFNESS_MAX}",
@@ -333,7 +328,7 @@ pub fn fit_correction(
     auto_forward: &TransformChain,
     auto_inverse: &TransformChain,
     record: &Record,
-    template_grid: &Grid,
+    frame_grid: &Grid,
     mask: Option<&MaskVolume>,
 ) -> PipelineResult<CorrectionFit> {
     if !has_field(auto_forward) || !has_field(auto_inverse) {
@@ -348,7 +343,7 @@ pub fn fit_correction(
     }
     let fit_s = started.elapsed().as_secs_f64();
     let t = Instant::now();
-    let grid = stored_grid(template_grid)?;
+    let grid = stored_grid(frame_grid)?;
     let u = field
         .evaluate_grid(&grid)
         .map_err(|e| fail(format!("refine: evaluating the correction: {e}")))?;
@@ -375,9 +370,17 @@ pub fn fit_correction(
         .map_err(|e| fail(format!("refine: the inverse correction field: {e}")))?;
     drop((u, v));
     let mut forward = auto_forward.clone();
-    forward.push(TransformElem::DisplacementField(c));
     let mut inverse = auto_inverse.clone();
-    inverse.prepend(TransformElem::DisplacementField(ci));
+    match record.frame {
+        Frame::Template => {
+            forward.push(TransformElem::DisplacementField(c));
+            inverse.prepend(TransformElem::DisplacementField(ci));
+        }
+        Frame::Native => {
+            forward.prepend(TransformElem::DisplacementField(ci));
+            inverse.push(TransformElem::DisplacementField(c));
+        }
+    }
     let path = match report.path {
         SolverPath::Empty => "empty",
         SolverPath::Cholesky => "cholesky",
@@ -387,6 +390,7 @@ pub fn fit_correction(
     out.insert(
         "stored_grid".into(),
         json!({
+            "frame": record.frame.as_str(),
             "dims": grid.size(),
             "voxel_mm": grid.spacing()[0],
             "origin_ras": lps_to_ras(grid.origin()),
@@ -563,6 +567,146 @@ fn brain_mask(template: &Path) -> (Option<MaskVolume>, Option<PathBuf>) {
         Ok(m) if m.has_inside() => (Some(m), Some(path)),
         _ => (None, None),
     }
+}
+
+pub(crate) struct FrameInputs {
+    pub(crate) grid: Grid,
+    pub(crate) mask: Option<MaskVolume>,
+    pub(crate) mask_path: Option<PathBuf>,
+}
+
+pub(crate) fn frame_inputs(
+    record: &Record,
+    template: &Path,
+    anchor: Option<&Path>,
+    auto_inverse: &TransformChain,
+) -> PipelineResult<FrameInputs> {
+    let (mask, mask_path) = brain_mask(template);
+    if record.frame == Frame::Template {
+        return Ok(FrameInputs {
+            grid: template_grid(template)?,
+            mask,
+            mask_path,
+        });
+    }
+    let anchor = anchor.filter(|p| p.is_file()).ok_or_else(|| {
+        fail("refine: E_REFINE_norm: the native frame needs the anchor image the normalization started from, which is missing")
+    })?;
+    let grid = fastwarp_reg::nifti_io::read_grid(anchor).map_err(|e| {
+        fail(format!(
+            "refine: E_REFINE_norm: the anchor image {}: {e}",
+            anchor.display()
+        ))
+    })?;
+    let native_mask = match mask {
+        Some(m) => native_brain_mask(&m, &stored_grid(&grid)?, auto_inverse)?,
+        None => None,
+    };
+    let mask_path = native_mask.as_ref().and(mask_path);
+    Ok(FrameInputs {
+        grid,
+        mask: native_mask,
+        mask_path,
+    })
+}
+
+fn native_brain_mask(
+    template_mask: &MaskVolume,
+    grid: &Grid,
+    auto_inverse: &TransformChain,
+) -> PipelineResult<Option<MaskVolume>> {
+    use rayon::prelude::*;
+    let data: Vec<f64> = (0..grid.num_voxels())
+        .into_par_iter()
+        .map(|idx| {
+            let [i, j, k] = grid.ijk(idx);
+            let x = grid.index_to_point([i as f64, j as f64, k as f64]);
+            f64::from(u8::from(template_mask.is_inside(auto_inverse.apply(x))))
+        })
+        .collect();
+    let mask = MaskVolume::new(*grid, data)
+        .map_err(|e| fail(format!("refine: the native brain mask: {e}")))?;
+    Ok(mask.has_inside().then_some(mask))
+}
+
+const NEWTON_TOLERANCE_MM: f64 = 1e-6;
+const NEWTON_ACCEPT_MM: f64 = 1e-3;
+const NEWTON_STEP_MM: f64 = 0.05;
+const NEWTON_ITERATIONS: usize = 50;
+
+fn invert_point(chain: &TransformChain, guess: [f64; 3], p: [f64; 3]) -> Option<[f64; 3]> {
+    use fastwarp_reg::linalg::{mat3_inverse, mat3_mul_vec, vec3_norm, vec3_sub};
+    let mut x = guess;
+    for _ in 0..NEWTON_ITERATIONS {
+        let r = vec3_sub(chain.apply(x), p);
+        if !finite3(&r) {
+            return None;
+        }
+        if vec3_norm(r) < NEWTON_TOLERANCE_MM {
+            return Some(x);
+        }
+        let mut jac = [[0.0; 3]; 3];
+        for k in 0..3 {
+            let mut a = x;
+            let mut b = x;
+            a[k] += NEWTON_STEP_MM;
+            b[k] -= NEWTON_STEP_MM;
+            let d = vec3_sub(chain.apply(a), chain.apply(b));
+            for (row, dv) in jac.iter_mut().zip(d) {
+                row[k] = dv / (2.0 * NEWTON_STEP_MM);
+            }
+        }
+        let step = mat3_mul_vec(&mat3_inverse(&jac)?, r);
+        x = vec3_sub(x, step);
+    }
+    let r = vec3_sub(chain.apply(x), p);
+    (vec3_norm(r) < NEWTON_ACCEPT_MM).then_some(x)
+}
+
+pub fn convert_frame(
+    record: &Record,
+    to: Frame,
+    auto_forward: &TransformChain,
+    auto_inverse: &TransformChain,
+) -> PipelineResult<Record> {
+    let mut out = record.clone();
+    if record.frame == to {
+        return Ok(out);
+    }
+    let (chain, guess) = match to {
+        Frame::Native => (auto_inverse, auto_forward),
+        Frame::Template => (auto_forward, auto_inverse),
+    };
+    let map = |name: &str, p: &[f64; 3]| -> PipelineResult<[f64; 3]> {
+        let q = ras_to_lps(*p);
+        invert_point(chain, guess.apply(q), q)
+            .map(lps_to_ras)
+            .ok_or_else(|| {
+                fail(format!(
+                    "refine: E_REFINE_landmarks: correction {name}: the landmark {p:?} cannot be carried to the {} frame through the automatic normalization",
+                    to.as_str()
+                ))
+            })
+    };
+    for c in &mut out.corrections {
+        let source = c
+            .source
+            .iter()
+            .map(|p| map(&c.name, p))
+            .collect::<PipelineResult<Vec<_>>>()?;
+        let target = c
+            .target
+            .iter()
+            .map(|p| map(&c.name, p))
+            .collect::<PipelineResult<Vec<_>>>()?;
+        c.source = target;
+        c.target = source;
+        c.snap = None;
+    }
+    out.frame = to;
+    out.applied = None;
+    out.reapplied = None;
+    Ok(out)
 }
 
 struct ImageJob {
@@ -898,9 +1042,21 @@ pub fn save(
         "forward_sha256": file_sha(auto_fwd_path)?,
         "inverse_sha256": file_sha(auto_inv_path)?,
     });
-    let grid = template_grid(&files.template)?;
-    let (mask, mask_path) = brain_mask(&files.template);
-    let fit = fit_correction(&auto_forward, &auto_inverse, &record, &grid, mask.as_ref())?;
+    let frame = frame_inputs(
+        &record,
+        &files.template,
+        sub.anchor_in_use().as_deref(),
+        &auto_inverse,
+    )?;
+    let mask_path = frame.mask_path.clone();
+    let fit = fit_correction(
+        &auto_forward,
+        &auto_inverse,
+        &record,
+        &frame.grid,
+        frame.mask.as_ref(),
+    )?;
+    drop(frame);
     drop((auto_forward, auto_inverse));
     let jobs = image_jobs(sub, &files.space, &files.template)?;
 
@@ -1247,8 +1403,10 @@ fn reapply_compute(
     let forward = read_chain(&fwd_tmp)?;
     let inverse = read_chain(&inv_tmp)?;
     let grid = template_grid(job.template)?;
-    let (mask, mask_path) = brain_mask(job.template);
-    let fit = fit_correction(&forward, &inverse, record, &grid, mask.as_ref())?;
+    let frame = frame_inputs(record, job.template, Some(job.anchor_src), &inverse)?;
+    let mask_path = frame.mask_path.clone();
+    let fit = fit_correction(&forward, &inverse, record, &frame.grid, frame.mask.as_ref())?;
+    drop(frame);
     drop((forward, inverse));
     let base = json!({
         "forward_sha256": file_sha(&fwd_tmp)?,
