@@ -30,6 +30,8 @@ pub enum VizError {
     /// Checkreg: encode / I/O.
     #[error("checkreg: {0}")]
     Checkreg(String),
+    #[error("{0}")]
+    Refine(String),
 }
 
 pub type VizResult<T> = Result<T, VizError>;

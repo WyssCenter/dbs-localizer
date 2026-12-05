@@ -64,6 +64,8 @@ pub mod electrode_mesh;
 #[cfg(feature = "scene-viewer")]
 pub mod group_scene;
 #[cfg(feature = "refine-embed")]
+mod pane_view;
+#[cfg(feature = "refine-embed")]
 pub mod refine_app;
 #[cfg(feature = "refine-embed")]
 mod refine_lead;
@@ -93,6 +95,14 @@ pub mod volume_preview;
 /// Volume of tissue activated: binary grid to a scene surface (`specs/07` §7.8).
 #[cfg(feature = "scene-viewer")]
 pub mod vta_mesh;
+#[cfg(feature = "warp-refine-embed")]
+pub mod warp_refine_app;
+#[cfg(feature = "warp-refine-viewer")]
+pub mod warp_refine_cli;
+#[cfg(all(feature = "warp-refine-embed", any(test, feature = "test-support")))]
+pub mod warp_refine_fixture;
+#[cfg(feature = "warp-refine-embed")]
+mod warp_refine_render;
 /// Precomputed AHEAD atlas meshes for the web viewer (`docs/SERVER_CLIENT_PLAN.md` §6.3, D7).
 #[cfg(feature = "web")]
 pub mod web_atlas;
@@ -137,6 +147,10 @@ pub use gesture_zoom::NavigationScheme;
 pub use refine_app::{RefineOutput, RefinePanel, RefineRequest, RefineSide, SideEdit};
 #[cfg(feature = "refine-embed")]
 pub use volume_preview::VolumePreview;
+#[cfg(feature = "warp-refine-embed")]
+pub use warp_refine_app::{
+    RecordEdit, RefineFrame, WarpRefineOutput, WarpRefinePanel, WarpRefineRequest,
+};
 
 /// Interactive 3D scene (template slice + Reco + atlas meshes). Window: `scene_cli`.
 #[cfg(feature = "scene-viewer")]

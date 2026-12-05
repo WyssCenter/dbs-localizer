@@ -48,12 +48,14 @@ mod win32;
 enum ViewerMode {
     Scene,
     Checkreg,
+    RefineNormalization,
 }
 
 fn viewer_mode(first_arg: Option<&str>) -> Option<ViewerMode> {
     match first_arg {
         Some("scene") => Some(ViewerMode::Scene),
         Some("checkreg") => Some(ViewerMode::Checkreg),
+        Some("refine-normalization") => Some(ViewerMode::RefineNormalization),
         _ => None,
     }
 }
@@ -68,6 +70,7 @@ fn main() {
         let code = match mode {
             ViewerMode::Scene => dbsloc_viz::scene_cli::run_from_args(rest),
             ViewerMode::Checkreg => dbsloc_viz::checkreg_cli::run_from_args(rest),
+            ViewerMode::RefineNormalization => dbsloc_viz::warp_refine_cli::run_from_args(rest),
         };
         std::process::exit(code);
     }
@@ -114,6 +117,10 @@ mod tests {
     fn viewer_modes_are_recognised_from_the_first_argument() {
         assert_eq!(viewer_mode(Some("scene")), Some(ViewerMode::Scene));
         assert_eq!(viewer_mode(Some("checkreg")), Some(ViewerMode::Checkreg));
+        assert_eq!(
+            viewer_mode(Some("refine-normalization")),
+            Some(ViewerMode::RefineNormalization)
+        );
     }
 
     #[test]
