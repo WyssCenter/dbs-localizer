@@ -131,7 +131,9 @@ as Lead-DBS's *WarpDrive* does (Oxenford et al. 2024). Each correction is a set 
 a point of the template and the point where it should land, with a radius of influence. The
 landmarks are turned into a smooth displacement field (Gaussian radial basis functions) that is
 added to the normalization as one more transform; the automatic warp is kept, so the correction
-can be taken back.
+can be taken back. A record can also be made in the subject's own space (`"frame": "native"`,
+as *WarpDrive*'s *Inverse* view): its landmarks are points of the anchor image, and the correction
+is applied there, before the warp to the template.
 
 The editor that draws the corrections comes in a later version. For now the step applies a
 saved refinement record, `warpdrive/sub-<id>_desc-refinement.json`, with
@@ -156,7 +158,8 @@ normalization log with Lead-DBS's method name so that Lead-DBS offers *WarpDrive
 later change to the normalization the step notes that the exported files are out of date. It
 does not overwrite warp files that Lead-DBS wrote itself; move them away first. In the
 other direction, when `warpdrive/` holds a *WarpDrive* session from Lead-DBS and there is no
-refinement record yet, `dbsloc norm refine` imports its corrections and fits them on this
+refinement record yet, `dbsloc norm refine` imports its corrections (in the frame the session was
+made in) and fits them on this
 program's normalization (a session that Lead-DBS already merged into its warp files holds no
 corrections and is not imported).
 Specification: [`specs/19_refine_normalization.md`](../../specs/19_refine_normalization.md).

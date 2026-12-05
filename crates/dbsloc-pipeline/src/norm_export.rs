@@ -390,15 +390,16 @@ pub fn import_leaddbs(
         ));
         return Ok(Imported::Hardened);
     }
-    if info_path.is_file() {
-        let info = read_json(&info_path, import_err)?;
-        if info.get("inverseApplied").and_then(Value::as_bool) == Some(true) {
-            return Err(import_error(
-                &info_path,
-                "the session was made in native space (inverseApplied); importing it needs the native frame of Refine normalization, which is not implemented yet",
-            ));
-        }
-    }
+    let frame = if info_path.is_file()
+        && read_json(&info_path, import_err)?
+            .get("inverseApplied")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        Frame::Native
+    } else {
+        Frame::Template
+    };
     let created = now();
     let mut corrections: Vec<Correction> = Vec::new();
     let mut merged: Vec<String> = Vec::new();
@@ -447,7 +448,7 @@ pub fn import_leaddbs(
     let record = Record {
         version: RECORD_VERSION,
         state: None,
-        frame: Frame::Template,
+        frame,
         space: Some(space.to_owned()),
         stiffness: STIFFNESS_DEFAULT,
         field_spacing_mm: FIELD_SPACING_DEFAULT_MM,
@@ -467,8 +468,9 @@ pub fn import_leaddbs(
         software: Some(crate::version::software_stamp()),
     };
     log(format!(
-        "dbsloc: note: refine: imported {} corrections ({pairs} landmark pairs) from the Lead-DBS refinement in {}; they were made on Lead-DBS's normalization and are fitted again on this one; review them in Refine normalization",
+        "dbsloc: note: refine: imported {} corrections ({pairs} landmark pairs, {} frame) from the Lead-DBS refinement in {}; they were made on Lead-DBS's normalization and are fitted again on this one; review them in Refine normalization",
         record.corrections.len(),
+        frame.as_str(),
         dir.display()
     ));
     if !merged.is_empty() {

@@ -620,14 +620,6 @@ fn every_error_of_the_record_and_the_normalization_has_its_message() {
         "{e}"
     );
     bad.corrections[0].kind = "point".into();
-    bad.frame = Frame::Native;
-    write_record(&c.sub, &bad);
-    let e = save(&c.sub, &c.opts, &mut |_| {}).unwrap_err().to_string();
-    assert!(
-        e.starts_with("refine: E_REFINE_record: the native frame"),
-        "{e}"
-    );
-    bad.frame = Frame::Template;
     bad.space = Some("OtherSpace".into());
     write_record(&c.sub, &bad);
     let e = save(&c.sub, &c.opts, &mut |_| {}).unwrap_err().to_string();
@@ -1520,10 +1512,9 @@ fn a_lead_dbs_refinement_is_imported_and_fitted_on_this_normalization() {
     let report = save(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
     assert_eq!(report.action, "applied");
     assert!(
-        lines
-            .iter()
-            .any(|l| l
-                .starts_with("dbsloc: note: refine: imported 2 corrections (3 landmark pairs)")),
+        lines.iter().any(|l| l.starts_with(
+            "dbsloc: note: refine: imported 2 corrections (3 landmark pairs, template frame)"
+        )),
         "{lines:?}"
     );
     let rec = read_record(&derivatives::refinement_record(&c.sub))
@@ -1594,13 +1585,6 @@ fn unequal_lead_dbs_point_lists_are_refused() {
         &wd.join("source.json"),
         &[("a", "12.0", true, s[0]), ("a", "12.0", true, s[1])],
     );
-    std::fs::write(wd.join("info.json"), r#"{"inverseApplied": true}"#).unwrap();
-    let err = save(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
-    assert!(
-        err.to_string().contains("E_REFINE_import") && err.to_string().contains("native space"),
-        "{err}"
-    );
-    assert!(!derivatives::refinement_record(&c.sub).exists());
 }
 
 #[test]
@@ -1736,4 +1720,406 @@ fn the_export_refuses_refined_composites_without_an_applied_record() {
     let err = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
     assert!(err.to_string().contains("E_REFINE_export"), "{err}");
     assert!(!derivatives::norm_forward_leaddbs(&c.sub, SPACE).exists());
+}
+
+fn native_record(corrections: Vec<Correction>) -> Record {
+    let mut rec = record(corrections, 0.0);
+    rec.frame = Frame::Native;
+    rec
+}
+
+fn write_box_mask(c: &Case, half: f64) -> PathBuf {
+    let g = tgrid();
+    let data: Vec<f32> = (0..g.num_voxels())
+        .map(|i| {
+            let [a, b, k] = g.ijk(i);
+            let p = g.index_to_point([a as f64, b as f64, k as f64]);
+            f32::from(u8::from(p.iter().all(|v| v.abs() < half)))
+        })
+        .collect();
+    let path = c.root.join("tpl").join(crate::ct_recon::BRAIN_MASK_NAME);
+    Volume::from_vec(g, data)
+        .unwrap()
+        .save_nifti(&path)
+        .unwrap();
+    path
+}
+
+#[test]
+fn native_frame_landmarks_hit_their_targets_in_native_space_and_the_chain_stays_consistent() {
+    let c = export_case("native_fit");
+    let mask = write_box_mask(&c, 10.0);
+    let fwd_path = derivatives::norm_forward(&c.sub, SPACE);
+    let inv_path = derivatives::norm_inverse(&c.sub, SPACE);
+    let auto_fwd = read_chain(&fwd_path).unwrap();
+    let auto_inv = read_chain(&inv_path).unwrap();
+    let before = (
+        std::fs::read(&fwd_path).unwrap(),
+        std::fs::read(&inv_path).unwrap(),
+    );
+    let sg = stored_grid(&anchor_grid()).unwrap();
+    let node = |i: f64, j: f64, k: f64| lps_to_ras(sg.index_to_point([i, j, k]));
+    let offsets: Vec<([f64; 3], [f64; 3])> = sources().into_iter().zip(targets()).collect();
+    let targets = vec![
+        node(6.0, 7.0, 7.0),
+        node(3.0, 9.0, 5.0),
+        node(9.0, 8.0, 6.0),
+    ];
+    let sources: Vec<[f64; 3]> = targets
+        .iter()
+        .zip(offsets.iter())
+        .map(|(t, (s0, t0))| [0, 1, 2].map(|a| t[a] + s0[a] - t0[a]))
+        .collect();
+    write_record(
+        &c.sub,
+        &native_record(vec![
+            corr("point_1", "point", 15.0, &sources[..1], &targets[..1]),
+            corr("drawing_1", "draw", 15.0, &sources[1..], &targets[1..]),
+        ]),
+    );
+    let mut lines = Vec::new();
+    let report = save(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    assert_eq!(report.landmarks, 3);
+    let fwd = read_chain(&fwd_path).unwrap();
+    let inv = read_chain(&inv_path).unwrap();
+    assert_eq!((fwd.len(), inv.len()), (3, 3));
+    assert!(matches!(
+        fwd.queue()[0],
+        TransformElem::DisplacementField(_)
+    ));
+    assert!(matches!(fwd.queue()[1], TransformElem::Affine(_)));
+    assert!(matches!(inv.queue()[1], TransformElem::Affine(_)));
+    assert!(matches!(
+        inv.queue()[2],
+        TransformElem::DisplacementField(_)
+    ));
+    for (s, t) in sources.iter().zip(&targets) {
+        let want = auto_inv.apply(ras_to_lps(*s));
+        let got = inv.apply(ras_to_lps(*t));
+        assert!(dist(got, want) < 1e-4, "{t:?}: {got:?} vs {want:?}");
+        let back = fwd.apply(want);
+        assert!(dist(back, ras_to_lps(*t)) < 0.1, "{t:?}: {back:?}");
+    }
+    for p in interior_points() {
+        let y = ras_to_lps(p);
+        let round = inv.apply(fwd.apply(y));
+        assert!(dist(round, y) < 0.1, "{p:?}: {round:?}");
+        let round = fwd.apply(inv.apply(y));
+        assert!(dist(round, y) < 0.1, "{p:?}: {round:?}");
+    }
+    let far = [60.0, 60.0, 60.0];
+    assert!(dist(inv.apply(far), auto_inv.apply(far)) < 1e-9);
+    assert!(dist(fwd.apply(far), auto_fwd.apply(far)) < 1e-9);
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(derivatives::refinement_record(&c.sub)).unwrap())
+            .unwrap();
+    assert_eq!(saved["frame"], "native");
+    assert_eq!(saved["applied"]["stored_grid"]["frame"], "native");
+    assert_eq!(saved["applied"]["stored_grid"]["dims"], json!(sg.size()));
+    assert_eq!(
+        saved["applied"]["stored_grid"]["voxel_mm"],
+        json!(sg.spacing()[0])
+    );
+    assert!(saved["applied"]["jacobian"]["mask"]
+        .as_str()
+        .unwrap()
+        .ends_with(mask.file_name().unwrap().to_str().unwrap()));
+    let voxels = saved["applied"]["jacobian"]["voxels"].as_u64().unwrap();
+    assert!(
+        voxels > 0 && (voxels as usize) < sg.num_voxels(),
+        "{voxels}"
+    );
+    let mlog: Value =
+        serde_json::from_slice(&std::fs::read(derivatives::norm_method_log(&c.sub)).unwrap())
+            .unwrap();
+    assert_eq!(mlog["refinement"]["frame"], "native");
+    let methods = std::fs::read_to_string(derivatives::methods_log(&c.sub)).unwrap();
+    assert!(methods.contains("in native space"), "{methods}");
+
+    let report = revert(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    assert_eq!(report.action, "reverted");
+    assert_eq!(std::fs::read(&fwd_path).unwrap(), before.0);
+    assert_eq!(std::fs::read(&inv_path).unwrap(), before.1);
+    assert!(!derivatives::norm_forward_automatic(&c.sub, SPACE).exists());
+    let anchor = derivatives::norm_anchor_image(&c.sub, SPACE);
+    let fresh = c.root.join("fresh.nii.gz");
+    apply_image(
+        &c.sub.anchor_in_use().unwrap(),
+        &template_grid(&anchor).unwrap(),
+        &auto_fwd,
+        &fresh,
+    )
+    .unwrap();
+    assert_eq!(
+        Volume::<f32>::load_nifti(&anchor).unwrap().data(),
+        Volume::<f32>::load_nifti(&fresh).unwrap().data()
+    );
+}
+
+#[test]
+fn the_native_frame_needs_the_anchor_image() {
+    let c = case("native_noanchor");
+    write_record(
+        &c.sub,
+        &native_record(vec![corr(
+            "p",
+            "point",
+            15.0,
+            &sources()[..1],
+            &targets()[..1],
+        )]),
+    );
+    std::fs::remove_file(c.sub.anchor_in_use().unwrap()).unwrap();
+    let e = save(&c.sub, &c.opts, &mut |_| {}).unwrap_err().to_string();
+    assert!(
+        e.starts_with("refine: E_REFINE_norm: the native frame needs the anchor image"),
+        "{e}"
+    );
+    assert!(!derivatives::norm_forward_automatic(&c.sub, SPACE).exists());
+}
+
+#[test]
+fn a_new_normalization_applies_native_landmarks_again() {
+    let c = export_case("native_reapply");
+    let sg = stored_grid(&anchor_grid()).unwrap();
+    let t = lps_to_ras(sg.index_to_point([6.0, 7.0, 7.0]));
+    let s = [t[0] + 2.0, t[1] - 1.0, t[2] + 1.5];
+    write_record(
+        &c.sub,
+        &native_record(vec![corr("p", "point", 15.0, &[s], &[t])]),
+    );
+    save(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let a2 = rotation(-6.0, [3.0, -1.0, 0.5]);
+    let (out, _) = normalize_again(&c, &a2, None);
+    assert!(matches!(out, Some(Reapplied::Applied { .. })), "{out:?}");
+    let inv = read_chain(&derivatives::norm_inverse(&c.sub, SPACE)).unwrap();
+    assert!(matches!(
+        inv.queue()[2],
+        TransformElem::DisplacementField(_)
+    ));
+    let auto_inv = read_chain(&derivatives::norm_inverse_automatic(&c.sub, SPACE)).unwrap();
+    let got = inv.apply(ras_to_lps(t));
+    assert!(dist(got, auto_inv.apply(ras_to_lps(s))) < 1e-4);
+    let after = read_record(&derivatives::refinement_record(&c.sub))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.frame, Frame::Native);
+    assert_eq!(after.state, Some(RefineState::Applied));
+    let applied = after.applied.unwrap();
+    assert_eq!(applied["stored_grid"]["dims"], json!(sg.size()));
+    assert_eq!(applied["stored_grid"]["frame"], "native");
+    assert_ne!(sg.size(), stored_grid(&tgrid()).unwrap().size());
+}
+
+#[test]
+fn a_frame_switch_runs_newton_on_a_curved_warp_and_refuses_a_point_without_an_inverse() {
+    let fg = field_grid();
+    let bend = |p: [f64; 3]| {
+        [
+            1.5 * (p[1] / 9.0).sin(),
+            -1.2 * (p[2] / 11.0).cos(),
+            0.8 * (p[0] / 7.0).sin(),
+        ]
+    };
+    let a = rotation(8.0, [1.0, -2.0, 0.5]);
+    let f = TransformChain::from_queue(vec![
+        TransformElem::Affine(a),
+        TransformElem::DisplacementField(DisplacementField::from_fn(fg, bend)),
+    ]);
+    let i = TransformChain::from_queue(vec![
+        TransformElem::DisplacementField(DisplacementField::from_fn(fg, |p| bend(p).map(|v| -v))),
+        TransformElem::Affine(a.inverse().unwrap()),
+    ]);
+    let rec = record(vec![corr("p", "point", 15.0, &sources(), &targets())], 0.0);
+    let native = convert_frame(&rec, Frame::Native, &f, &i).unwrap();
+    assert!(native.applied.is_none() && native.reapplied.is_none());
+    let mut guess_off = 0.0f64;
+    for (k, (s, t)) in sources().into_iter().zip(targets()).enumerate() {
+        let c0 = &native.corrections[0];
+        assert!(dist(to_ras(&i, c0.source[k]), t) < 1e-5, "{k}");
+        assert!(dist(to_ras(&i, c0.target[k]), s) < 1e-5, "{k}");
+        guess_off = guess_off.max(dist(c0.source[k], to_ras(&f, t)));
+    }
+    assert!(guess_off > 1e-3, "{guess_off}");
+    let back = convert_frame(&native, Frame::Template, &f, &i).unwrap();
+    for k in 0..sources().len() {
+        let (b, n) = (&back.corrections[0], &native.corrections[0]);
+        assert!(dist(to_ras(&f, b.target[k]), n.source[k]) < 1e-5, "{k}");
+        assert!(dist(to_ras(&f, b.source[k]), n.target[k]) < 1e-5, "{k}");
+    }
+    let flat = TransformChain::from_queue(vec![TransformElem::Affine(AffineTransform::new(
+        [[0.0; 3]; 3],
+        [1.0, 2.0, 3.0],
+        [0.0; 3],
+    ))]);
+    let e = convert_frame(&rec, Frame::Native, &f, &flat)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.starts_with("refine: E_REFINE_landmarks: correction p: the landmark")
+            && e.ends_with(
+                "cannot be carried to the native frame through the automatic normalization"
+            ),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_frame_switch_carries_every_landmark_and_both_frames_agree() {
+    let c = case("frame_switch");
+    let f = read_chain(&derivatives::norm_forward(&c.sub, SPACE)).unwrap();
+    let i = read_chain(&derivatives::norm_inverse(&c.sub, SPACE)).unwrap();
+    let fixed = [2.0, 2.0, -3.0];
+    let mut rec = record(
+        vec![
+            corr("p", "point", 15.0, &sources(), &targets()),
+            corr("fixed point 1", "fixed", 15.0, &[fixed], &[fixed]),
+        ],
+        0.0,
+    );
+    rec.corrections[0].snap = Some(json!({"mode": "last", "previous_target": targets()}));
+    assert_eq!(convert_frame(&rec, Frame::Template, &f, &i).unwrap(), rec);
+    let native = convert_frame(&rec, Frame::Native, &f, &i).unwrap();
+    assert_eq!(native.frame, Frame::Native);
+    assert!(native.corrections[0].snap.is_none());
+    for (k, (s, t)) in sources().into_iter().zip(targets()).enumerate() {
+        let c0 = &native.corrections[0];
+        assert!(dist(c0.source[k], to_ras(&f, t)) < 1e-5, "{k}");
+        assert!(dist(c0.target[k], to_ras(&f, s)) < 1e-5, "{k}");
+    }
+    let fx = &native.corrections[1];
+    assert!(dist(fx.source[0], fx.target[0]) < 1e-9);
+    let back = convert_frame(&native, Frame::Template, &f, &i).unwrap();
+    for (a, b) in back.corrections.iter().zip(&rec.corrections) {
+        for (p, q) in a
+            .source
+            .iter()
+            .zip(&b.source)
+            .chain(a.target.iter().zip(&b.target))
+        {
+            assert!(dist(*p, *q) < 1e-5, "{p:?} vs {q:?}");
+        }
+    }
+    let fine = Grid::new([32, 32, 32], [1.0; 3], [-15.0; 3], IDENTITY3).unwrap();
+    let in_template = fit_correction(&f, &i, &rec, &fine, None).unwrap();
+    let in_native = fit_correction(&f, &i, &native, &fine, None).unwrap();
+    for (s, t) in sources().into_iter().zip(targets()) {
+        let want = f.apply(ras_to_lps(s));
+        let y = ras_to_lps(t);
+        let checks = [
+            in_template.forward.apply(y),
+            in_native.forward.apply(y),
+            in_native.inverse.apply(want),
+            in_template.inverse.apply(want),
+        ];
+        let errors = [
+            dist(checks[0], want),
+            dist(checks[1], want),
+            dist(checks[2], y),
+            dist(checks[3], y),
+        ];
+        assert!(errors.iter().all(|e| *e < 0.03), "{t:?}: {errors:?}");
+    }
+}
+
+#[test]
+fn a_native_frame_refinement_remaps_a_native_reconstruction() {
+    let c = case("native_remap");
+    std::fs::write(
+        c.root.join("tpl").join("template.json"),
+        format!("{{\"space\": \"{SPACE}\"}}"),
+    )
+    .unwrap();
+    let head = [1.0, -1.0, -2.0];
+    let g = lead_geometry(head);
+    write_reco(&c, Some(side_value(&g)), side_value(&g));
+    let s = [head[0] + 2.0, head[1] - 1.0, head[2] + 1.5];
+    write_record(
+        &c.sub,
+        &native_record(vec![corr("p", "point", 15.0, &[s], &[head])]),
+    );
+    let report = save(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    assert_eq!(report.reconstruction, Some("remapped"));
+    let after = read_reco_file(&c);
+    let inv = read_chain(&derivatives::norm_inverse(&c.sub, SPACE)).unwrap();
+    let auto_inv = read_chain(&derivatives::norm_inverse_automatic(&c.sub, SPACE)).unwrap();
+    let mut ropts = c.opts.clone();
+    ropts.normalization_template = Some(c.root.join("tpl").join("t1.nii.gz"));
+    let warper =
+        crate::stage_impl::subject_point_warper(&c.sub, &ropts, None, &mut |_| {}).unwrap();
+    let fresh = warper.to_template(&g.coords_mm).unwrap();
+    let warped = after["mni"]["1"]["coords_mm_warped"].as_array().unwrap();
+    for ((got, want), p) in warped.iter().zip(fresh).zip(&g.coords_mm) {
+        assert!(dist(xyz(got), want) < 1e-6, "{got:?} vs {want:?}");
+        assert!(dist(xyz(got), to_ras(&inv, *p)) < 1e-6);
+    }
+    let moved = xyz(&after["mni"]["1"]["markers"]["head"]);
+    assert!(dist(moved, to_ras(&inv, g.head)) < 1e-6, "{moved:?}");
+    assert!(dist(moved, to_ras(&auto_inv, g.head)) > 1.0, "{moved:?}");
+    assert!(dist(moved, to_ras(&auto_inv, s)) < 0.1, "{moved:?}");
+}
+
+#[test]
+fn a_native_lead_dbs_session_is_imported_in_the_native_frame_and_exported_back() {
+    let c = export_case("import_native");
+    let wd = derivatives::warpdrive_dir(&c.sub);
+    let (s, t) = (sources(), targets());
+    markup_file(
+        &wd.join("source.json"),
+        &[("a", "12.0", true, s[0]), ("a", "12.0", true, s[1])],
+    );
+    markup_file(
+        &wd.join("target.json"),
+        &[("a", "12.0", true, t[0]), ("a", "12.0", true, t[1])],
+    );
+    std::fs::write(
+        wd.join("info.json"),
+        r#"{"atlasNames": [], "inverseApplied": true}"#,
+    )
+    .unwrap();
+    let mut lines = Vec::new();
+    save(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    assert!(
+        lines.iter().any(|l| l.starts_with(
+            "dbsloc: note: refine: imported 1 corrections (2 landmark pairs, native frame)"
+        )),
+        "{lines:?}"
+    );
+    let rec = read_record(&derivatives::refinement_record(&c.sub))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.frame, Frame::Native);
+    assert!(dist(rec.corrections[0].source[1], s[1]) < 1e-9);
+    assert!(dist(rec.corrections[0].target[1], t[1]) < 1e-9);
+    let inv = read_chain(&derivatives::norm_inverse(&c.sub, SPACE)).unwrap();
+    let auto_inv = read_chain(&derivatives::norm_inverse_automatic(&c.sub, SPACE)).unwrap();
+    let auto_fwd = read_chain(&derivatives::norm_forward_automatic(&c.sub, SPACE)).unwrap();
+    let direct = fit_correction(&auto_fwd, &auto_inv, &rec, &anchor_grid(), None).unwrap();
+    for k in 0..2 {
+        let p = ras_to_lps(t[k]);
+        assert!(dist(inv.apply(p), direct.inverse.apply(p)) < 1e-9, "{k}");
+        let want = auto_inv.apply(ras_to_lps(s[k]));
+        assert!(
+            dist(inv.apply(p), want) < dist(auto_inv.apply(p), want),
+            "{k}"
+        );
+    }
+    std::fs::remove_file(wd.join("source.json")).unwrap();
+    std::fs::remove_file(wd.join("target.json")).unwrap();
+    std::fs::remove_file(wd.join("info.json")).unwrap();
+    let report = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    assert!(report.refined);
+    let info: Value =
+        serde_json::from_slice(&std::fs::read(wd.join("info.json")).unwrap()).unwrap();
+    assert_eq!(info["inverseApplied"], true);
+    let target: Value =
+        serde_json::from_slice(&std::fs::read(wd.join("target.json")).unwrap()).unwrap();
+    let first = xyz(&target["markups"][0]["controlPoints"][0]["position"]);
+    assert!(dist(first, ras_to_lps(t[0])) < 1e-9, "{first:?}");
+    let dense = fastwarp_reg::transform::read_transform_file(&derivatives::norm_inverse_leaddbs(
+        &c.sub, SPACE,
+    ))
+    .unwrap();
+    let p = ras_to_lps(t[0]);
+    assert!(dist(dense.apply(p), inv.apply(p)) < 0.05);
 }

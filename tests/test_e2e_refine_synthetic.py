@@ -83,6 +83,54 @@ def _refine(root: Path, *extra: str) -> dict:
     return json.loads(p.stdout)
 
 
+def _assert_dense_pair_matches_ants(tmp_path: Path, xf: Path, report: dict) -> None:
+    plain = sorted(
+        p
+        for p in xf.glob("*.h5")
+        if "desc-automatic" not in p.name and not p.name.startswith(".")
+    )
+    dense_fwd = xf / f"sub-01_from-anchorNative_to-{_SPACE}_desc-ants.nii.gz"
+    dense_inv = xf / f"sub-01_from-{_SPACE}_to-anchorNative_desc-ants.nii.gz"
+    apply_bin = which_ants_binary("antsApplyTransforms")
+    inverse_composite = next(p for p in plain if "_to-anchorNative_" in p.name)
+    forward_composite = next(p for p in plain if "_from-anchorNative_" in p.name)
+    for dense, composite, ref in (
+        (dense_fwd, forward_composite, Path(report["template_reference"])),
+        (dense_inv, inverse_composite, Path(report["anchor_reference"])),
+    ):
+        out = tmp_path / f"ants_{dense.name}"
+        subprocess.run(
+            [
+                str(apply_bin),
+                "-d",
+                "3",
+                "-r",
+                str(ref),
+                "-o",
+                f"[{out},1]",
+                "-t",
+                str(composite),
+                "--float",
+            ],
+            check=True,
+            capture_output=True,
+            env=_env(),
+            timeout=600,
+        )
+        ours_img = nib.load(str(dense))
+        ants_img = nib.load(str(out))
+        ours = np.asarray(ours_img.dataobj, dtype=np.float64).reshape(-1, 3, order="F")
+        ants = np.asarray(ants_img.dataobj, dtype=np.float64)
+        ants = ants.reshape(ours_img.shape[:3] + (3,), order="F").reshape(
+            -1, 3, order="F"
+        )
+        assert int(ours_img.header["intent_code"]) == 1007, dense.name
+        assert int(ants_img.header["intent_code"]) == 1007, dense.name
+        assert np.allclose(ours_img.affine, ants_img.affine, atol=1e-4), dense.name
+        diff = np.abs(ours - ants).max()
+        assert diff < 1e-3, (dense.name, diff)
+
+
 def test_refine_normalization_apply_and_revert(tmp_path: Path) -> None:
     tpl, _head = write_synthetic_dataset(tmp_path)
     (tpl.parent / "template.json").write_text(
@@ -169,44 +217,7 @@ def test_refine_normalization_apply_and_revert(tmp_path: Path) -> None:
     assert log["method"] == "ANTs (Avants 2008)"
     assert log["dbsloc_method"] == "ants_syn"
     assert (sub / "warpdrive" / "source.json").is_file()
-    apply_bin = which_ants_binary("antsApplyTransforms")
-    inverse_composite = next(p for p in plain if "_to-anchorNative_" in p.name)
-    forward_composite = next(p for p in plain if "_from-anchorNative_" in p.name)
-    for dense, composite, ref in (
-        (dense_fwd, forward_composite, Path(report["template_reference"])),
-        (dense_inv, inverse_composite, Path(report["anchor_reference"])),
-    ):
-        out = tmp_path / f"ants_{dense.name}"
-        subprocess.run(
-            [
-                str(apply_bin),
-                "-d",
-                "3",
-                "-r",
-                str(ref),
-                "-o",
-                f"[{out},1]",
-                "-t",
-                str(composite),
-                "--float",
-            ],
-            check=True,
-            capture_output=True,
-            env=_env(),
-            timeout=600,
-        )
-        ours_img = nib.load(str(dense))
-        ants_img = nib.load(str(out))
-        ours = np.asarray(ours_img.dataobj, dtype=np.float64).reshape(-1, 3, order="F")
-        ants = np.asarray(ants_img.dataobj, dtype=np.float64)
-        ants = ants.reshape(ours_img.shape[:3] + (3,), order="F").reshape(
-            -1, 3, order="F"
-        )
-        assert int(ours_img.header["intent_code"]) == 1007, dense.name
-        assert int(ants_img.header["intent_code"]) == 1007, dense.name
-        assert np.allclose(ours_img.affine, ants_img.affine, atol=1e-4), dense.name
-        diff = np.abs(ours - ants).max()
-        assert diff < 1e-3, (dense.name, diff)
+    _assert_dense_pair_matches_ants(tmp_path, xf, report)
     replay = _call("norm", "refine", str(tmp_path), "01")
     assert replay.returncode == 0, replay.stdout + replay.stderr
     assert "no longer match the normalization" in replay.stderr, replay.stderr
@@ -220,3 +231,34 @@ def test_refine_normalization_apply_and_revert(tmp_path: Path) -> None:
     assert back["state"] == "reverted"
     assert back["applied"] is None
     assert len(back["corrections"]) == 1
+
+    anchor_img = nib.load(report["anchor_reference"])
+    a_centre = anchor_img.affine @ np.append(
+        (np.asarray(anchor_img.shape[:3]) - 1) / 2.0, 1.0
+    )
+    nt = a_centre[:3]
+    ns = nt + np.array([0.0, 2.0, 0.0])
+    back["frame"] = "native"
+    back["state"] = None
+    back["corrections"][0]["source"] = [ns.tolist()]
+    back["corrections"][0]["target"] = [nt.tolist()]
+    record.write_text(json.dumps(back), encoding="utf-8")
+    native = _refine(tmp_path)
+    assert native["state"] == "applied", native
+    saved = json.loads(record.read_text(encoding="utf-8"))
+    assert saved["frame"] == "native"
+    assert saved["applied"]["stored_grid"]["frame"] == "native"
+    assert saved["applied"]["inverse_residual_mm"]["max"] < 0.5
+    for name, data in original.items():
+        assert (xf / name).read_bytes() != data, name
+    exported = _call("norm", "export-leaddbs", str(tmp_path), "01")
+    assert exported.returncode == 0, exported.stdout + exported.stderr
+    native_report = json.loads(exported.stdout)
+    assert native_report["refined"] is True, native_report
+    info = json.loads((sub / "warpdrive" / "info.json").read_text(encoding="utf-8"))
+    assert info["inverseApplied"] is True
+    _assert_dense_pair_matches_ants(tmp_path, xf, native_report)
+    reverted = _refine(tmp_path, "--revert")
+    assert reverted["state"] == "reverted", reverted
+    for name, data in original.items():
+        assert (xf / name).read_bytes() == data, name
