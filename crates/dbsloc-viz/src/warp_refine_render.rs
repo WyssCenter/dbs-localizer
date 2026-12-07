@@ -137,29 +137,62 @@ impl GridField {
         };
         let size = self.grid.size();
         let c = self.grid.point_to_index(p_lps);
-        let mut base = [0i64; 3];
+        let mut first = [0i64; 3];
+        let mut len = [0usize; 3];
         let mut w = [[0.0f64; 4]; 3];
         for a in 0..3 {
-            let n = size[a] as f64;
-            if !(c[a] >= -0.5 && c[a] <= n - 0.5) {
+            if !c[a].is_finite() {
                 return [0.0; 3];
             }
-            let f = c[a].floor();
-            base[a] = f as i64;
-            if base[a] + 2 < lo[a] || base[a] - 1 > hi[a] {
+            let n = size[a] as i64;
+            if n < 1 {
                 return [0.0; 3];
             }
-            w[a] = catmull_rom(c[a] - f);
+            let x = c[a].clamp(0.0, (n - 1) as f64);
+            let mut i = x.floor() as i64;
+            let mut f = x - i as f64;
+            if i >= n - 1 {
+                i = n - 1;
+                f = 0.0;
+            }
+            let left = i >= 1;
+            let right = i + 2 < n;
+            (first[a], len[a]) = if f == 0.0 {
+                w[a][0] = 1.0;
+                (i, 1)
+            } else if left && right {
+                w[a] = catmull_rom(f);
+                (i - 1, 4)
+            } else if right {
+                w[a][..3].copy_from_slice(&[
+                    (f - 1.0) * (f - 2.0) / 2.0,
+                    -f * (f - 2.0),
+                    f * (f - 1.0) / 2.0,
+                ]);
+                (i, 3)
+            } else if left {
+                w[a][..3].copy_from_slice(&[
+                    f * (f - 1.0) / 2.0,
+                    (1.0 + f) * (1.0 - f),
+                    (f + 1.0) * f / 2.0,
+                ]);
+                (i - 1, 3)
+            } else {
+                w[a][..2].copy_from_slice(&[1.0 - f, f]);
+                (i, 2)
+            };
+            if first[a] + len[a] as i64 - 1 < lo[a] || first[a] > hi[a] {
+                return [0.0; 3];
+            }
         }
-        let clamp = |i: i64, a: usize| i.clamp(0, size[a] as i64 - 1) as usize;
         let mut out = [0.0f64; 3];
-        for (dk, wk) in w[2].iter().enumerate() {
-            let k = clamp(base[2] + dk as i64 - 1, 2);
-            for (dj, wj) in w[1].iter().enumerate() {
-                let j = clamp(base[1] + dj as i64 - 1, 1);
+        for (dk, wk) in w[2][..len[2]].iter().enumerate() {
+            let k = (first[2] + dk as i64) as usize;
+            for (dj, wj) in w[1][..len[1]].iter().enumerate() {
+                let j = (first[1] + dj as i64) as usize;
                 let wjk = wj * wk;
-                for (di, wi) in w[0].iter().enumerate() {
-                    let i = clamp(base[0] + di as i64 - 1, 0);
+                for (di, wi) in w[0][..len[0]].iter().enumerate() {
+                    let i = (first[0] + di as i64) as usize;
                     let v = &self.data[self.grid.linear_index(i, j, k)];
                     let ww = wi * wjk;
                     out[0] += ww * f64::from(v[0]);
@@ -913,7 +946,16 @@ mod tests {
         for a in 0..3 {
             assert!((v[a] - want[a]).abs() < 1e-4, "{v:?} {want:?}");
         }
-        assert_eq!(gf.cubic([500.0, 0.0, 0.0]), [0.0; 3]);
+        let p = g.index_to_point([0.4, 10.6, 7.5]);
+        let v = gf.cubic(p);
+        let want = [0.3 * p[0] - 0.1 * p[2] + 1.0, 0.2 * p[1], -0.05 * p[0]];
+        for a in 0..3 {
+            assert!((v[a] - want[a]).abs() < 1e-4, "{v:?} {want:?}");
+        }
+        let outside = gf.cubic(g.index_to_point([-3.0, 5.0, 20.0]));
+        let edge = gf.cubic(g.index_to_point([0.0, 5.0, 8.0]));
+        assert_eq!(outside, edge);
+        assert_eq!(gf.cubic([f64::NAN, 0.0, 0.0]), [0.0; 3]);
     }
 
     #[test]

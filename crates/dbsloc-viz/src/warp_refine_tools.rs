@@ -206,31 +206,36 @@ pub(crate) fn curve_points(ctrl: &[P3]) -> Vec<P3> {
 }
 
 pub(crate) fn resample_polyline(p: &[P3], step: f64) -> Vec<P3> {
-    let Some(&first) = p.first() else {
+    let Some(&last) = p.last() else {
         return Vec::new();
     };
-    let mut out = vec![first];
-    let mut since = 0.0;
-    for w in p.windows(2) {
-        let len = dist(w[0], w[1]);
-        if len <= 0.0 {
-            continue;
-        }
-        let mut along = 0.0;
-        while since + (len - along) >= step {
-            along += step - since;
-            out.push(add(w[0], scale(sub(w[1], w[0]), along / len)));
-            since = 0.0;
-        }
-        since += len - along;
+    let total = polyline_length(p);
+    if total < step || step <= 0.0 {
+        return vec![last];
     }
-    let last = p[p.len() - 1];
-    if since > 0.5 * step {
-        out.push(last);
-    } else if out.len() > 1 {
-        let k = out.len() - 1;
-        out[k] = last;
+    let full = (total / step).floor();
+    let rest = total - full * step;
+    let mut along: Vec<f64> = (0..full as usize).map(|k| k as f64 * step).collect();
+    if rest > 0.5 * step {
+        along.push((full - 1.0) * step + 0.5 * (step + rest));
     }
+    let mut out = Vec::with_capacity(along.len() + 1);
+    let mut seg = 0usize;
+    let mut seg_start = 0.0;
+    for s in along {
+        while seg + 2 < p.len() && seg_start + dist(p[seg], p[seg + 1]) < s {
+            seg_start += dist(p[seg], p[seg + 1]);
+            seg += 1;
+        }
+        let len = dist(p[seg], p[seg + 1]);
+        let t = if len > 0.0 {
+            ((s - seg_start) / len).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        out.push(add(p[seg], scale(sub(p[seg + 1], p[seg]), t)));
+    }
+    out.push(last);
     out
 }
 
@@ -949,3 +954,7 @@ pub(crate) fn snap_to_structure(
 #[cfg(test)]
 #[path = "warp_refine_tools_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "warpdrive_parity_tests.rs"]
+mod warpdrive_parity_tests;
