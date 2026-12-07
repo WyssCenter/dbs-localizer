@@ -1099,7 +1099,10 @@ pub fn estimate_roll_fusion(
         (results.into_iter().map(|r| r.0).collect(), count)
     };
 
-    let settings = cues::ComSettings::new(axial.b, axial.c, ct.hu_max);
+    let mut settings = cues::ComSettings::new(axial.b, axial.c, ct.hu_max);
+    if std::env::var("DBSLOC_ROLL_COM_CEILING").is_ok_and(|v| v == "ignore") {
+        settings.ceiling = ct.ceiling;
+    }
     let render = cues::RenderParams {
         sigma_xy: params.sigma_xy,
         sigma_a: axial.sigma_a_mm,
@@ -1438,6 +1441,9 @@ pub fn estimate_roll_fusion(
             "com_reference_planes": reference.len(),
             "com_sigma_mm": sigma_v,
             "com_thresholds_hu": [settings.tau_lo, settings.tau_hi],
+            "com_ceiling_hu": settings.ceiling,
+            "ct_ceiling_hu": ct.ceiling,
+            "ct_ceiling_voxels": ct.ceiling_voxels,
             "blocks": block_logs,
         },
         "slices": slices.iter().enumerate().map(|(i, r)| {

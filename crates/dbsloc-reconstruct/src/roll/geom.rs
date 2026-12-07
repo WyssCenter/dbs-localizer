@@ -9,6 +9,7 @@ use crate::sampling::trilinear_sample_in_bounds;
 
 pub const HU_MIN: f64 = -1024.0;
 pub const HU_SCALE_MAX: f64 = 3071.0;
+pub const CEILING_MIN_VOXELS: usize = 20;
 
 pub struct Ct<'a> {
     pub data: &'a Array3<f64>,
@@ -21,6 +22,8 @@ pub struct Ct<'a> {
     pub tilt_deg: f64,
     pub pixel: [f64; 2],
     pub hu_max: f64,
+    pub ceiling: Option<f64>,
+    pub ceiling_voxels: usize,
 }
 
 fn column(aff: &Mat4, c: usize) -> [f64; 3] {
@@ -44,6 +47,12 @@ impl<'a> Ct<'a> {
         let dz = dot3(c3, n).abs();
         let tilt_deg = dot3(unit3(c3), n).abs().min(1.0).acos().to_degrees();
         let top = data.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let ceiling_voxels = if top.is_finite() {
+            data.iter().filter(|v| **v >= top - 0.5).count()
+        } else {
+            0
+        };
+        let ceiling = (ceiling_voxels >= CEILING_MIN_VOXELS).then_some(top);
         let hu_max = if top.is_finite() && top > HU_SCALE_MAX {
             top
         } else {
@@ -60,6 +69,8 @@ impl<'a> Ct<'a> {
             tilt_deg,
             pixel: [norm3(c1), norm3(c2)],
             hu_max,
+            ceiling,
+            ceiling_voxels,
         })
     }
 
@@ -69,6 +80,22 @@ impl<'a> Ct<'a> {
             HU_MIN
         } else {
             v.clamp(HU_MIN, self.hu_max)
+        }
+    }
+
+    pub fn at_ceiling(&self, p: [f64; 3]) -> bool {
+        let Some(ceiling) = self.ceiling else {
+            return false;
+        };
+        let ijk = apply_rowmajor(&self.inv, p);
+        let (ni, nj, nk) = self.data.dim();
+        let index = |v: f64, n: usize| {
+            let r = v.round();
+            (r >= 0.0 && r <= n as f64 - 1.0).then_some(r as usize)
+        };
+        match (index(ijk[0], ni), index(ijk[1], nj), index(ijk[2], nk)) {
+            (Some(i), Some(j), Some(k)) => self.data[[i, j, k]] >= ceiling - 0.5,
+            _ => false,
         }
     }
 
@@ -231,6 +258,29 @@ mod tests {
         assert!(dot3(d, n).abs() < 1e-12);
         let back = sub3(d, scale3(f.u, dot3(d, f.u)));
         assert!(norm3(sub3(back, f.w(0.4))) < 1e-12);
+    }
+
+    #[test]
+    fn a_plateau_at_the_top_value_is_the_ceiling() {
+        let eye = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut data = Array3::<f64>::zeros((6, 6, 6));
+        data[[1, 1, 1]] = 3071.0;
+        let ct = Ct::new(&data, &eye).unwrap();
+        assert_eq!(ct.ceiling, None);
+        assert!(!ct.at_ceiling([1.0, 1.0, 1.0]));
+        for i in 0..CEILING_MIN_VOXELS {
+            data[[i % 6, (i / 6) % 6, 3]] = 3071.0;
+        }
+        let ct = Ct::new(&data, &eye).unwrap();
+        assert_eq!(ct.ceiling, Some(3071.0));
+        assert!(ct.at_ceiling([0.2, 0.1, 2.8]));
+        assert!(!ct.at_ceiling([5.0, 5.0, 5.0]));
+        assert!(!ct.at_ceiling([-3.0, 0.0, 3.0]));
     }
 
     #[test]

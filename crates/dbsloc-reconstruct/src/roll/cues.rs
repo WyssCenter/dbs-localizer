@@ -194,6 +194,7 @@ pub fn profile_cue_with(
 pub struct ComSettings {
     pub tau_lo: f64,
     pub tau_hi: f64,
+    pub ceiling: Option<f64>,
 }
 
 impl ComSettings {
@@ -202,6 +203,7 @@ impl ComSettings {
         ComSettings {
             tau_lo: b + 0.4 * range,
             tau_hi: b + 0.8 * range,
+            ceiling: None,
         }
     }
 
@@ -212,14 +214,17 @@ impl ComSettings {
 
 pub fn soft_centroid(
     settings: &ComSettings,
-    value_at: &dyn Fn(f64, f64) -> f64,
+    value_at: &dyn Fn(f64, f64) -> Option<f64>,
 ) -> Option<[f64; 2]> {
     let mut sum = [0.0; 2];
     let mut total = 0.0;
     for i in -COM_GRID_HALF..=COM_GRID_HALF {
         for j in -COM_GRID_HALF..=COM_GRID_HALF {
             let (x, y) = (i as f64 * COM_GRID_STEP_MM, j as f64 * COM_GRID_STEP_MM);
-            let w = settings.weight(value_at(x, y));
+            let Some(value) = value_at(x, y) else {
+                continue;
+            };
+            let w = settings.weight(value);
             if w > 0.0 {
                 sum[0] += w * x;
                 sum[1] += w * y;
@@ -256,8 +261,13 @@ pub fn observed_offset(
     {
         return None;
     }
+    let ignore_ceiling = settings.ceiling.is_some();
     soft_centroid(settings, &|x, y| {
-        ct.sample(add3(centre, add3(scale3(frame.a0, x), scale3(frame.b0, y))))
+        let p = add3(centre, add3(scale3(frame.a0, x), scale3(frame.b0, y)));
+        if ignore_ceiling && ct.at_ceiling(p) {
+            return None;
+        }
+        Some(ct.sample(p))
     })
 }
 
@@ -349,7 +359,11 @@ pub fn predicted_offset(
     soft_centroid(settings, &|x, y| {
         let i = ((x / COM_GRID_STEP_MM).round() as i32 + COM_GRID_HALF) as usize;
         let j = ((y / COM_GRID_STEP_MM).round() as i32 + COM_GRID_HALF) as usize;
-        image[i.min(side - 1) * side + j.min(side - 1)]
+        let value = image[i.min(side - 1) * side + j.min(side - 1)];
+        match settings.ceiling {
+            Some(c) if value >= c - 0.5 => None,
+            _ => Some(value),
+        }
     })
     .unwrap_or([0.0; 2])
 }
@@ -638,11 +652,41 @@ mod tests {
     fn soft_centroid_follows_a_shifted_blob() {
         let settings = ComSettings::new(0.0, 5000.0, 3071.0);
         let c = soft_centroid(&settings, &|x, y| {
-            3071.0 * (-((x - 0.2).powi(2) + (y + 0.1).powi(2)) / 0.5).exp()
+            Some(3071.0 * (-((x - 0.2).powi(2) + (y + 0.1).powi(2)) / 0.5).exp())
         })
         .unwrap();
         assert!((c[0] - 0.2).abs() < 1e-3 && (c[1] + 0.1).abs() < 1e-3);
-        assert!(soft_centroid(&settings, &|_, _| 100.0).is_none());
+        assert!(soft_centroid(&settings, &|_, _| Some(100.0)).is_none());
+    }
+
+    #[test]
+    fn ceiling_cells_leave_the_soft_centroid() {
+        let mut settings = ComSettings::new(0.0, 5000.0, 3071.0);
+        let value = |x: f64| {
+            if x < 0.0 {
+                3071.0
+            } else if x < 1.0 {
+                3000.0
+            } else {
+                0.0
+            }
+        };
+        let all = soft_centroid(&settings, &|x, _| Some(value(x))).unwrap();
+        settings.ceiling = Some(3071.0);
+        let kept = predicted_or_observed(&settings, value);
+        assert!(all[0] < -0.5, "{all:?}");
+        assert!(kept[0] > 0.3 && kept[0] < 1.0, "{kept:?}");
+    }
+
+    fn predicted_or_observed(settings: &ComSettings, value: impl Fn(f64) -> f64) -> [f64; 2] {
+        soft_centroid(settings, &|x, _| {
+            let v = value(x);
+            match settings.ceiling {
+                Some(c) if v >= c - 0.5 => None,
+                _ => Some(v),
+            }
+        })
+        .unwrap()
     }
     #[test]
     fn the_rendered_moment_points_to_the_marker_for_every_arc_width() {
