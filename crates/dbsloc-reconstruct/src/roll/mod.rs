@@ -956,6 +956,10 @@ pub fn estimate_roll_fusion(
         }
     };
     let window_v2 = v2 && family == RollFamily::Window;
+    let piece_com = std::env::var("DBSLOC_ROLL_PIECE_COM").unwrap_or_default();
+    let moment_com = window_v2 || (family == RollFamily::SenSight && piece_com == "moment");
+    let com_off = family == RollFamily::SenSight && piece_com == "off";
+    let com_debug = std::env::var("DBSLOC_ROLL_COM_DEBUG").is_ok_and(|v| v == "1");
     let arc_widths: Vec<Option<f64>> = if window_v2 {
         WINDOW_MARKER_ARCS_DEG.iter().map(|w| Some(*w)).collect()
     } else {
@@ -1108,7 +1112,7 @@ pub fn estimate_roll_fusion(
         hu_max: ct.hu_max,
     };
     let offset_at = |plane: &LeadFrame, s: f64| -> Option<[f64; 2]> {
-        if window_v2 {
+        if moment_com {
             cues::moment_offset(&ct, plane, s)
         } else {
             cues::observed_offset(&ct, plane, s, &settings)
@@ -1151,7 +1155,7 @@ pub fn estimate_roll_fusion(
                 let predicted: Vec<[f64; 2]> = seen
                     .iter()
                     .map(|x| {
-                        if window_v2 {
+                        if moment_com {
                             cues::predicted_moment(&arc_models[a], x.0, shift, &render)
                         } else {
                             cues::predicted_offset(&arc_models[a], x.0, shift, &render, &settings)
@@ -1204,6 +1208,7 @@ pub fn estimate_roll_fusion(
     let mut block_logs: Vec<Value> = Vec::new();
     let mut cue_logs: Vec<CueLog> = Vec::new();
     let mut marker_cues: Vec<(Vec<CueResult>, Vec<CueResult>, f64)> = Vec::new();
+    let mut com_debug_logs: Vec<Value> = Vec::new();
     let mut piece_blocks: Vec<Vec<Vec<f64>>> = vec![Vec::new(); variants.len()];
     for (g, group) in groups.iter().enumerate() {
         let Some(part) = group.marker else {
@@ -1211,9 +1216,42 @@ pub fn estimate_roll_fusion(
         };
         let (profile, n_slices) = profile_over_shifts(g, variants.len());
         let (com, n_planes) = com_over_shifts(part);
+        if com_debug {
+            let (shift, arc) = variants[centre_shift];
+            let model = &arc_models[arc];
+            let rows: Vec<Value> = cues::plane_positions(
+                lm.s_of(part.z0_mm, axial.shift_mm),
+                lm.s_of(part.z1_mm, axial.shift_mm),
+            )
+            .into_iter()
+            .filter_map(|s| {
+                let v = offset_at(&axis_offset.plane_frame(&frame, s), s)?;
+                let mu = if moment_com {
+                    cues::predicted_moment(model, s, shift, &render)
+                } else {
+                    cues::predicted_offset(model, s, shift, &render, &settings)
+                };
+                Some(json!({
+                    "s": s,
+                    "observed": [v[0] - v_ref[0], v[1] - v_ref[1]],
+                    "predicted_at_zero": mu,
+                }))
+            })
+            .collect();
+            com_debug_logs.push(json!({
+                "piece": group.name,
+                "z": [part.z0_mm, part.z1_mm],
+                "shift_mm": shift,
+                "planes": rows,
+            }));
+        }
         let dependence = r_hat[g];
         for (sh, total) in per_shift.iter_mut().enumerate() {
-            let block = cues::fuse_block(&profile[sh], &com[sh], dependence);
+            let block = if com_off {
+                cues::fuse_block(&profile[sh], &CueResult::empty(), 0.0)
+            } else {
+                cues::fuse_block(&profile[sh], &com[sh], dependence)
+            };
             if family == RollFamily::SenSight {
                 piece_blocks[sh].push(block);
                 continue;
@@ -1438,6 +1476,9 @@ pub fn estimate_roll_fusion(
             "com_reference_planes": reference.len(),
             "com_sigma_mm": sigma_v,
             "com_thresholds_hu": [settings.tau_lo, settings.tau_hi],
+            "piece_com": piece_com,
+            "com_v_ref": v_ref,
+            "com_debug": com_debug_logs,
             "blocks": block_logs,
         },
         "slices": slices.iter().enumerate().map(|(i, r)| {

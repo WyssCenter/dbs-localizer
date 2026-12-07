@@ -821,7 +821,9 @@ pub enum PieceShape {
     /// From the real-CT evidence of the sim-to-real research note of 2026-12-04 (pending the
     /// owner's sign-off): 90° at the wide end, curved slanted edge (the width falls as a
     /// quarter circle, `w = 90° · √(1 − s²)`, `s` the fraction from the wide end; the curve's
-    /// form is the simulator's assumption). Same fixed edges.
+    /// form is the simulator's assumption). Same fixed edges as the detector catalogue, but a
+    /// wider taper (mean width 71° against the catalogue's 58°), so it is not a catalogue-shape
+    /// control: the detector reads its piece directions about 20° apart at polar 0.
     Curved90,
 }
 
@@ -1104,7 +1106,11 @@ impl LeadGeometry {
                     } else {
                         (width_z1_deg, 1.0 - t)
                     };
-                    wide * (1.0 - s * s).max(0.0).sqrt()
+                    if catalogue_knots() {
+                        wide / 90.0 * knot_width(if ccw { &PROXIMAL_KNOTS } else { &DISTAL_KNOTS }, s)
+                    } else {
+                        wide * (1.0 - s * s).max(0.0).sqrt()
+                    }
                 } else {
                     width_z0_deg + t * (width_z1_deg - width_z0_deg)
                 };
@@ -1176,6 +1182,38 @@ impl LeadGeometry {
         }
         1
     }
+}
+
+const DISTAL_KNOTS: [(f64, f64); 6] = [
+    (0.0, 90.0),
+    (0.358_7, 70.0),
+    (0.706_5, 46.0),
+    (0.858_7, 32.0),
+    (0.945_7, 20.0),
+    (1.0, 6.0),
+];
+const PROXIMAL_KNOTS: [(f64, f64); 6] = [
+    (0.0, 89.0),
+    (0.402_2, 66.0),
+    (0.684_8, 46.0),
+    (0.858_7, 30.0),
+    (0.967_4, 14.0),
+    (1.0, 4.0),
+];
+
+fn catalogue_knots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DBSLOC_CTSIM_PIECE_KNOTS").is_ok_and(|v| v == "catalogue"))
+}
+
+fn knot_width(knots: &[(f64, f64)], s: f64) -> f64 {
+    for pair in knots.windows(2) {
+        let ((s0, w0), (s1, w1)) = (pair[0], pair[1]);
+        if s <= s1 {
+            return w0 + (w1 - w0) * ((s - s0) / (s1 - s0)).clamp(0.0, 1.0);
+        }
+    }
+    knots.last().map_or(0.0, |k| k.1)
 }
 
 #[cfg(test)]
