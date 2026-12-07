@@ -40,10 +40,10 @@ pub use dbsloc_ui::{
     PipelineReadiness, RecoSideSummary, ReconMethod, RegistrationEngine, RegistrationReview,
     ReviewMode, RunRequest, StageMeta, StageSettings, StageState, SubjectResult,
     UpstreamReviewWarning, BRAINSHIFT_FINE_HINT, BRAINSHIFT_FINE_UNAVAILABLE,
-    BRAINSHIFT_MASKS_SOURCE_HOVER, BRAINSHIFT_MASK_HOVER, BRAINSHIFT_MASK_LABEL,
-    BRAINSHIFT_OWN_MASKS_TEXT, EL_MODEL_FROM_SUBJECT_HOVER, EL_MODEL_FROM_SUBJECT_LABEL,
-    REVIEW_MODE_HOVER, REVIEW_MODE_LABEL, REVIEW_REGISTRATIONS_HOVER, REVIEW_REGISTRATIONS_LABEL,
-    STAGE_META,
+    BRAINSHIFT_LEADDBS_MASKS_TEXT, BRAINSHIFT_MASKS_SOURCE_HOVER, BRAINSHIFT_MASK_HOVER,
+    BRAINSHIFT_MASK_LABEL, BRAINSHIFT_OWN_MASKS_TEXT, EL_MODEL_FROM_SUBJECT_HOVER,
+    EL_MODEL_FROM_SUBJECT_LABEL, REVIEW_MODE_HOVER, REVIEW_MODE_LABEL, REVIEW_REGISTRATIONS_HOVER,
+    REVIEW_REGISTRATIONS_LABEL, STAGE_META,
 };
 
 /// One body-text line height — the layout unit for this GUI.
@@ -2117,9 +2117,14 @@ fn brainshift_fine_text() -> String {
 
 pub(crate) fn brainshift_masks_source_text(own: bool, leaddbs_dir: Option<&Path>) -> String {
     match (own, leaddbs_dir) {
+        (true, _) => BRAINSHIFT_OWN_MASKS_TEXT.to_owned(),
         (false, Some(dir)) => brainshift_leaddbs_masks_text(&dir.display().to_string()),
-        _ => BRAINSHIFT_OWN_MASKS_TEXT.to_owned(),
+        (false, None) => BRAINSHIFT_LEADDBS_MASKS_TEXT.to_owned(),
     }
+}
+
+pub(crate) fn brainshift_own_masks_now(state: &DbslocAppState) -> bool {
+    brainshift_mask_status(state).own
 }
 
 fn brainshift_mask_text(name: &str) -> String {

@@ -754,15 +754,41 @@ pub fn fine_needs_leaddbs(
     mask == BrainshiftMask::CoarseFine && masks.source == MaskSource::Dbsloc
 }
 
-fn check_fine_masks(opts: &RunOptions, space: &str) -> PipelineResult<()> {
+pub fn fine_needs_leaddbs_message(leaddbs_dir: Option<&Path>) -> String {
+    match leaddbs_dir {
+        None => FINE_NEEDS_LEADDBS.to_owned(),
+        Some(dir) => format!(
+            "E_SCRF_fine: the coarse_fine mask needs Lead-DBS's subcortical masks, and the Lead-DBS folder {} has none (secondstepmask and thirdstepmask under templates/space/<space>/subcortical/); the program's own masks offer the coarse step only. Point the Lead-DBS folder to an installation that has them (specs/17) or use the mask coarse",
+            crate::paths::expand_user(dir).display()
+        ),
+    }
+}
+
+fn fine_mask_error(opts: &RunOptions, space: &str) -> Option<String> {
     if opts.brainshift_mask != BrainshiftMask::CoarseFine {
-        return Ok(());
+        return None;
     }
     let masks = subcortical_mask::resolve_installed(opts.leaddbs_atlases_dir.as_deref(), space);
-    if fine_needs_leaddbs(&masks, opts.brainshift_mask) {
-        return Err(fail(FINE_NEEDS_LEADDBS));
+    fine_needs_leaddbs(&masks, opts.brainshift_mask)
+        .then(|| fine_needs_leaddbs_message(opts.leaddbs_atlases_dir.as_deref()))
+}
+
+fn check_fine_masks(opts: &RunOptions, space: &str) -> PipelineResult<()> {
+    match fine_mask_error(opts, space) {
+        Some(msg) => Err(fail(msg)),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+pub fn run_level_error(opts: &RunOptions) -> Option<String> {
+    if !opts.brainshift || !opts.stages.contains(&Stage::Brainshift) {
+        return None;
+    }
+    let space = opts.normalization_template.as_deref().map_or_else(
+        || MASK_SPACE.to_owned(),
+        crate::template_catalog::infer_space,
+    );
+    fine_mask_error(opts, &space).map(|msg| format!("brainshift: {msg}"))
 }
 
 pub fn missing_mask(

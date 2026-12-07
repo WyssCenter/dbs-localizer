@@ -127,9 +127,9 @@ masks: they come only inside Lead-DBS's data package of several gigabytes, which
 download address and no stated licence for them.
 
 The mask choice (`coarse`, the default, `coarse_fine` or `none`) is the run option
-`brainshift_mask` and has no flag. `coarse_fine` with the program's own masks stops before any
-registration with `brainshift: E_SCRF_fine: …`, which names the fix: set the Lead-DBS folder, or
-use `coarse`.
+`brainshift_mask` and has no flag. `coarse_fine` with the program's own masks stops the run before its
+first step with `brainshift: E_SCRF_fine: …`, which names the fix: set the Lead-DBS folder (or,
+when one is set, says that it has no masks), or use `coarse`.
 
 The results go to `brainshift/` with Lead-DBS's file names, so Lead-DBS reads them and this
 program reads Lead-DBS's. The step then pauses for the [registration review](review.md) with two

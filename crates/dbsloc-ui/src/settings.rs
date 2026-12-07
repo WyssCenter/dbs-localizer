@@ -456,8 +456,10 @@ pub const BRAINSHIFT_MASKS_SOURCE_HOVER: &str = "The program's own masks join th
 pub const BRAINSHIFT_FINE_HINT: &str = "For Lead-DBS's own masks and the fine step, set your Lead-DBS folder as the Lead-DBS atlases directory below.";
 pub const BRAINSHIFT_FINE_UNAVAILABLE: &str = "The fine step needs Lead-DBS's subcortical masks; the program's own masks offer the coarse step only.";
 
+pub const BRAINSHIFT_LEADDBS_MASKS_TEXT: &str = "Lead-DBS's masks";
+
 pub fn brainshift_leaddbs_masks_text(folder: &str) -> String {
-    format!("Lead-DBS's masks (from {folder})")
+    format!("{BRAINSHIFT_LEADDBS_MASKS_TEXT} (from {folder})")
 }
 pub const BRAINSHIFT_MASK_HOVER: &str = "Which part of the box around the deep brain structures \
      drives the registration of the post-operative image to the pre-operative anchor. The masks \

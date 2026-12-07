@@ -206,6 +206,7 @@ pub fn plan_run(opts: &RunOptions) -> Result<RunPlan, BidsError> {
     if let (true, Some(note)) = (plans_normalize, &norm_grid.note) {
         warnings.push(format!("normalize: {note}; {}", norm_grid::STEP_REMEDY));
     }
+    warnings.extend(brainshift::run_level_error(&resolved));
     let scrf_mask = scrf.map(|(_, p)| p.map(|p| p.masks.coarse.clone()));
     if let Some(Err(e)) = &scrf_mask {
         warnings.push(e.clone());
@@ -508,6 +509,24 @@ fn run_pipeline_with_runner<F: FnMut(&RunEvent)>(
             stages_skipped: 0,
         });
         return failed;
+    }
+    if !opts.plan_only {
+        if let Some(msg) = brainshift::run_level_error(opts) {
+            sink(&RunEvent::StageStarted {
+                stage: Stage::Brainshift.label().to_owned(),
+            });
+            let failed = emit_stage_failure(
+                &mut sink,
+                Stage::Brainshift,
+                &error::PipelineError::Message(msg),
+            );
+            sink(&RunEvent::PipelineCompleted {
+                stages_ok: 0,
+                stages_failed: failed,
+                stages_skipped: 0,
+            });
+            return failed;
+        }
     }
     let plan = plan_run(opts);
     let mut ok: u32 = 0;
@@ -1135,6 +1154,62 @@ mod driver_tests {
         assert!(!events.iter().any(
             |e| matches!(e, RunEvent::StageFailed { message, .. } if message == PACER_UNAVAILABLE)
         ));
+    }
+
+    #[test]
+    fn a_fine_brainshift_run_with_the_program_masks_fails_before_any_stage() {
+        let opts = RunOptions {
+            brainshift: true,
+            brainshift_mask: options::BrainshiftMask::CoarseFine,
+            stages: vec![Stage::Preprocess, Stage::Normalize, Stage::Brainshift],
+            ..RunOptions::new("/no/such/dataset", "1")
+        };
+        static RAN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let counting = |_: &RunOptions,
+                        _: Stage,
+                        _: Option<&mpsc::Sender<RunEvent>>,
+                        _: Option<&AtomicBool>|
+         -> error::PipelineResult<StageOutcome> {
+            RAN.fetch_add(1, Ordering::SeqCst);
+            Ok(approved_outcome())
+        };
+        let mut events = Vec::new();
+        let failed =
+            run_pipeline_with_runner(&opts, |e| events.push(e.clone()), None, None, &counting);
+        assert_eq!(failed, 1);
+        assert_eq!(RAN.load(Ordering::SeqCst), 0);
+        assert!(events.iter().any(|e| matches!(e,
+            RunEvent::StageFailed { stage, message }
+                if stage == Stage::Brainshift.label()
+                    && message.starts_with("brainshift: E_SCRF_fine: ")
+                    && message.contains("--leaddbs-atlases-dir"))));
+        let folder = RunOptions {
+            leaddbs_atlases_dir: Some(PathBuf::from("/no/such/leaddbs")),
+            ..opts.clone()
+        };
+        let e = brainshift::run_level_error(&folder).unwrap();
+        assert!(e.starts_with("brainshift: E_SCRF_fine: "), "{e}");
+        assert!(
+            e.contains("has none (secondstepmask and thirdstepmask"),
+            "{e}"
+        );
+        assert!(!e.contains("--leaddbs-atlases-dir"), "{e}");
+        for other in [
+            RunOptions {
+                brainshift_mask: options::BrainshiftMask::Coarse,
+                ..opts.clone()
+            },
+            RunOptions {
+                brainshift: false,
+                ..opts.clone()
+            },
+            RunOptions {
+                stages: vec![Stage::Preprocess],
+                ..opts.clone()
+            },
+        ] {
+            assert_eq!(brainshift::run_level_error(&other), None);
+        }
     }
 
     #[test]
