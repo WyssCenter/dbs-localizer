@@ -333,7 +333,10 @@ fn the_editor_undoes_and_redoes_every_table_edit() {
     assert!(ed.redo());
     assert_eq!(ed.record().corrections[1].radius_mm, 18.1);
     ed.set_radius(1, 2.0, false);
+    assert_eq!(ed.record().corrections[1].radius_mm, 2.0);
+    ed.set_radius(1, 0.2, false);
     assert_eq!(ed.record().corrections[1].radius_mm, RADIUS_MIN_MM);
+    assert_eq!(RADIUS_MIN_MM, 1.0);
     ed.set_stiffness(25.0, false);
     assert_eq!(ed.record().stiffness, STIFFNESS_MAX);
     ed.set_field_spacing(0.1, false);
