@@ -1,135 +1,108 @@
 # Glossary
 
-The words this documentation uses. Labels in *italics* are those of the application.
+The words this documentation uses, in the sense of [ANTs](https://github.com/ANTsX/ANTs) and
+[ITK](https://itk.org).
 
 ```{glossary}
-Anchor
-  The first pre-operative scan of a subject, usually the T1-weighted MRI. Every other scan of the
-  subject is aligned to it. See [Basic ideas](guide/concepts.md).
+Adapter
+  A GPU as the graphics driver presents it, for example "NVIDIA RTX A4000". A machine can have
+  several. See [Which GPU is used](guide/gpu.md#which-gpu-is-used).
 
-Approval
-  The state of a step that you have checked. An approved step is kept by later command-line runs
-  instead of being computed again. It is stored in `locks/<step>.json`. See
-  [Running steps again](guide/rerun.md).
+Affine
+  A linear transform with 12 parameters: rotation, translation, scaling and shearing. ITK
+  stores it as a 3 × 3 matrix, a translation and a centre of rotation.
 
-Atlas set
-  A collection of brain structures shown in the 3D viewer and used for the overlap statistics of a
-  VTA, for example DISTAL Minimal or AHEAD. See
-  [Atlases, templates and backdrops](guide/atlases-templates.md).
+ANTsImage
+  The image class of [ANTsPy](https://github.com/ANTsX/ANTsPy): voxel data with its spacing,
+  origin and direction. FastWarp accepts it directly. See [Images](guide/images.md).
 
-Backdrop
-  The image shown on the slices of the 3D viewer: the template, the subject's normalized scans or a
-  downloaded high-resolution image.
+Capacity check
+  The test, before a {term}`SyN` registration starts, of whether the {term}`registration grid`
+  fits the GPU's memory budget and the largest buffer the device allows. See [What fits](guide/gpu.md#what-fits).
 
-BIDS
-  The Brain Imaging Data Structure, the folder layout for neuroimaging data that Lead-DBS and Wyss
-  DBS Localizer use. Scans live under `rawdata/`, computed results under `derivatives/`.
+Centre of mass
+  The intensity-weighted mean position of an image. Translating the moving image's centre of
+  mass onto the fixed image's is the usual start of a registration, as
+  `antsRegistration --initial-moving-transform [fixed,moving,1]` does.
 
-Brain-shift correction
-  A correction for the movement of the brain between the pre-operative and post-operative scans
-  (step `brainshift`), as Lead-DBS's *subcortical refine*: an affine registration of the post-op
-  image to the anchor inside the subcortical region. Off by default; `--brainshift` turns it on.
-  The file `…_desc-scrf.mat` switches the correction on.
+Channel
+  One image of a set that is registered together, for example a T1-weighted and a T2-weighted
+  scan of the same subject. FastWarp registers any number of channels.
 
 Coregistration
-  Aligning the scans of one subject with each other, here every scan with the {term}`anchor`, with
-  a rigid transform (step `coreg`).
+  Aligning two images of the same subject, for example a CT onto an MRI scan, usually with a
+  {term}`rigid` transform.
 
-Connectome
-  A normative model of the brain's fibre tracts (structural) or of correlated activity
-  (functional), built from many people. Needed for fibre filtering and network mapping. See
-  [Connectomes](guide/connectomes.md).
+Composite transform
+  One file that holds a chain of transforms applied in order. FastWarp writes
+  `Composite.h5`, an {term}`affine` followed by a {term}`displacement field`, and its inverse.
 
-Electric field
-  The field that a stimulation setting creates around the lead, computed from the contacts, the
-  amplitudes and the tissue conductivity. The {term}`VTA` is derived from it.
+Cost-function masking
+  Leaving a region out of a registration's metric with a mask: voxels outside the mask add no
+  value and no gradient, so a lesion or a resection cavity does not drive the deformation. ANTs
+  takes the masks as `--masks [fixedMask,movingMask]`. See [Masks](guide/normalization.md#masks).
 
-Electrode model
-  The type of lead that was implanted, for example *Medtronic 3389*. 73 models are in the
-  catalogue; the contacts are placed from the model's geometry.
+Cross-correlation
+  The similarity measure of the {term}`SyN` stage: the correlation of the two images'
+  intensities in a small window around each voxel. It works when both images have the same
+  contrast. ANTs calls it `CC`.
 
-Engine
-  What runs the registration steps: the graphics card (*GPU (wgpu)*) or the bundled ANTs programs
-  on the processor (*ANTs (CPU)*); *Auto* chooses. See [Engine](guide/pipeline.md#engine).
+Displacement field
+  A transform given as one vector per voxel: the shift, in millimetres, of each point.
 
-Fibre filtering
-  A group analysis that finds the fibres of a structural {term}`connectome` whose activation goes
-  with a better or worse clinical outcome.
+Fixed image
+  The image that another one is aligned to, for example a template. Its space is the output
+  space of a registration.
 
-Head and tail
-  The two markers of a lead: the head is the centre of the deepest contact level, the tail the
-  4th contact level from the bottom (the top level on leads with fewer levels).
+Graphics API
+  The interface between a program and the GPU driver: Vulkan, Metal or DirectX 12. wgpu, which
+  FastWarp uses, also calls it a backend.
 
-Label
-  The name of one set of stimulation settings of a subject, for example a visit or a programming
-  session.
+LPS
+  The coordinate convention of ITK and ANTs: x grows towards the patient's left, y towards
+  posterior, z towards superior. NIfTI files and nibabel use RAS, in which x and y have the
+  opposite sign.
 
-Lead Group
-  The group analysis of Lead-DBS. Wyss DBS Localizer writes its group file in the Lead Group
-  format. See [Group analysis](guide/group.md).
+Mattes mutual information
+  The similarity measure of the rigid and affine stages. It measures how well the intensities
+  of one image predict those of the other, so it also works between different contrasts, such
+  as CT and MRI. ANTs calls it `MI`.
 
-Lead-DBS
-  The MATLAB toolbox for localizing and visualizing DBS electrodes (Horn et al. 2019) whose
-  workflow and file formats Wyss DBS Localizer follows.
+Moving image
+  The image that is aligned to the {term}`fixed image`, for example a subject's scan.
 
-Lead-Tutor
-  A service of the Lead-DBS team with expert reconstructions of 10 public patients, used to check
-  reconstructions. See [Accuracy and Lead-Tutor](guide/lead-tutor.md).
+Recipe
+  The schedule of a registration: the start, the stages, and the iterations, resolution levels,
+  smoothing and metric settings of each stage. See [Recipes](guide/recipes.md).
 
-Methods text
-  The dated paragraphs, with references, that each step adds to `log/sub-<id>_desc-methods.txt`.
-  See [Methods text](guide/methods-text.md).
+Stage list
+  The form of a {term}`recipe` that names the start and the stages one by one, for example only a
+  rigid and an affine stage. See [Stage lists](guide/recipes.md#stage-lists).
 
-MNI space
-  The space of the MNI152 brain templates. The default template is MNI152NLin2009bAsym.
+Registration grid
+  The isotropic grid, with `iso_mm` spacing, on which {func}`~fastwarp.register_syn` registers.
+  See [The registration grid](guide/normalization.md#the-registration-grid).
 
-N4
-  N4 bias-field correction (Tustison et al. 2010), which removes slow brightness changes across a
-  scan (step `preprocess`).
-
-Native space
-  The space of the subject's own scans after coregistration to the {term}`anchor`
-  (`space-anchorNative` in file names).
-
-Network mapping
-  A group analysis that relates the connectivity maps of the patients' stimulations to a clinical
-  variable.
-
-Normalization
-  Warping the subject's anatomy non-linearly into {term}`template space` (step `normalize`).
-
-PaCER
-  A method that reconstructs DBS leads from a post-operative CT alone (Husch et al. 2017). An
-  optional component under its own licence.
-
-Roll
-  The rotation of a directional lead about its own axis, estimated by the orientation step or set
-  by hand.
-
-Scene
-  The file `reconstruction/viz/scene_manifest.json` that the 3D viewer opens: template, leads,
-  atlases and backdrops of a subject.
-
-Subject
-  One patient of a dataset, stored as `sub-<id>`.
-
-Sweet spot
-  A group analysis that maps the voxels where stimulation goes with a better (sweet spot) or worse
-  (sour spot) clinical outcome.
+Rigid
+  A transform with six parameters: three rotations and three translations. It keeps distances
+  and angles, so it suits two images of the same head.
 
 SyN
-  Symmetric normalization, the non-linear registration method of ANTs (Avants et al. 2008)
-  used by the normalization.
+  Symmetric normalization, the deformable registration of ANTs (Avants et al. 2008). It
+  deforms both images towards a midpoint and keeps the deformation smooth and invertible, so
+  that every registration also gives its inverse.
 
-Template space
-  The space of the normalization template; results there can be compared across patients and with
-  atlases.
+T1w, T2w
+  T1-weighted and T2-weighted MRI scans, the two most common contrasts of structural brain
+  MRI.
 
-TRAC/CORE
-  The reconstruction method that traces the lead's centreline through axial slices (TRAC) and
-  locates the lead's metal along that line to place the markers from the electrode model (CORE).
+Template
+  An average brain image in a standard space, such as the MNI 2009 templates. Registering
+  images onto a template puts them in one common space.
 
-VTA
-  Volume of activated tissue: the region around the active contacts in which a stimulation setting
-  is expected to activate axons. See [Stimulation](guide/stimulation.md).
+Winsorize
+  Clip the darkest and brightest voxels to fixed quantiles of the intensity distribution (in
+  {func}`~fastwarp.register_syn` always the 0.005 and 0.995 quantiles; in
+  {func}`~fastwarp.linear_session` only when asked), then rescale the intensities to [0, 1], so
+  that a few extreme voxels do not dominate the metric.
 ```

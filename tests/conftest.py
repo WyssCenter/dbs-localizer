@@ -1,53 +1,44 @@
 # SPDX-FileCopyrightText: 2026 Wyss Center for Bio and Neuroengineering
-# SPDX-License-Identifier: GPL-3.0-only
-
-"""Pytest: optional Lead-Tutor BIDS at ``HPDATA_LEADTUTOR`` (see ``test_lead_tutor_integration``)."""
+# SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 import pytest
 
-
-def discover_bids_root(candidates: list[Path]) -> Path | None:
-    """
-    Return directory containing ``dataset_description.json``, trying each path
-    and a ``LeadTutor/`` child (common after unzipping OSF).
-    """
-    for c in candidates:
-        if c is None:
-            continue
-        c = c.expanduser().resolve()
-        if not c.exists():
-            continue
-        for r in (c, c / "LeadTutor"):
-            if (r / "dataset_description.json").is_file():
-                return r
-    return None
+os.environ["ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS"] = "1"
 
 
-def lead_tutor_root_from_env() -> Path | None:
-    """``HPDATA_LEADTUTOR``, or ``None`` when it is unset."""
-    env = os.environ.get("HPDATA_LEADTUTOR", "").strip()
-    if not env:
-        return None
-    return discover_bids_root([Path(env)])
+def _env(name: str) -> str:
+    value = os.environ.get(name)
+    if value is None:
+        value = os.environ.get(name.replace("FASTWARP_", "DBSLOC_", 1), "")
+    return value
 
 
-@pytest.fixture
-def lead_tutor_root() -> Path:
-    root = lead_tutor_root_from_env()
-    if root is None:
-        pytest.skip(
-            "Lead-Tutor BIDS not found. Set HPDATA_LEADTUTOR to the folder "
-            "that contains dataset_description.json (e.g. .../LeadTutor/LeadTutor)."
-        )
-    return root
+def _flag(name: str) -> bool:
+    return _env(name).strip().lower() in {"1", "true", "yes"}
 
 
-def pytest_configure(config: pytest.Config) -> None:
-    config.addinivalue_line(
-        "markers", "integration: needs local data (HPDATA_LEADTUTOR, Lead-Tutor BIDS)"
-    )
+def pytest_sessionstart(session: pytest.Session) -> None:
+    if _flag("FASTWARP_GPU_REQUIRE_ADAPTER"):
+        import fastwarp as g
+
+        if not g.gpu_available():
+            pytest.exit("FASTWARP_GPU_REQUIRE_ADAPTER is set but no usable GPU adapter opens", 1)
+    if _flag("FASTWARP_REQUIRE_ANTSPY"):
+        try:
+            import ants  # noqa: F401
+        except ImportError as e:
+            pytest.exit(f"FASTWARP_REQUIRE_ANTSPY is set but ANTsPy does not import: {e}", 1)
+
+
+@pytest.fixture(scope="session")
+def baseline(tmp_path_factory):
+    import fastwarp as g
+    from test_register import SHIFT_MM, SPACING, phantom
+
+    out = tmp_path_factory.mktemp("baseline") / "sub_"
+    info = g.register_syn(phantom(), phantom(SHIFT_MM), out, iso_mm=SPACING, write_warped=True)
+    return out, info

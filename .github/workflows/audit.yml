@@ -1,89 +1,63 @@
-name: Audit
+name: audit
 
 on:
   push:
     branches: [main]
     paths:
-      - "uv.lock"
-      - "pyproject.toml"
       - "Cargo.lock"
       - "Cargo.toml"
       - "crates/*/Cargo.toml"
-      - "crates/*/Cargo.lock"
-      - "fastwarp/Cargo.lock"
-      - "fastwarp/Cargo.toml"
-      - "fastwarp/crates/*/Cargo.toml"
-      - "fastwarp/deny.toml"
       - "deny.toml"
       - "rust-toolchain.toml"
+      - "uv.lock"
+      - "pyproject.toml"
+      - "scripts/itk_fixtures/uv.lock"
+      - "scripts/itk_fixtures/pyproject.toml"
       - ".github/workflows/**"
   pull_request:
-    branches: [main]
     paths:
-      - "uv.lock"
-      - "pyproject.toml"
       - "Cargo.lock"
       - "Cargo.toml"
       - "crates/*/Cargo.toml"
-      - "crates/*/Cargo.lock"
-      - "fastwarp/Cargo.lock"
-      - "fastwarp/Cargo.toml"
-      - "fastwarp/crates/*/Cargo.toml"
-      - "fastwarp/deny.toml"
       - "deny.toml"
       - "rust-toolchain.toml"
+      - "uv.lock"
+      - "pyproject.toml"
+      - "scripts/itk_fixtures/uv.lock"
+      - "scripts/itk_fixtures/pyproject.toml"
       - ".github/workflows/**"
   schedule:
-    - cron: "23 5 * * 1"
+    - cron: "41 5 * * 1"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
-
 jobs:
-  python:
-    name: uv audit
-    runs-on: ubuntu-slim
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: true
-          version: "0.13.6"
-
-      - run: uv audit --frozen --preview-features audit-command
-
   rust:
     name: cargo deny
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Workspace
-        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           command: check advisories bans licenses sources
           arguments: --locked --config deny.toml --all-features
 
-      - name: Browser client (own lockfile)
-        if: ${{ !cancelled() }}
-        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+  python:
+    name: uv audit
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          manifest-path: crates/dbsloc-web/Cargo.toml
-          command: check advisories bans licenses sources
-          arguments: --locked --config deny.toml --all-features
-
-      - name: fastwarp subtree (own lockfile)
-        if: ${{ !cancelled() }}
-        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
-        with:
-          manifest-path: fastwarp/Cargo.toml
-          command: check advisories bans licenses sources
-          arguments: --locked --config fastwarp/deny.toml --all-features
+          version: "0.13.7"
+      - run: uv audit --frozen --preview-features audit-command
+      - run: uv audit --frozen --preview-features audit-command
+        working-directory: scripts/itk_fixtures

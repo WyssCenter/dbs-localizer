@@ -1,49 +1,47 @@
 # Reference
 
-Look-up pages: the command line, where results are stored, every run option and environment
-variable, and the terms the documentation uses.
+Look-up pages: the full API, every environment variable, every exception, and the terms the
+documentation uses. The most-used entries are {func}`~fastwarp.register_syn`,
+{func}`~fastwarp.linear_session`, {func}`~fastwarp.apply_transforms` and
+{func}`~fastwarp.fits_gpu`.
 
 ::::{grid} 1 2 2 2
 :gutter: 3
 
-:::{grid-item-card} {fas}`terminal` Command line
-:link: cli
+:::{grid-item-card} {fas}`code` API reference
+:link: api
 :link-type: doc
 
-Every `dbsloc` command, the options of `dbsloc run`, exit codes and environment variables.
+Every public function, class, constant and exception, with its parameters.
 :::
 
-:::{grid-item-card} {fas}`folder-tree` Outputs and file layout
-:link: outputs
+:::{grid-item-card} {fas}`sliders` Environment variables
+:link: environment
 :link-type: doc
 
-The results folder of a subject, and the files kept outside the dataset.
+The variables that choose the GPU, set the memory budget, and control the tests.
 :::
 
-:::{grid-item-card} {fas}`sliders` Run reference
-:link: RUN_REFERENCE
+:::{grid-item-card} {fas}`triangle-exclamation` Errors
+:link: errors
 :link-type: doc
 
-All run options, environment variables, viewer modes and their precedence, in detail.
+Every exception, when it is raised, and what to do about it.
 :::
 
 :::{grid-item-card} {fas}`spell-check` Glossary
 :link: glossary
 :link-type: doc
 
-Anchor, approval, normalization, VTA, connectome and the other terms.
+Fixed and moving images, SyN, mutual information, winsorizing and other terms.
 :::
 ::::
-
-The behaviour of every step is written down in the
-[specifications](https://github.com/WyssCenter/dbs-localizer/tree/main/specs), starting with
-[`specs/00_overview.md`](https://github.com/WyssCenter/dbs-localizer/blob/main/specs/00_overview.md).
 
 ```{toctree}
 :hidden:
 
-cli
-outputs
-RUN_REFERENCE
+api
+environment
+errors
 glossary
 ```
