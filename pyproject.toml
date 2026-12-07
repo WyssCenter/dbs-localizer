@@ -23,6 +23,7 @@ pythonpath = ["."]
 markers = [
     "integration: local Lead-Tutor BIDS (HPDATA_LEADTUTOR)",
     "network: test hits the network (opt-in; not for CI by default)",
+    "slicer: needs 3D Slicer with the SlicerNetstim extension (opt-in; skipped when absent)",
     "slow: long external/binary workload; excluded from pre-commit (full run in pytest / CI)",
 ]
 

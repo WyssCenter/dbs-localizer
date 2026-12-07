@@ -57,12 +57,14 @@ fn resampling_keeps_the_end_by_the_half_step_rule() {
     assert_eq!(xs, vec![0.0, 1.0, 2.0, 3.3]);
     let b = resample_polyline(&[[0.0; 3], [2.0, 0.0, 0.0], [2.0, 1.7, 0.0]], 1.0);
     assert_eq!(b.len(), 5);
-    assert!(close(b[3], [2.0, 1.0, 0.0], 1e-9));
+    assert!(close(b[3], [2.0, 0.85, 0.0], 1e-9));
     assert!(close(b[4], [2.0, 1.7, 0.0], 1e-9));
     assert_eq!(
-        resample_polyline(&[[0.0; 3], [0.3, 0.0, 0.0]], 1.0).len(),
-        1
+        resample_polyline(&[[0.0; 3], [0.7, 0.0, 0.0]], 1.0),
+        vec![[0.7, 0.0, 0.0]]
     );
+    let c = resample_polyline(&[[0.0; 3], [1.2, 0.0, 0.0]], 1.0);
+    assert_eq!(c, vec![[0.0; 3], [1.2, 0.0, 0.0]]);
     assert!(resample_polyline(&[], 1.0).is_empty());
 }
 
