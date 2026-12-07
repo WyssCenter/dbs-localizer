@@ -422,7 +422,7 @@ Data: open-DBS (CT and post-op MRI), the ten Lead-Tutor subjects (CT), and a syn
 | `ants_scrf` masks (O2) | The coarse mask is always available (§3.3a), so `ants_scrf` never skips for a missing mask; the earlier fallback (warning, `"unavailable"`) is no longer needed (§12). |
 | Pass-rule floor (O3) | max(spread, 0.05 mm) at the mask voxels, max(spread, 0.10 mm) at the contacts (§14). |
 
-**GUI choices (2026-12-05, not fixed by this spec before; made with the GUI part).**
+**GUI choices (2026-12-05, made with the GUI part; accepted by the owner 2026-12-07).**
 
 | Topic | Choice |
 |---|---|

@@ -162,7 +162,7 @@ The tab shows the template (or, in the native frame, the anchor image) in three 
 subject image through the corrected normalization, the template as an overlay and the outlines of
 the chosen atlas set (DISTAL Minimal by default). The tools are *Smudge*, *Draw* (to or from the
 nearest structure, or to a line you draw), *Point to point*, *Shrink / Expand* and *Fixed point*;
-the corrections table edits each correction's name, radius and whether it is included, and
+the corrections table edits each correction's name, radius (1 to 50 mm) and whether it is included, and
 *Undo* / *Redo* step through every change. *Frame* switches between *Template space* and *Native
 space* and carries the corrections to the other frame; the result counts as unsaved until it is
 saved. *Save*, *Save and approve* and *Revert to automatic normalization* do the same as the

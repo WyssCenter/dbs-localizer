@@ -609,7 +609,7 @@ fn every_error_of_the_record_and_the_normalization_has_its_message() {
     let e = save(&c.sub, &c.opts, &mut |_| {}).unwrap_err().to_string();
     assert_eq!(
         e,
-        "refine: E_REFINE_landmarks: correction point_2: radius 60 mm outside 5–50 mm"
+        "refine: E_REFINE_landmarks: correction point_2: radius 60 mm outside 1–50 mm"
     );
     bad.corrections[0].radius_mm = 15.0;
     bad.corrections[0].kind = "nudge".into();

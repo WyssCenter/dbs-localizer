@@ -26,7 +26,7 @@ use crate::protocol::StageOutcome;
 use crate::stages::Stage;
 
 pub const RECORD_VERSION: u64 = 1;
-pub const RADIUS_MIN_MM: f64 = 5.0;
+pub const RADIUS_MIN_MM: f64 = 1.0;
 pub const RADIUS_MAX_MM: f64 = 50.0;
 pub const STIFFNESS_DEFAULT: f64 = 0.1;
 pub const STIFFNESS_MAX: f64 = 20.0;
@@ -440,7 +440,7 @@ pub fn landmarks(record: &Record) -> PipelineResult<Vec<Landmark>> {
         }
         if !(RADIUS_MIN_MM..=RADIUS_MAX_MM).contains(&c.radius_mm) {
             return Err(fail(format!(
-                "refine: E_REFINE_landmarks: correction {}: radius {} mm outside 5–50 mm",
+                "refine: E_REFINE_landmarks: correction {}: radius {} mm outside 1–50 mm",
                 c.name, c.radius_mm
             )));
         }
