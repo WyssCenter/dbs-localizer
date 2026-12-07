@@ -883,8 +883,18 @@ fn the_review_finds_the_post_op_images_and_the_recorded_summary() {
             mask: Some(BrainshiftMask::None),
             shift_mean_mm: Some(0.25),
             shift_max_mm: Some(0.5),
+            mask_source: None,
+            mask_dir: None,
         })
     );
+    std::fs::write(
+        &log,
+        r#"{"mask": "coarse", "mask_source": "leaddbs", "mask_files": ["/lead/subcortical/secondstepmask.nii"]}"#,
+    )
+    .unwrap();
+    let lead = review_summary(&log).unwrap();
+    assert_eq!(lead.mask_source, Some(MaskSource::LeadDbs));
+    assert_eq!(lead.mask_dir, Some(PathBuf::from("/lead/subcortical")));
     std::fs::write(&log, r#"{"approval": 0}"#).unwrap();
     let bare = review_summary(&log).unwrap();
     assert_eq!(bare.shift_max_mm, None);
@@ -916,6 +926,40 @@ fn the_mask_check_names_the_first_missing_mask() {
         missing_mask(Some(&lead), None, BrainshiftMask::CoarseFine),
         None
     );
+}
+
+#[test]
+fn the_fine_step_needs_leaddbs_masks() {
+    let dir = tempfile::tempdir().unwrap();
+    let _own = subcortical_mask::test_resources_root(dir.path().join("resources_root"));
+    let lead = dir.path().join("leaddbs");
+    let mut opts = RunOptions::new(dir.path(), "1");
+    opts.brainshift_mask = BrainshiftMask::CoarseFine;
+    let own = resolved_masks(None, None);
+    assert_eq!(own.source, MaskSource::Dbsloc);
+    assert!(fine_needs_leaddbs(&own, BrainshiftMask::CoarseFine));
+    assert!(!fine_needs_leaddbs(&own, BrainshiftMask::Coarse));
+    assert!(!fine_needs_leaddbs(&own, BrainshiftMask::None));
+    let e = check_fine_masks(&opts, MASK_SPACE).unwrap_err().to_string();
+    assert!(e.contains("brainshift: E_SCRF_fine:"), "{e}");
+    assert!(e.contains("--leaddbs-atlases-dir"), "{e}");
+    opts.leaddbs_atlases_dir = Some(lead.clone());
+    assert!(check_fine_masks(&opts, MASK_SPACE).is_err());
+    let masks = lead
+        .join("templates")
+        .join("space")
+        .join(MASK_SPACE)
+        .join("subcortical");
+    std::fs::create_dir_all(&masks).unwrap();
+    std::fs::write(masks.join("secondstepmask.nii.gz"), b"x").unwrap();
+    std::fs::write(masks.join("thirdstepmask.nii.gz"), b"x").unwrap();
+    let found = resolved_masks(Some(&lead), None);
+    assert_eq!(found.source, MaskSource::LeadDbs);
+    assert!(!fine_needs_leaddbs(&found, BrainshiftMask::CoarseFine));
+    assert!(check_fine_masks(&opts, MASK_SPACE).is_ok());
+    opts.leaddbs_atlases_dir = None;
+    opts.brainshift_mask = BrainshiftMask::Coarse;
+    assert!(check_fine_masks(&opts, MASK_SPACE).is_ok());
 }
 
 #[test]

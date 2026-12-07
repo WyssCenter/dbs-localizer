@@ -46,7 +46,8 @@ dbsloc run my-study 01 --brainshift   # with brain-shift correction
 The step names for `--stages` are, in order: `bids`, `preprocess`, `precoreg`, `coreg`,
 `normalize`, `brainshift`, `refine`, `reconstruct`, `orientation`, `vat`, `visualize`. `brainshift` (the
 brain-shift correction) is off by default and skipped; `--brainshift` turns it on, and so does
-naming it in `--stages`. `refine` (Refine normalization) is skipped by `dbsloc run`; a saved
+naming it in `--stages`. The program's own subcortical masks offer the coarse step only; the run
+option `brainshift_mask` `coarse_fine` needs Lead-DBS's masks (`--leaddbs-atlases-dir`). `refine` (Refine normalization) is skipped by `dbsloc run`; a saved
 refinement is applied with `dbsloc norm refine` (below). [The processing steps](guide/steps.md) describes each.
 
 When a display is available, `dbsloc run` opens the registration review and the 3D scene like the

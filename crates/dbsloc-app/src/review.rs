@@ -11,7 +11,10 @@ use dbsloc_pipeline::{
     apply_decisions, slide_approved, slide_rejected, PngWriter, ReviewHook, ReviewOutcome,
     ReviewRequest,
 };
-use dbsloc_ui::{BrainshiftMaskChoice, BRAINSHIFT_MASK_HOVER, BRAINSHIFT_MASK_LABEL};
+use dbsloc_ui::{
+    BrainshiftMaskChoice, BRAINSHIFT_FINE_UNAVAILABLE, BRAINSHIFT_MASKS_SOURCE_HOVER,
+    BRAINSHIFT_MASK_HOVER, BRAINSHIFT_MASK_LABEL,
+};
 use dbsloc_viz::checkreg_app::{CheckregReviewPanel, ReviewMode};
 use dbsloc_viz::checkreg_view::ReviewDecision;
 use eframe::egui;
@@ -101,6 +104,25 @@ pub fn brainshift_shift_text(
         Some((mean, max)) => format!("Computed shift: mean {mean:.2} mm, largest {max:.2} mm"),
         None => "Computed shift: not recorded".to_owned(),
     }
+}
+
+fn brainshift_own_masks(summary: Option<&dbsloc_pipeline::brainshift::ReviewSummary>) -> bool {
+    summary.and_then(|s| s.mask_source)
+        != Some(dbsloc_pipeline::subcortical_mask::MaskSource::LeadDbs)
+}
+
+pub fn brainshift_masks_line(
+    summary: Option<&dbsloc_pipeline::brainshift::ReviewSummary>,
+) -> Option<String> {
+    let s = summary?;
+    if s.mask == Some(dbsloc_pipeline::options::BrainshiftMask::None) {
+        return None;
+    }
+    let source = s.mask_source?;
+    Some(crate::panels::brainshift_masks_source_text(
+        source == dbsloc_pipeline::subcortical_mask::MaskSource::Dbsloc,
+        s.mask_dir.as_deref(),
+    ))
 }
 
 pub fn review_header(stage: Stage, subj_id: &str) -> String {
@@ -237,6 +259,7 @@ impl BrainshiftReview {
     fn read(method_log: &std::path::Path) -> BrainshiftReview {
         let summary = dbsloc_pipeline::brainshift::review_summary(method_log);
         let mask = summary
+            .as_ref()
             .and_then(|s| s.mask)
             .and_then(|m| BrainshiftMaskChoice::from_value(m.as_str()))
             .unwrap_or_default();
@@ -746,13 +769,18 @@ fn brainshift_controls(
         ui.separator();
         ui.add(egui::Label::new(format!("{BRAINSHIFT_MASK_LABEL}:")).selectable(false))
             .on_hover_text(BRAINSHIFT_MASK_HOVER);
+        let own = brainshift_own_masks(bs.summary.as_ref());
         ui.add_enabled_ui(waiting, |ui| {
             egui::ComboBox::from_id_salt("review_brainshift_mask")
                 .selected_text(bs.mask.label())
                 .show_ui(ui, |ui| {
                     for choice in BrainshiftMaskChoice::ALL {
-                        ui.selectable_value(&mut bs.mask, choice, choice.label())
-                            .on_hover_text(choice.hover());
+                        let offered = !(own && choice == BrainshiftMaskChoice::CoarseFine);
+                        ui.add_enabled_ui(offered, |ui| {
+                            ui.selectable_value(&mut bs.mask, choice, choice.label())
+                                .on_hover_text(choice.hover())
+                                .on_disabled_hover_text(BRAINSHIFT_FINE_UNAVAILABLE);
+                        });
                     }
                 })
                 .response
@@ -765,6 +793,14 @@ fn brainshift_controls(
             .on_disabled_hover_text(BRAINSHIFT_RECOMPUTE_AFTER_RUN)
             .clicked();
     });
+    if let Some(text) = brainshift_masks_line(bs.summary.as_ref()) {
+        ui.add(
+            egui::Label::new(egui::RichText::new(text).small().color(pal.text_muted))
+                .wrap()
+                .selectable(false),
+        )
+        .on_hover_text(BRAINSHIFT_MASKS_SOURCE_HOVER);
+    }
     ui.add(
         egui::Label::new(
             egui::RichText::new(format!("Reject: {BRAINSHIFT_REJECT_TEXT}"))
@@ -1341,6 +1377,42 @@ mod tests {
             owner(),
         );
         panel
+    }
+
+    #[test]
+    fn the_brainshift_review_names_the_masks_and_keeps_the_fine_step_for_leaddbs_masks() {
+        use dbsloc_pipeline::brainshift::ReviewSummary;
+        use dbsloc_pipeline::options::BrainshiftMask;
+        use dbsloc_pipeline::subcortical_mask::MaskSource;
+        let own = ReviewSummary {
+            mask: Some(BrainshiftMask::Coarse),
+            shift_mean_mm: None,
+            shift_max_mm: None,
+            mask_source: Some(MaskSource::Dbsloc),
+            mask_dir: Some(PathBuf::from("resources")),
+        };
+        assert!(brainshift_own_masks(Some(&own)));
+        let line = brainshift_masks_line(Some(&own)).expect("line");
+        assert!(line.starts_with("Program's own masks, built from the AHEAD and MASSP 2.0 atlases"));
+        let lead = ReviewSummary {
+            mask_source: Some(MaskSource::LeadDbs),
+            mask_dir: Some(PathBuf::from("lead").join("subcortical")),
+            ..own.clone()
+        };
+        assert!(!brainshift_own_masks(Some(&lead)));
+        let line = brainshift_masks_line(Some(&lead)).expect("line");
+        assert!(line.starts_with("Lead-DBS's masks (from lead"), "{line}");
+        let none = ReviewSummary {
+            mask: Some(BrainshiftMask::None),
+            ..own.clone()
+        };
+        assert_eq!(brainshift_masks_line(Some(&none)), None);
+        let old = ReviewSummary {
+            mask_source: None,
+            ..own
+        };
+        assert!(brainshift_own_masks(Some(&old)));
+        assert_eq!(brainshift_masks_line(Some(&old)), None);
     }
 
     #[test]

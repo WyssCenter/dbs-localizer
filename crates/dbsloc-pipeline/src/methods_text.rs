@@ -36,6 +36,16 @@ pub const REF_BANIASADI: &str = "Baniasadi M, Proverbio D, Gonçalves J, Hertel 
 pub const REF_BUTENKO: &str = "Butenko K, Bahls C, Schröder M, Köhling R, van Rienen U (2020) OSS-DBS: Open-source simulation platform for deep brain stimulation with a comprehensive automated modeling. PLoS Comput Biol 16(7):e1008023. doi:10.1371/journal.pcbi.1008023.";
 
 const ENGINE_ANTS: &str = "the Advanced Normalization Tools (ANTs) programs";
+pub const REF_ALKEMADE_2020: &str = "Alkemade A, Mulder MJ, Groot JM, et al. (2020) The Amsterdam Ultra-high field adult lifespan database (AHEAD): A freely available multimodal 7 Tesla submillimeter magnetic resonance imaging database. NeuroImage 221:117200. doi:10.1016/j.neuroimage.2020.117200.";
+pub const REF_BAZIN_2020: &str = "Bazin P-L, Alkemade A, Mulder MJ, Henry AG, Forstmann BU (2020) Multi-contrast anatomical subcortical structures parcellation. eLife 9:e59430. doi:10.7554/eLife.59430.";
+pub const REF_BAZIN_2024: &str = "Bazin P-L, Forstmann BU, Alkemade A, Miletic S (2024) MASSP 2.0 Lifespan Probabilistic Atlas. University of Amsterdam. Dataset. doi:10.21942/uva.27291579.v2.";
+const OWN_MASKS_PHRASE: &str = "built from the AHEAD atlas masks of the globus pallidus, subthalamic nucleus, red nucleus and substantia nigra (Alkemade et al. 2020) and the MASSP 2.0 atlas maps of the thalamus and striatum (Bazin et al. 2020, 2024)";
+
+fn push_own_mask_refs(refs: &mut Vec<&'static str>) {
+    for r in [REF_ALKEMADE_2020, REF_BAZIN_2020, REF_BAZIN_2024] {
+        push_unique(refs, r);
+    }
+}
 pub const REF_OXENFORD_2024: &str = "Oxenford S, Ríos AS, Hollunder B, et al. (2024) WarpDrive: Improving spatial normalization using manual refinements. Med Image Anal 92:103041. doi:10.1016/j.media.2023.103041.";
 pub const REF_SHUSHARINA_SHARP_2012: &str = "Shusharina N, Sharp G (2012) Analytic regularization of landmark-based image registration (Gaussian radial basis functions). Phys Med Biol.";
 pub const REF_HUNSCHE_2024: &str = "Hunsche S, Fedders D, Hellerbach A, Eichner M, et al. (2024) General algorithm applicability in determining DBS lead orientation: adapting 2D and 3D X-ray techniques for SenSight leads. Stereotact Funct Neurosurg 102(2):120–126. doi:10.1159/000535716.";
@@ -584,8 +594,11 @@ pub fn normalize(rec: &Value, anchor: Option<&str>) -> Option<Paragraph> {
     let scrf = method && rec["ants_scrf"].as_bool() == Some(true);
     if scrf {
         let mask = match text(&rec["mask_source"]) {
-            Some("leaddbs") => "the coarse subcortical mask distributed with Lead-DBS",
-            _ => "a coarse subcortical mask of the template",
+            Some("leaddbs") => "the coarse subcortical mask distributed with Lead-DBS".to_owned(),
+            Some("dbsloc") => {
+                format!("the coarse subcortical mask of Wyss DBS Localizer, {OWN_MASKS_PHRASE}")
+            }
+            _ => "a coarse subcortical mask of the template".to_owned(),
         };
         paragraph.push_str(&format!(
             " A further SyN stage then refined the deformation using only the template region \
@@ -608,6 +621,9 @@ pub fn normalize(rec: &Value, anchor: Option<&str>) -> Option<Paragraph> {
     }
     if scrf || leaddbs_syn {
         push_unique(&mut refs, REF_HORN_KUEHN_2015);
+    }
+    if scrf && text(&rec["mask_source"]) == Some("dbsloc") {
+        push_own_mask_refs(&mut refs);
     }
     if let Some(engine) = engine_phrase(token, "registration engine", rec) {
         paragraph.push_str(&format!(" The registration was carried out with {engine}."));
@@ -641,6 +657,20 @@ pub fn brainshift(rec: &Value) -> Option<Paragraph> {
          Lead-DBS (Horn and Kühn 2015)."
     );
     let mut refs: Vec<&'static str> = vec![REF_SCHOENECKER_2009, REF_HORN_KUEHN_2015];
+    if mask != BrainshiftMask::None {
+        match text(&rec["mask_source"]) {
+            Some("dbsloc") => {
+                paragraph.push_str(&format!(
+                    " The subcortical masks were those of Wyss DBS Localizer, {OWN_MASKS_PHRASE}."
+                ));
+                push_own_mask_refs(&mut refs);
+            }
+            Some("leaddbs") => {
+                paragraph.push_str(" The subcortical masks were those distributed with Lead-DBS.");
+            }
+            _ => {}
+        }
+    }
     let token = text(&rec["reg_backend"]).or_else(|| text(&rec["engine"]));
     if let Some(engine) = engine_phrase(token, "registration engine", rec) {
         paragraph.push_str(&format!(" The registration was carried out with {engine}."));

@@ -34,6 +34,12 @@ impl MaskSource {
             MaskSource::Dbsloc => "dbsloc",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [MaskSource::LeadDbs, MaskSource::Dbsloc]
+            .into_iter()
+            .find(|s| s.as_str() == value)
+    }
 }
 
 /// The resolved coarse and fine masks. The program's own files are named even when they do not

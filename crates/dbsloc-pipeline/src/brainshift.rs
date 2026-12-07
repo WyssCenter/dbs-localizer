@@ -734,16 +734,43 @@ fn mask_files(
     }
 }
 
+pub const FINE_NEEDS_LEADDBS: &str = "E_SCRF_fine: the coarse_fine mask needs Lead-DBS's subcortical masks; the program's own masks offer the coarse step only. Set the Lead-DBS folder (--leaddbs-atlases-dir, DBSLOC_LEADDBS_ATLASES_DIR or the Lead-DBS atlases directory of the application; specs/17) or use the mask coarse";
+
+pub fn resolved_masks(
+    leaddbs_dir: Option<&Path>,
+    template: Option<&Path>,
+) -> subcortical_mask::SubcorticalMasks {
+    let space = template.map_or_else(
+        || MASK_SPACE.to_owned(),
+        crate::template_catalog::infer_space,
+    );
+    subcortical_mask::resolve_installed(leaddbs_dir, &space)
+}
+
+pub fn fine_needs_leaddbs(
+    masks: &subcortical_mask::SubcorticalMasks,
+    mask: BrainshiftMask,
+) -> bool {
+    mask == BrainshiftMask::CoarseFine && masks.source == MaskSource::Dbsloc
+}
+
+fn check_fine_masks(opts: &RunOptions, space: &str) -> PipelineResult<()> {
+    if opts.brainshift_mask != BrainshiftMask::CoarseFine {
+        return Ok(());
+    }
+    let masks = subcortical_mask::resolve_installed(opts.leaddbs_atlases_dir.as_deref(), space);
+    if fine_needs_leaddbs(&masks, opts.brainshift_mask) {
+        return Err(fail(FINE_NEEDS_LEADDBS));
+    }
+    Ok(())
+}
+
 pub fn missing_mask(
     leaddbs_dir: Option<&Path>,
     template: Option<&Path>,
     mask: BrainshiftMask,
 ) -> Option<&'static str> {
-    let space = template.map_or_else(
-        || MASK_SPACE.to_owned(),
-        crate::template_catalog::infer_space,
-    );
-    let masks = subcortical_mask::resolve_installed(leaddbs_dir, &space);
+    let masks = resolved_masks(leaddbs_dir, template);
     mask_files(&masks, mask)
         .into_iter()
         .find(|(_, p)| !p.is_file())
@@ -1403,6 +1430,7 @@ fn compute_once(
     cancel: Option<&AtomicBool>,
     tx: Option<&mpsc::Sender<RunEvent>>,
 ) -> PipelineResult<Option<BrainshiftMask>> {
+    check_fine_masks(opts, &inputs.space)?;
     let ants = match reg.engine {
         None => Some(crate::stage_impl::require_binary(
             "antsRegistration",
@@ -1496,11 +1524,13 @@ pub fn review_paths(sub: &Subject) -> Option<crate::checkreg::BrainshiftPaths> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReviewSummary {
     pub mask: Option<BrainshiftMask>,
     pub shift_mean_mm: Option<f64>,
     pub shift_max_mm: Option<f64>,
+    pub mask_source: Option<MaskSource>,
+    pub mask_dir: Option<PathBuf>,
 }
 
 pub fn review_summary(method_log: &Path) -> Option<ReviewSummary> {
@@ -1511,6 +1541,17 @@ pub fn review_summary(method_log: &Path) -> Option<ReviewSummary> {
         mask: recorded_mask(&rec),
         shift_mean_mm: read("mean"),
         shift_max_mm: read("max"),
+        mask_source: rec
+            .get("mask_source")
+            .and_then(Value::as_str)
+            .and_then(MaskSource::parse),
+        mask_dir: rec
+            .get("mask_files")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .and_then(|p| Path::new(p).parent())
+            .map(Path::to_path_buf),
     })
 }
 

@@ -428,7 +428,7 @@ impl BrainshiftMaskChoice {
             }
             Self::CoarseFine => {
                 "A last stage is driven only by a finer mask around the subthalamic nucleus and \
-                 the pallidum."
+                 the pallidum. Needs Lead-DBS's subcortical masks."
             }
             Self::None => {
                 "The whole box around the deep brain structures drives the registration, without \
@@ -451,9 +451,17 @@ impl BrainshiftMaskChoice {
 }
 
 pub const BRAINSHIFT_MASK_LABEL: &str = "Mask";
+pub const BRAINSHIFT_OWN_MASKS_TEXT: &str = "Program's own masks, built from the AHEAD and MASSP 2.0 atlases (thalamus, striatum, pallidum, subthalamic nucleus, red nucleus, substantia nigra)";
+pub const BRAINSHIFT_MASKS_SOURCE_HOVER: &str = "The program's own masks join the AHEAD atlas masks of the globus pallidus, subthalamic nucleus, red nucleus and substantia nigra and the MASSP 2.0 atlas maps of the thalamus, caudate, putamen and nucleus accumbens with part of the template brain mask, shaped to cover the same region as Lead-DBS's masks. When the Lead-DBS atlases directory holds Lead-DBS's subcortical masks, those are used instead.";
+pub const BRAINSHIFT_FINE_HINT: &str = "For Lead-DBS's own masks and the fine step, set your Lead-DBS folder as the Lead-DBS atlases directory below.";
+pub const BRAINSHIFT_FINE_UNAVAILABLE: &str = "The fine step needs Lead-DBS's subcortical masks; the program's own masks offer the coarse step only.";
+
+pub fn brainshift_leaddbs_masks_text(folder: &str) -> String {
+    format!("Lead-DBS's masks (from {folder})")
+}
 pub const BRAINSHIFT_MASK_HOVER: &str = "Which part of the box around the deep brain structures \
      drives the registration of the post-operative image to the pre-operative anchor. The masks \
-     are the program's own, or Lead-DBS's when the Lead-DBS atlases folder below holds them.";
+     are the program's own, or Lead-DBS's when the Lead-DBS atlases directory below holds them.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MetalContrast {
