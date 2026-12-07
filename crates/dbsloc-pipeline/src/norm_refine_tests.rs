@@ -580,6 +580,23 @@ fn a_strong_small_correction_warns_about_the_fold() {
 }
 
 #[test]
+fn the_correction_radius_is_accepted_from_1_to_50_mm() {
+    for (r, ok) in [(0.9, false), (1.0, true), (50.0, true), (50.1, false)] {
+        let rec = record(
+            vec![corr(
+                "point_1",
+                "point",
+                r,
+                &sources()[..1],
+                &targets()[..1],
+            )],
+            0.1,
+        );
+        assert_eq!(landmarks(&rec).is_ok(), ok, "radius {r}");
+    }
+}
+
+#[test]
 fn every_error_of_the_record_and_the_normalization_has_its_message() {
     let c = case("errors");
     let e = save(&c.sub, &c.opts, &mut |_| {}).unwrap_err().to_string();

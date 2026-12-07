@@ -4037,6 +4037,12 @@ mod tests {
         assert_eq!(rec.landmark_count(), 1);
         rec.corrections[1].radius_mm = 60.0;
         assert!(record_landmarks(&rec).is_err());
+        rec.corrections[1].radius_mm = 0.9;
+        assert!(record_landmarks(&rec).is_err());
+        rec.corrections[1].radius_mm = 1.0;
+        assert!(record_landmarks(&rec).is_ok());
+        rec.corrections[1].radius_mm = 50.0;
+        assert!(record_landmarks(&rec).is_ok());
         rec.corrections[1].radius_mm = 12.0;
         rec.corrections[0].target.push([0.0; 3]);
         assert!(record_landmarks(&rec).is_err());
