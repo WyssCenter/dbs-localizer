@@ -323,7 +323,7 @@ pub struct RunOptions {
     #[serde(default)]
     pub vat_stats_atlas: Option<String>,
     /// Roll estimator of the `orientation` stage (`specs/20` §12): `auto`, `diode_marker_v1`,
-    /// `roll_fusion_v1`, `roll_fusion_v2` or `roll_model_v1`. A missing JSON field means `auto`.
+    /// `roll_fusion_v1`, `roll_fusion_v2`, `roll_fusion_v3` or `roll_model_v1`. A missing JSON field means `auto`.
     #[serde(
         default = "default_orientation_method",
         deserialize_with = "orientation_method_field"
@@ -1317,7 +1317,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            e.contains("orientation_method: expected auto, diode_marker_v1, roll_fusion_v1, roll_fusion_v2 or roll_model_v1, got 'fast'"),
+            e.contains("orientation_method: expected auto, diode_marker_v1, roll_fusion_v1, roll_fusion_v2, roll_fusion_v3 or roll_model_v1, got 'fast'"),
             "{e}"
         );
         let mut o = RunOptions::new("/data", "01");

@@ -40,7 +40,12 @@ pub const REF_OXENFORD_2024: &str = "Oxenford S, Ríos AS, Hollunder B, et al. (
 pub const REF_SHUSHARINA_SHARP_2012: &str = "Shusharina N, Sharp G (2012) Analytic regularization of landmark-based image registration (Gaussian radial basis functions). Phys Med Biol.";
 pub const REF_HUNSCHE_2024: &str = "Hunsche S, Fedders D, Hellerbach A, Eichner M, et al. (2024) General algorithm applicability in determining DBS lead orientation: adapting 2D and 3D X-ray techniques for SenSight leads. Stereotact Funct Neurosurg 102(2):120–126. doi:10.1159/000535716.";
 const ORIENTATION_METHOD: &str = "diode_marker_v1";
-const ORIENTATION_MODEL_METHODS: [&str; 3] = ["roll_fusion_v1", "roll_fusion_v2", "roll_model_v1"];
+const ORIENTATION_MODEL_METHODS: [&str; 4] = [
+    "roll_fusion_v1",
+    "roll_fusion_v2",
+    "roll_fusion_v3",
+    "roll_model_v1",
+];
 const NORM_METHOD_SYN: &str = "ants_syn";
 pub const MOVED_MM: f64 = 1e-6;
 

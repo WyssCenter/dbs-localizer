@@ -11,6 +11,7 @@ pub mod model;
 pub mod nnls;
 pub mod posterior;
 pub mod slice_model;
+pub mod v3;
 
 use std::time::Instant;
 
@@ -39,6 +40,8 @@ pub const METHOD: &str = "roll_fusion_v1";
 pub const METHOD_VERSION: &str = "roll_fusion_v1.3";
 pub const METHOD_V2: &str = "roll_fusion_v2";
 pub const METHOD_VERSION_V2: &str = "roll_fusion_v2.1";
+pub const METHOD_V3: &str = "roll_fusion_v3";
+pub const METHOD_VERSION_V3: &str = "roll_fusion_v3.0";
 pub const WINDOW_MARKER_ARCS_DEG: [f64; 5] = [60.0, 90.0, 120.0, 150.0, 180.0];
 pub const TILT_NUISANCE_HARMONICS: [usize; 2] = [2, 4];
 pub const TILT_NUISANCE_MIN_POLAR_DEG: f64 = 1.0;
@@ -72,6 +75,7 @@ pub const DEPENDENCE_MIN_BLOCKS: usize = 4;
 pub const HIGH_POLAR_ANGLE_DEG: f64 = 55.0;
 
 pub const FLAG_CUE_DISAGREEMENT: &str = "cue_disagreement";
+pub const FLAG_PLACEBO_LIMITED: &str = "placebo_limited";
 pub const FLAG_PIECES_INCONSISTENT: &str = "marker_pieces_inconsistent";
 pub const FLAG_CALIBRATION_LIMITED: &str = "calibration_limited";
 
@@ -79,6 +83,7 @@ pub const FLAG_CALIBRATION_LIMITED: &str = "calibration_limited";
 pub enum FusionVersion {
     V1,
     V2,
+    V3,
 }
 
 impl FusionVersion {
@@ -86,6 +91,7 @@ impl FusionVersion {
         match self {
             FusionVersion::V1 => METHOD,
             FusionVersion::V2 => METHOD_V2,
+            FusionVersion::V3 => METHOD_V3,
         }
     }
 
@@ -93,6 +99,7 @@ impl FusionVersion {
         match self {
             FusionVersion::V1 => METHOD_VERSION,
             FusionVersion::V2 => METHOD_VERSION_V2,
+            FusionVersion::V3 => METHOD_VERSION_V3,
         }
     }
 }
@@ -154,6 +161,8 @@ pub enum RollError {
         "the lead is too close to the border of the CT volume: {needed_mm:.1} mm are needed around it within the slices, {available_mm:.1} mm are available"
     )]
     Border { needed_mm: f64, available_mm: f64 },
+    #[error("{0}")]
+    Calibration(String),
 }
 
 #[derive(Clone, Debug)]
@@ -468,6 +477,31 @@ pub(crate) fn with_marker_arc(part: &MetalPart, width_deg: f64) -> MetalPart {
     }
 }
 
+fn curve_max(values: &[f64]) -> f64 {
+    values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+}
+
+fn adjust_marker_block(
+    block: &[f64],
+    family: RollFamily,
+    name: &str,
+    piece_sd: f64,
+    calibration: Option<&v3::FamilyCalibration>,
+) -> Vec<f64> {
+    match (family, calibration) {
+        (RollFamily::SenSight, None) => marginalise_direction(block, piece_sd),
+        (RollFamily::Window, None) => block.to_vec(),
+        (_, Some(c)) => {
+            let shifted = v3::shift_curve(block, -v3::piece_correction(name) * c.piece_offset_deg);
+            let sd = match family {
+                RollFamily::SenSight => piece_sd.max(c.marker_sd_deg),
+                RollFamily::Window => c.marker_sd_deg,
+            };
+            marginalise_direction(&shifted, sd)
+        }
+    }
+}
+
 fn log_sum_exp(values: &[f64]) -> f64 {
     let top = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     if !top.is_finite() {
@@ -669,7 +703,13 @@ pub fn estimate_roll_fusion(
     version: FusionVersion,
 ) -> Result<RollEstimate, RollError> {
     let started = Instant::now();
-    let v2 = version == FusionVersion::V2;
+    let v2 = matches!(version, FusionVersion::V2 | FusionVersion::V3);
+    let v3 = version == FusionVersion::V3;
+    let calibration = if v3 {
+        Some(v3::active().map_err(RollError::Calibration)?)
+    } else {
+        None
+    };
     let axis = sub3(tail, head_in);
     if norm3(axis) < 1e-6 {
         return Err(RollError::DegenerateLead);
@@ -786,7 +826,7 @@ pub fn estimate_roll_fusion(
                 acc.1.max(lm.s_of(p.z1_mm, axial.shift_mm)),
             )
         });
-    let axis_offset = if v2 {
+    let (axis_offset, axis_moments, axis_tilt) = if v2 {
         let z_top = lm.parts.iter().map(|p| p.z1_mm).fold(0.0, f64::max);
         let steps = ((s_max - s_min) / axis::PLANE_STEP_MM).floor() as usize;
         let positions: Vec<f64> = (0..=steps)
@@ -821,9 +861,13 @@ pub fn estimate_roll_fusion(
         } else {
             moments.clone()
         };
-        axis::fit_axis_offset(&moments, &along, tilt_dir, cue_range)
+        (
+            axis::fit_axis_offset(&moments, &along, tilt_dir, cue_range),
+            moments,
+            (tilt_dir, oblique),
+        )
     } else {
-        axis::AxisOffset::none()
+        (axis::AxisOffset::none(), Vec::new(), ([1.0, 0.0], false))
     };
     let calibrated = started.elapsed().as_secs_f64();
 
@@ -1193,13 +1237,26 @@ pub fn estimate_roll_fusion(
         RollFamily::Window => 120.0,
         RollFamily::SenSight => 60.0,
     };
+    let fam: Option<v3::FamilyCalibration> = calibration.as_ref().map(|c| *c.0.family(family));
     let segment_scaled: Vec<f64> = {
+        let scaled = segment.scaled();
+        let folded = match family {
+            RollFamily::Window => scaled,
+            RollFamily::SenSight => fold_period(&scaled, 60),
+        };
+        match fam {
+            Some(c) => marginalise_direction(&folded, c.segment_sd_deg),
+            None => folded,
+        }
+    };
+    let segment_raw: Vec<f64> = {
         let scaled = segment.scaled();
         match family {
             RollFamily::Window => scaled,
             RollFamily::SenSight => fold_period(&scaled, 60),
         }
     };
+    let piece_sd = piece_direction_sd_deg(alpha);
     let mut per_shift: Vec<Vec<f64>> = vec![segment_scaled.clone(); variants.len()];
     let mut block_logs: Vec<Value> = Vec::new();
     let mut cue_logs: Vec<CueLog> = Vec::new();
@@ -1218,6 +1275,7 @@ pub fn estimate_roll_fusion(
                 piece_blocks[sh].push(block);
                 continue;
             }
+            let block = adjust_marker_block(&block, family, group.name, piece_sd, fam.as_ref());
             for (t, b) in total.iter_mut().zip(&block) {
                 *t += b;
             }
@@ -1249,10 +1307,14 @@ pub fn estimate_roll_fusion(
             period: 360.0,
         });
     }
-    let piece_sd = piece_direction_sd_deg(alpha);
+    let piece_names: Vec<&str> = groups
+        .iter()
+        .filter(|g| g.marker.is_some())
+        .map(|g| g.name)
+        .collect();
     for (total, blocks) in per_shift.iter_mut().zip(&piece_blocks) {
-        for block in blocks {
-            let block = marginalise_direction(block, piece_sd);
+        for (block, name) in blocks.iter().zip(&piece_names) {
+            let block = adjust_marker_block(block, family, name, piece_sd, fam.as_ref());
             for (t, b) in total.iter_mut().zip(&block) {
                 *t += b;
             }
@@ -1294,10 +1356,13 @@ pub fn estimate_roll_fusion(
     if v2 {
         let marker_groups = groups.iter().filter(|g| g.marker.is_some());
         for ((profile, com, dependence), group) in marker_cues.iter().zip(marker_groups) {
-            let mut block = cues::fuse_block(&profile[best_shift], &com[best_shift], *dependence);
-            if family == RollFamily::SenSight {
-                block = marginalise_direction(&block, piece_sd);
-            }
+            let block = adjust_marker_block(
+                &cues::fuse_block(&profile[best_shift], &com[best_shift], *dependence),
+                family,
+                group.name,
+                piece_sd,
+                fam.as_ref(),
+            );
             estimates.extend(direction_estimate(
                 group.name,
                 &block,
@@ -1310,6 +1375,10 @@ pub fn estimate_roll_fusion(
             let (ell, period) = match family {
                 RollFamily::Window => (scaled, 120.0),
                 RollFamily::SenSight => (fold_period(&scaled, 60), 60.0),
+            };
+            let ell = match fam {
+                Some(c) => marginalise_direction(&ell, c.segment_sd_deg),
+                None => ell,
             };
             estimates.extend(direction_estimate(
                 &format!("segment_level_{}", level + 1),
@@ -1343,11 +1412,21 @@ pub fn estimate_roll_fusion(
         result: segment,
         period: segment_period,
     });
-    let disagreement = cue_logs.iter().any(|c| {
+    let cue_shift: Vec<f64> = groups
+        .iter()
+        .filter(|g| g.marker.is_some())
+        .flat_map(|group| {
+            let shift = fam.as_ref().map_or(0.0, |c| {
+                v3::piece_correction(group.name) * c.piece_offset_deg
+            });
+            [shift, shift]
+        })
+        .collect();
+    let disagreement = cue_logs.iter().enumerate().any(|(i, c)| {
         c.result.signal() >= DISAGREEMENT_SIGNAL
             && mass_near(
                 &c.result.scaled(),
-                post.best_deg,
+                post.best_deg - cue_shift.get(i).copied().unwrap_or(0.0),
                 c.period,
                 DISAGREEMENT_WINDOW_DEG,
             ) < DISAGREEMENT_MASS
@@ -1358,7 +1437,7 @@ pub fn estimate_roll_fusion(
     let inconsistent = family == RollFamily::SenSight
         && matches!(
             piece_best.as_slice(),
-            [Some(a), Some(b)] if wrap180(a - b).abs() > PIECE_TOLERANCE_DEG
+            [Some(a), Some(b)] if wrap180(a - b - fam.map_or(0.0, |c| c.piece_offset_deg)).abs() > PIECE_TOLERANCE_DEG
         );
     if inconsistent {
         flags.push(FLAG_PIECES_INCONSISTENT);
@@ -1371,9 +1450,328 @@ pub fn estimate_roll_fusion(
         .filter(|e| e.period_deg == 360.0)
         .map(|e| e.signal)
         .fold(0.0, f64::max);
+    let raw_variants: Vec<usize> = (0..variants.len())
+        .filter(|&v| (variants[v].0 - axial.shift_mm).abs() < 1e-9)
+        .collect();
+    let marker_groups: Vec<(usize, &Group<'_>)> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.marker.is_some())
+        .collect();
+    let mut raw_estimates: Vec<v3::RawEstimate> = Vec::new();
+    let mut marker_evidence = 0.0f64;
+    let mut fused_evidence = 0.0f64;
+    let mut placebo_log: Vec<v3::PlaceboDraw> = Vec::new();
+    let mut placebo_zone = (0.0, 0.0);
+    if v3 {
+        let mut raw_totals: Vec<Vec<f64>> = vec![segment_raw.clone(); raw_variants.len()];
+        for ((profile, com, dependence), (_, group)) in marker_cues.iter().zip(&marker_groups) {
+            for (total, &v) in raw_totals.iter_mut().zip(&raw_variants) {
+                let block = cues::fuse_block(&profile[v], &com[v], *dependence);
+                for (t, b) in total.iter_mut().zip(&block) {
+                    *t += b;
+                }
+            }
+            let best = raw_variants
+                .iter()
+                .map(|&v| cues::fuse_block(&profile[v], &com[v], *dependence))
+                .max_by(|a, b| curve_max(a).total_cmp(&curve_max(b)));
+            if let Some(block) = best {
+                marker_evidence = marker_evidence.max(2.0 * curve_max(&block));
+                raw_estimates.extend(v3::raw_estimate(
+                    group.name,
+                    v3::Kind::Marker,
+                    &block,
+                    360.0,
+                ));
+            }
+        }
+        fused_evidence = raw_totals
+            .iter()
+            .map(|t| 2.0 * curve_max(t))
+            .fold(0.0, f64::max);
+        for level in 0..groups[segment_group].ranges.len() {
+            let scaled = level_cue(level).scaled();
+            let (ell, period) = match family {
+                RollFamily::Window => (scaled, 120.0),
+                RollFamily::SenSight => (fold_period(&scaled, 60), 60.0),
+            };
+            raw_estimates.extend(v3::raw_estimate(
+                &format!("segment_level_{}", level + 1),
+                v3::Kind::Segment,
+                &ell,
+                period,
+            ));
+        }
+        let dir_lo = lm
+            .directional()
+            .map(|p| p.z0_mm)
+            .fold(f64::INFINITY, f64::min);
+        let dir_hi = lm
+            .directional()
+            .map(|p| p.z1_mm)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let zone_lo = lm.s_of(dir_hi, axial.shift_mm) + half_slab + v3::PLACEBO_GAP_MM;
+        let zone_hi = zone_lo + v3::PLACEBO_SPAN_MM;
+        placebo_zone = (zone_lo, zone_hi);
+        let zone_positions: Vec<f64> = {
+            let steps = ((zone_hi - zone_lo) / axis::PLANE_STEP_MM).floor() as usize;
+            (0..=steps)
+                .map(|i| zone_lo + i as f64 * axis::PLANE_STEP_MM)
+                .collect()
+        };
+        let zone_moments: Vec<axis::PlaneMoment> = zone_positions
+            .par_iter()
+            .filter_map(|&s| axis::plane_moment(&ct, &frame, s))
+            .collect();
+        let real_boundary = |s: f64| {
+            let z_lo = lm.z_of(s - half_slab, axial.shift_mm);
+            let z_hi = lm.z_of(s + half_slab, axial.shift_mm);
+            lm.parts
+                .iter()
+                .any(|p| [p.z0_mm, p.z1_mm].iter().any(|z| *z >= z_lo && *z <= z_hi))
+        };
+        let span_lo = lm.s_of(dir_lo, axial.shift_mm) - half_slab;
+        let span_hi = lm.s_of(dir_hi, axial.shift_mm) + half_slab;
+        let mut placebo_shifts: Vec<f64> = Vec::new();
+        let mut d = zone_lo - span_lo;
+        while span_hi + d <= zone_hi + 1e-9 {
+            placebo_shifts.push(d);
+            d += v3::PLACEBO_STEP_MM;
+        }
+        let placebo_at = |d: f64| -> Option<v3::PlaceboDraw> {
+            let shift_p = axial.shift_mm + d;
+            let meets_moved = |s: f64| {
+                let z_lo = lm.z_of(s - half_slab, shift_p);
+                let z_hi = lm.z_of(s + half_slab, shift_p);
+                lm.directional()
+                    .any(|p| slab_distance(z_lo, z_hi, (p.z0_mm, p.z1_mm)).is_some())
+            };
+            let across: Vec<axis::PlaneMoment> = axis_moments
+                .iter()
+                .chain(&zone_moments)
+                .filter(|m| !meets_moved(m.s))
+                .copied()
+                .collect();
+            let along: Vec<axis::PlaneMoment> = if axis_tilt.1 {
+                across
+                    .iter()
+                    .filter(|m| !real_boundary(m.s))
+                    .copied()
+                    .collect()
+            } else {
+                across.clone()
+            };
+            let offset = axis::fit_axis_offset(
+                &across,
+                &along,
+                axis_tilt.0,
+                (span_lo + half_slab + d, span_hi - half_slab + d),
+            );
+            let mut picked_p: Vec<(usize, f64, usize, LeadFrame)> = Vec::new();
+            for k in 0..data.dim().2 {
+                let (local, s) = offset.slice_frame(&frame, ct.n, (k as f64 - k_head) / rate);
+                let z_lo = lm.z_of(s - half_slab, shift_p);
+                let z_hi = lm.z_of(s + half_slab, shift_p);
+                let mut best: Option<(usize, f64)> = None;
+                for (g, group) in groups.iter().enumerate() {
+                    for range in &group.ranges {
+                        if let Some(dist) = slab_distance(z_lo, z_hi, *range) {
+                            if best.is_none_or(|(_, bd)| dist < bd) {
+                                best = Some((g, dist));
+                            }
+                        }
+                    }
+                }
+                let Some((g, _)) = best else {
+                    continue;
+                };
+                if ct.border_margin_mm(local.axis_point(s)) < needed_mm {
+                    return None;
+                }
+                picked_p.push((k, s, g, local));
+            }
+            if picked_p.is_empty() {
+                return None;
+            }
+            let foreign_p: Vec<Vec<[f64; 2]>> = picked_p
+                .iter()
+                .map(|(k, s, _, local)| {
+                    calib::foreign_metal(&ct, *k, local.axis_point(*s), lm.r_out)
+                })
+                .collect();
+            let reach = foreign_p
+                .iter()
+                .flatten()
+                .map(|p| p[0].hypot(p[1]))
+                .fold(foreign_reach, f64::max);
+            let kernel_p =
+                slice_model::ramp_kernel(params.sigma_xy, slice_model::kernel_len_for(reach));
+            let models: Vec<SliceModel> = picked_p
+                .iter()
+                .zip(&foreign_p)
+                .map(|((_, s, _, local), f)| {
+                    SliceModel::new(&ct, local, &lm, *s, f, &bands, &params, &kernel_p)
+                })
+                .collect();
+            let observed: Vec<Harmonics> = picked_p
+                .iter()
+                .map(|(_, s, _, local)| {
+                    let mut z = slice_model::observed_harmonics(&ct, local, *s, &bands).0;
+                    let e = env.at(*s);
+                    for band in 0..2 {
+                        for h in 0..HARMONICS {
+                            z[band][h] -= e[band][h];
+                        }
+                    }
+                    z
+                })
+                .collect();
+            let templates_for = |i: usize, model_v: &LeadModel<'_>| -> SliceTemplates {
+                let mut streak = Vec::with_capacity(grid_n);
+                let mut metal = Vec::with_capacity(grid_n);
+                let mut still = Vec::with_capacity(grid_n);
+                for gi in 0..grid_n {
+                    let t = models[i].template(
+                        model_v,
+                        gi as f64 * THETA_GRID_STEP_DEG,
+                        shift_p,
+                        &params,
+                        &kernel_p,
+                    );
+                    streak.push(t.0);
+                    metal.push(t.1);
+                    still.push(t.2);
+                }
+                SliceTemplates {
+                    grid_step_deg: THETA_GRID_STEP_DEG,
+                    streak,
+                    metal,
+                    still,
+                }
+            };
+            let members = |g: usize| -> Vec<usize> {
+                (0..picked_p.len())
+                    .filter(|&i| picked_p[i].2 == g)
+                    .collect()
+            };
+            let seg_idx = members(segment_group);
+            let seg_observed: Vec<Harmonics> = seg_idx.iter().map(|&i| observed[i]).collect();
+            let seg_templates: Vec<SliceTemplates> =
+                seg_idx.iter().map(|&i| templates_for(i, &lm)).collect();
+            let seg_scaled = {
+                let scaled = cues::profile_cue_with(
+                    &seg_observed,
+                    &seg_templates,
+                    &env.var_metal,
+                    &nuisance,
+                )
+                .scaled();
+                match family {
+                    RollFamily::Window => scaled,
+                    RollFamily::SenSight => fold_period(&scaled, 60),
+                }
+            };
+            let mut totals: Vec<Vec<f64>> = vec![seg_scaled; raw_variants.len()];
+            let mut blocks_best: Vec<(String, f64)> = Vec::new();
+            for (g, group) in &marker_groups {
+                let Some(part) = group.marker else {
+                    continue;
+                };
+                let idx = members(*g);
+                let obs: Vec<Harmonics> = idx.iter().map(|&i| observed[i]).collect();
+                let planes = cues::plane_positions(
+                    lm.s_of(part.z0_mm, shift_p),
+                    lm.s_of(part.z1_mm, shift_p),
+                );
+                let seen: Vec<(f64, [f64; 2])> = planes
+                    .iter()
+                    .filter_map(|&s| {
+                        offset_at(&offset.plane_frame(&frame, s), s)
+                            .map(|v| (s, [v[0] - v_ref[0], v[1] - v_ref[1]]))
+                    })
+                    .collect();
+                let com_observed: Vec<[f64; 2]> = seen.iter().map(|x| x.1).collect();
+                let n_eff = cues::effective_planes(part.z1_mm - part.z0_mm, axial.sigma_a_mm);
+                let mut profiles: Vec<CueResult> = Vec::new();
+                let mut coms: Vec<CueResult> = Vec::new();
+                for &v in &raw_variants {
+                    let model_v = &arc_models[variants[v].1];
+                    let tmpl: Vec<SliceTemplates> =
+                        idx.iter().map(|&i| templates_for(i, model_v)).collect();
+                    profiles.push(cues::profile_cue(&obs, &tmpl, &env.var));
+                    let predicted: Vec<[f64; 2]> = seen
+                        .iter()
+                        .map(|x| {
+                            if window_v2 {
+                                cues::predicted_moment(model_v, x.0, shift_p, &render)
+                            } else {
+                                cues::predicted_offset(model_v, x.0, shift_p, &render, &settings)
+                            }
+                        })
+                        .collect();
+                    coms.push(cues::com_cue(&com_observed, &predicted, sigma_v, n_eff));
+                }
+                for list in [&mut profiles, &mut coms] {
+                    let best = list
+                        .iter()
+                        .map(|r| r.ell.iter().copied().fold(0.0, f64::max))
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    let tau = list.get(best).map_or(1.0, |r| r.tau);
+                    for r in list.iter_mut() {
+                        r.tau = tau;
+                    }
+                }
+                let mut best_block = f64::NEG_INFINITY;
+                for (vi, total) in totals.iter_mut().enumerate() {
+                    let block = cues::fuse_block(&profiles[vi], &coms[vi], r_hat[*g]);
+                    best_block = best_block.max(2.0 * curve_max(&block));
+                    for (t, b) in total.iter_mut().zip(&block) {
+                        *t += b;
+                    }
+                }
+                blocks_best.push((group.name.to_owned(), best_block.max(0.0)));
+            }
+            let fused = totals
+                .iter()
+                .map(|t| 2.0 * curve_max(t))
+                .fold(f64::NEG_INFINITY, f64::max);
+            fused.is_finite().then(|| v3::PlaceboDraw {
+                shift_mm: d,
+                blocks: blocks_best,
+                fused: fused.max(0.0),
+            })
+        };
+        placebo_log = placebo_shifts
+            .par_iter()
+            .filter_map(|&d| placebo_at(d))
+            .collect();
+    }
+    if v3 && placebo_log.len() < v3::PLACEBO_MIN_DRAWS {
+        flags.push(FLAG_PLACEBO_LIMITED);
+    }
+    let gates = fam.as_ref().map(|c| v3::effective_gates(c, &placebo_log));
     let mut status = posterior::status_of(&post, disagreement || inconsistent);
-    let marker_limited =
+    if let Some((_, fused_gate)) = gates {
+        if fused_evidence
+            .partial_cmp(&fused_gate)
+            .is_none_or(|o| o.is_lt())
+        {
+            status = RollStatus::LowSignal;
+        }
+    }
+    let window_marker_weak =
         window_v2 && status == RollStatus::Ambiguous && marker_signal < posterior::LAMBDA_MIN;
+    let marker_limited = window_marker_weak
+        || gates.is_some_and(|(marker_gate, _)| {
+            status == RollStatus::Ambiguous
+                && marker_evidence
+                    .partial_cmp(&marker_gate)
+                    .is_none_or(|o| o.is_lt())
+        });
     if marker_limited {
         status = RollStatus::LowSignal;
     }
@@ -1536,12 +1934,50 @@ pub fn estimate_roll_fusion(
         );
     }
 
+    if let (Some((cal, source)), Some(obj)) = (&calibration, log.as_object_mut()) {
+        let c = cal.family(family);
+        obj.insert(
+            "v3_raw".into(),
+            v3::raw_json(
+                &raw_estimates,
+                marker_evidence,
+                fused_evidence,
+                &placebo_log,
+            ),
+        );
+        obj.insert(
+            "v3_calibration".into(),
+            json!({
+                "source": source,
+                "constants": c.to_json(),
+                "marker_direction_sd_deg": match family {
+                    RollFamily::SenSight => piece_sd.max(c.marker_sd_deg),
+                    RollFamily::Window => c.marker_sd_deg,
+                },
+                "marker_evidence": marker_evidence,
+                "marker_gate": c.marker_gate,
+                "fused_evidence": fused_evidence,
+                "fused_gate": c.fused_gate,
+                "marker_gate_effective": gates.map(|g| g.0),
+                "fused_gate_effective": gates.map(|g| g.1),
+                "ambiguous_to_low_signal": marker_limited,
+                "placebo_zone_mm": [placebo_zone.0, placebo_zone.1],
+                "placebo_draws": placebo_log.len(),
+                "placebo_span_mm": v3::PLACEBO_SPAN_MM,
+                "placebo_gap_mm": v3::PLACEBO_GAP_MM,
+                "placebo_step_mm": v3::PLACEBO_STEP_MM,
+                "gate_quantile": v3::GATE_QUANTILE,
+                "gate_floor": v3::GATE_FLOOR,
+                "piece_offset_prior_sd_deg": v3::PIECE_OFFSET_PRIOR_SD_DEG,
+            }),
+        );
+    }
     if let (true, Some(obj)) = (window_v2, log.as_object_mut()) {
         obj.insert(
             "window_marker".into(),
             json!({
-                "marker_signal": marker_signal,
-                "min_signal": posterior::LAMBDA_MIN,
+                "marker_signal": if v3 { marker_evidence } else { marker_signal },
+                "min_signal": gates.map_or(posterior::LAMBDA_MIN, |g| g.0),
                 "ambiguous_to_low_signal": marker_limited,
                 "centre_of_mass": "first_moment",
             }),
@@ -2007,6 +2443,112 @@ mod tests {
             "v1 {} v2 {}",
             v1.theta_deg,
             v2.theta_deg
+        );
+    }
+    fn rotated(frame: &LeadFrame, phi_deg: f64) -> LeadFrame {
+        let (s, c) = phi_deg.to_radians().sin_cos();
+        let mix = |a: [f64; 3], b: [f64; 3], x: f64, y: f64| {
+            [
+                a[0] * x + b[0] * y,
+                a[1] * x + b[1] * y,
+                a[2] * x + b[2] * y,
+            ]
+        };
+        LeadFrame {
+            h: frame.h,
+            u: frame.u,
+            a0: mix(frame.a0, frame.b0, c, s),
+            b0: mix(frame.a0, frame.b0, -s, c),
+        }
+    }
+
+    fn vercise_scene(model_name: &str) -> (&'static ElectrodeGeometry, LeadFrame, [f64; 3]) {
+        let Some(model) = crate::electrode_catalog::by_name(model_name) else {
+            panic!("catalogue model missing");
+        };
+        let tilt = 20f64.to_radians();
+        let u = [0.0, tilt.sin(), tilt.cos()];
+        let frame = LeadFrame::new([0.0, -2.0, 0.0], u);
+        let tail = crate::math::add3(frame.h, scale3(u, 10.0));
+        (model, frame, tail)
+    }
+
+    #[test]
+    fn v3_follows_a_rotation_of_the_rendered_lead() {
+        let (model, frame, tail) = vercise_scene("Boston Scientific Vercise Directed");
+        let Some(lm) = LeadModel::new(model) else {
+            panic!("no metal parts");
+        };
+        let meta = ScanMeta {
+            slice_thickness_mm: Some(0.5),
+        };
+        let mut rolls = Vec::new();
+        for phi in [0.0, 50.0] {
+            let (data, aff) = calib::tests::rendered_lead(
+                &lm,
+                &rotated(&frame, phi),
+                0.0,
+                0.5,
+                0.5,
+                6000.0,
+                f64::INFINITY,
+            );
+            let Ok(est) =
+                estimate_roll_fusion(&data, &aff, frame.h, tail, model, &meta, FusionVersion::V3)
+            else {
+                panic!("estimation failed");
+            };
+            assert_eq!(est.log["method_version"], METHOD_VERSION_V3);
+            assert_eq!(est.log["v3_calibration"]["source"], "frozen");
+            assert_ne!(
+                est.status,
+                RollStatus::LowSignal,
+                "{}",
+                est.log["v3_calibration"]
+            );
+            rolls.push(est.theta_deg);
+        }
+        assert!(
+            geom::wrap180(rolls[1] - rolls[0] - 50.0).abs() < 3.0,
+            "{rolls:?}"
+        );
+    }
+
+    #[test]
+    fn v3_reports_low_signal_for_a_lead_without_directional_metal() {
+        let (model, frame, tail) = vercise_scene("Boston Scientific Vercise Directed");
+        let Some(lm) = LeadModel::new(model) else {
+            panic!("no metal parts");
+        };
+        let rings: Vec<MetalPart> = lm
+            .parts
+            .iter()
+            .map(|p| {
+                let mut ring = p.clone();
+                ring.arc0_deg = [0.0, 360.0];
+                ring.arc1_deg = [0.0, 360.0];
+                ring
+            })
+            .collect();
+        let ring_model = LeadModel {
+            parts: &rings,
+            ..lm
+        };
+        let (data, aff) =
+            calib::tests::rendered_lead(&ring_model, &frame, 0.0, 0.5, 0.5, 6000.0, f64::INFINITY);
+        let meta = ScanMeta {
+            slice_thickness_mm: Some(0.5),
+        };
+        let Ok(est) =
+            estimate_roll_fusion(&data, &aff, frame.h, tail, model, &meta, FusionVersion::V3)
+        else {
+            panic!("estimation failed");
+        };
+        assert_eq!(
+            est.status,
+            RollStatus::LowSignal,
+            "{}",
+            est.log["v3_calibration"]
         );
     }
 }

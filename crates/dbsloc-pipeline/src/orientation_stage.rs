@@ -40,6 +40,7 @@ const CROP_RADIUS_MM: f64 = 10.0;
 const CROP_PAD_VOXELS: f64 = 2.0;
 const FUSION_CROP_RADIUS_MM: f64 = 41.0;
 const FUSION_SPAN_MARGIN_MM: f64 = 3.0;
+const FUSION_PLACEBO_MARGIN_MM: f64 = 10.0;
 pub const FLAG_MAR_SUSPECTED: &str = "mar_suspected";
 pub const FLAG_REFORMATTED_SERIES: &str = "reformatted_series";
 const MAR_TOKENS: [&str; 5] = ["mar", "imar", "omar", "semar", "smartmar"];
@@ -695,7 +696,7 @@ struct LeadSpan {
 }
 
 impl LeadSpan {
-    fn of(runner: &Runner, head: [f64; 3], tail: [f64; 3]) -> LeadSpan {
+    fn of(runner: &Runner, method: OrientationMethod, head: [f64; 3], tail: [f64; 3]) -> LeadSpan {
         match runner {
             Runner::Diode(spec) => {
                 let reach = 0.5 * spec.marker_len_mm + SLICE_MARGIN_MM;
@@ -719,7 +720,13 @@ impl LeadSpan {
                     head,
                     tail,
                     s_lo: -first - FUSION_SPAN_MARGIN_MM,
-                    s_hi: end - first + FUSION_SPAN_MARGIN_MM,
+                    s_hi: end - first
+                        + FUSION_SPAN_MARGIN_MM
+                        + if method.fusion_version() == Some(roll::FusionVersion::V3) {
+                            roll::v3::PLACEBO_SPAN_MM + FUSION_PLACEBO_MARGIN_MM
+                        } else {
+                            0.0
+                        },
                     radius_mm: FUSION_CROP_RADIUS_MM,
                 }
             }
@@ -950,7 +957,7 @@ pub fn run_orientation(
             let head = m.get("head").and_then(as_xyz)?;
             let tail = m.get("tail").and_then(as_xyz)?;
             match plan {
-                Plan::Run(runner, _) => Some(LeadSpan::of(runner, head, tail)),
+                Plan::Run(runner, method) => Some(LeadSpan::of(runner, *method, head, tail)),
                 _ if fusion_planned => Some(LeadSpan {
                     head,
                     tail,
@@ -1679,7 +1686,12 @@ mod tests {
         let cropped = load_ct(
             &ct_path,
             &transform,
-            &[LeadSpan::of(&Runner::Diode(spec), head, tail)],
+            &[LeadSpan::of(
+                &Runner::Diode(spec),
+                OrientationMethod::DiodeMarkerV1,
+                head,
+                tail,
+            )],
         )
         .unwrap();
         let (full, aff) = crate::nifti_io::load_volume_f64(&ct_path).unwrap();
@@ -2465,7 +2477,7 @@ mod tests {
         let err = run_orientation(&fx.sub, &opts, None, None).unwrap_err();
         assert!(
             err.to_string().contains(
-                "orientation_method: expected auto, diode_marker_v1, roll_fusion_v1, roll_fusion_v2 or roll_model_v1, got 'diode'"
+                "orientation_method: expected auto, diode_marker_v1, roll_fusion_v1, roll_fusion_v2, roll_fusion_v3 or roll_model_v1, got 'diode'"
             ),
             "{err}"
         );

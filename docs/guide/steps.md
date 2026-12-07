@@ -268,6 +268,14 @@ three rolls 120° apart, and only the marker tells them apart). For these leads 
 stays the DiODe approach. To try it, set `orientation_method` to `roll_fusion_v2` (or
 `DBSLOC_ORIENTATION_METHOD=roll_fusion_v2`); `roll_fusion_v1` stays available.
 
+A third version, `roll_fusion_v3` (experimental, not chosen automatically, same leads), uses
+settings fitted on real CT scans from what the images themselves show, never from expert
+ratings: how well its separate pieces of evidence agree, and how much apparent rotation signal a
+scan shows on the plain lead shaft, where there is none. A lead is reported only when its
+evidence is stronger than that, in the fitting scans and in its own scan. It gives the same
+results as `roll_fusion_v2` for Boston Scientific and Abbott leads and reports fewer Medtronic
+SenSight leads. To try it, set `orientation_method` to `roll_fusion_v3`.
+
 Specification: [`specs/06_orientation.md`](../../specs/06_orientation.md) and
 [`specs/20_rotation_detection.md`](../../specs/20_rotation_detection.md).
 

@@ -87,6 +87,7 @@ pub enum OrientationMethod {
     DiodeMarkerV1,
     RollFusionV1,
     RollFusionV2,
+    RollFusionV3,
     RollModelV1,
 }
 
@@ -96,6 +97,7 @@ impl OrientationMethod {
             OrientationMethod::DiodeMarkerV1 => METHOD,
             OrientationMethod::RollFusionV1 => crate::roll::METHOD,
             OrientationMethod::RollFusionV2 => crate::roll::METHOD_V2,
+            OrientationMethod::RollFusionV3 => crate::roll::METHOD_V3,
             OrientationMethod::RollModelV1 => METHOD_ROLL_MODEL,
         }
     }
@@ -105,6 +107,7 @@ impl OrientationMethod {
             OrientationMethod::DiodeMarkerV1 => METHOD_VERSION,
             OrientationMethod::RollFusionV1 => crate::roll::METHOD_VERSION,
             OrientationMethod::RollFusionV2 => crate::roll::METHOD_VERSION_V2,
+            OrientationMethod::RollFusionV3 => crate::roll::METHOD_VERSION_V3,
             OrientationMethod::RollModelV1 => METHOD_VERSION_ROLL_MODEL,
         }
     }
@@ -117,7 +120,9 @@ impl OrientationMethod {
                 Some(_) => roll_fusion_all_families(),
                 None => false,
             },
-            OrientationMethod::RollFusionV2 => crate::roll::roll_family(model).is_some(),
+            OrientationMethod::RollFusionV2 | OrientationMethod::RollFusionV3 => {
+                crate::roll::roll_family(model).is_some()
+            }
             OrientationMethod::RollModelV1 => false,
         }
     }
@@ -126,6 +131,7 @@ impl OrientationMethod {
         match self {
             OrientationMethod::RollFusionV1 => Some(crate::roll::FusionVersion::V1),
             OrientationMethod::RollFusionV2 => Some(crate::roll::FusionVersion::V2),
+            OrientationMethod::RollFusionV3 => Some(crate::roll::FusionVersion::V3),
             _ => None,
         }
     }
@@ -151,9 +157,10 @@ impl MethodRequest {
             "diode_marker_v1" => Ok(MethodRequest::Method(OrientationMethod::DiodeMarkerV1)),
             "roll_fusion_v1" => Ok(MethodRequest::Method(OrientationMethod::RollFusionV1)),
             "roll_fusion_v2" => Ok(MethodRequest::Method(OrientationMethod::RollFusionV2)),
+            "roll_fusion_v3" => Ok(MethodRequest::Method(OrientationMethod::RollFusionV3)),
             "roll_model_v1" => Ok(MethodRequest::Method(OrientationMethod::RollModelV1)),
             other => Err(format!(
-                "orientation_method: expected auto, diode_marker_v1, roll_fusion_v1, roll_fusion_v2 or roll_model_v1, got '{other}'"
+                "orientation_method: expected auto, diode_marker_v1, roll_fusion_v1, roll_fusion_v2, roll_fusion_v3 or roll_model_v1, got '{other}'"
             )),
         }
     }
@@ -769,6 +776,7 @@ mod tests {
             OrientationMethod::DiodeMarkerV1,
             OrientationMethod::RollFusionV1,
             OrientationMethod::RollFusionV2,
+            OrientationMethod::RollFusionV3,
             OrientationMethod::RollModelV1,
         ] {
             assert_eq!(
@@ -779,7 +787,7 @@ mod tests {
         }
         assert_eq!(
             MethodRequest::parse("diode").unwrap_err(),
-            "orientation_method: expected auto, diode_marker_v1, roll_fusion_v1, roll_fusion_v2 or roll_model_v1, got 'diode'"
+            "orientation_method: expected auto, diode_marker_v1, roll_fusion_v1, roll_fusion_v2, roll_fusion_v3 or roll_model_v1, got 'diode'"
         );
         let boston = by_name("Boston Scientific Vercise Directed").unwrap();
         let abbott = by_name("Abbott Directed 6172 (short)").unwrap();
@@ -799,10 +807,17 @@ mod tests {
         assert!(!OrientationMethod::RollFusionV1.supports(ring));
         for model in [aleva, ring] {
             assert!(!OrientationMethod::RollFusionV2.supports(model));
+            assert!(!OrientationMethod::RollFusionV3.supports(model));
         }
         for model in [boston, abbott, sensight] {
             assert!(OrientationMethod::RollFusionV2.supports(model));
+            assert!(OrientationMethod::RollFusionV3.supports(model));
         }
+        assert_eq!(
+            OrientationMethod::RollFusionV3.fusion_version(),
+            Some(crate::roll::FusionVersion::V3)
+        );
+        assert_eq!(auto_method(sensight), None);
         assert!(OrientationMethod::RollFusionV2
             .supports(by_name("Abbott Directed 6173 (long)").unwrap()));
         assert_eq!(
