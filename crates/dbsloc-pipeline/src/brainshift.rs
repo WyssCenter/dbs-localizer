@@ -1580,6 +1580,14 @@ fn write_outputs(
             .map(|p| p.to_string_lossy().into_owned())
             .collect::<Vec<_>>()),
     );
+    extra.insert(
+        "mask_sha256".into(),
+        json!(prepared
+            .mask_paths
+            .iter()
+            .map(|p| crate::sha256::file_sha256_hex(p).ok())
+            .collect::<Vec<_>>()),
+    );
     extra.insert("postop_modality".into(), json!(inputs.postop.as_str()));
     extra.insert(
         "moving".into(),

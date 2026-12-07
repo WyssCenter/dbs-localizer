@@ -37,12 +37,7 @@ def test_the_shipped_masks_are_binary_on_the_half_millimetre_template_grid() -> 
 
 
 @pytest.mark.slow
-def test_the_generator_reproduces_the_shipped_masks(
-    tmp_path: Path,
-) -> None:
-    env = dict(os.environ)
-    if not env.get("DBSLOC_MASSP_DIR"):
-        env["DBSLOC_MASSP_DIR"] = str(tmp_path / "massp")
+def test_the_generator_reproduces_the_shipped_masks() -> None:
     p = subprocess.run(
         [
             sys.executable,
@@ -51,11 +46,11 @@ def test_the_generator_reproduces_the_shipped_masks(
         ],
         capture_output=True,
         text=True,
-        env=env,
         timeout=1800,
         check=False,
     )
-    if p.returncode != 0 and "error: download failed: " in p.stderr:
+    download_failed = p.returncode != 0 and "error: download failed: " in p.stderr
+    if download_failed and os.environ.get("DBSLOC_REQUIRE_MASSP") != "1":
         pytest.skip(p.stderr.strip().splitlines()[-1])
     assert p.returncode == 0, p.stdout + p.stderr
     assert p.stdout.count("same content") == 2, p.stdout

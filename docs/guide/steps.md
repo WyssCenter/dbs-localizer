@@ -108,9 +108,12 @@ own, built from the AHEAD and MASSP 2.0 atlases of the deep brain structures and
 mask and fitted to cover the same region as Lead-DBS's masks; when `--leaddbs-atlases-dir` points
 to a Lead-DBS installation that has its subcortical masks, those are used instead. The record
 `brainshift/log/…_desc-brainshiftmethod.json` says which (`mask_source`: `dbsloc` or `leaddbs`).
-The two give slightly different corrections: on ten test subjects the corrected positions moved
-by about 0.1 to 0.2 mm with the coarse mask and by 0.4 to 1.4 mm with *coarse, then fine*, so use
-Lead-DBS's masks when the results must match Lead-DBS. The mask choice (`coarse`, the default, `coarse_fine` or `none`) is
+The program's own masks do not yet pass the comparison with Lead-DBS's masks. On ten test
+subjects the corrected positions differed from those with Lead-DBS's masks by about 0.1 to 0.2 mm
+with the coarse mask (median 0.15 mm, for corrections of 0.3 to 1.9 mm). With *coarse, then
+fine* they differed by 0.5 to 1.7 mm (median 0.7 mm), about as much as the correction itself
+(0.5 to 2.1 mm). Use Lead-DBS's masks when the results must match Lead-DBS, and do not rely on
+*coarse, then fine* with the program's own masks. The mask choice (`coarse`, the default, `coarse_fine` or `none`) is
 the run option `brainshift_mask` and has no flag.
 
 The results go to `brainshift/` with Lead-DBS's file names, so Lead-DBS reads them and this

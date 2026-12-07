@@ -19,7 +19,10 @@ import io
 import os
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
 
 import nibabel as nib
@@ -41,6 +44,8 @@ LEADDBS_FILES = {"coarse": "secondstepmask", "fine": "thirdstepmask"}
 
 MASSP_ARTICLE = "doi:10.21942/uva.27291579.v2"
 MASSP_URL = "https://ndownloader.figshare.com/files/{id}"
+ALLOWED_HOSTS = ("figshare.com", "scw.cloud", "amazonaws.com")
+MAX_DOWNLOAD = 16 * 1024 * 1024
 MASSP_FILES = {
     "tha_hem-l": (
         50077743,
@@ -116,13 +121,34 @@ def default_cache() -> Path:
     return base / "cache" / "massp2"
 
 
+def allowed(url: str) -> bool:
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    return parts.scheme == "https" and any(
+        host == h or host.endswith("." + h) for h in ALLOWED_HOSTS
+    )
+
+
+class PinnedRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not allowed(newurl):
+            raise urllib.error.URLError(f"redirect to an unexpected host: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def download(url: str) -> bytes:
     print(f"downloading {url}", file=sys.stderr)
+    opener = urllib.request.build_opener(PinnedRedirects)
     try:
-        with urllib.request.urlopen(url, timeout=120) as r:
-            return r.read()
+        with opener.open(url, timeout=120) as r:
+            raw = r.read(MAX_DOWNLOAD + 1)
     except (OSError, http.client.HTTPException) as e:
         raise SystemExit(f"error: download failed: {url}: {e}") from e
+    if len(raw) > MAX_DOWNLOAD:
+        raise SystemExit(
+            f"error: download failed: {url}: larger than {MAX_DOWNLOAD} bytes"
+        )
+    return raw
 
 
 def fetch_massp(cache: Path, offline: bool) -> dict[str, bytes]:
@@ -411,7 +437,7 @@ def main() -> int:
         if args.check:
             try:
                 same = gzip.decompress(target.read_bytes()) == payload
-            except OSError, EOFError:
+            except OSError, EOFError, zlib.error:
                 same = False
             word = "same content" if same else "DIFFERS"
             print(f"{target}: {word} (uncompressed sha256 {digest})")
