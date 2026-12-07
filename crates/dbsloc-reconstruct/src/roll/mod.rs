@@ -40,6 +40,8 @@ pub const METHOD_VERSION: &str = "roll_fusion_v1.3";
 pub const METHOD_V2: &str = "roll_fusion_v2";
 pub const METHOD_VERSION_V2: &str = "roll_fusion_v2.1";
 pub const WINDOW_MARKER_ARCS_DEG: [f64; 5] = [60.0, 90.0, 120.0, 150.0, 180.0];
+pub const PIECE_TAPER_BLENDS: [f64; 3] = [0.0, 0.5, 1.0];
+pub const PIECE_TAPER_KNOTS: usize = 24;
 pub const TILT_NUISANCE_HARMONICS: [usize; 2] = [2, 4];
 pub const TILT_NUISANCE_MIN_POLAR_DEG: f64 = 1.0;
 pub const SYSTEMATIC_SCALE: f64 = 0.5;
@@ -464,6 +466,48 @@ pub(crate) fn with_marker_arc(part: &MetalPart, width_deg: f64) -> MetalPart {
         arc0_deg: [start, start + width_deg],
         arc1_deg: [start, start + width_deg],
         knots: Vec::new(),
+        ..part.clone()
+    }
+}
+
+pub(crate) fn with_piece_taper(part: &MetalPart, blend: f64) -> MetalPart {
+    if part.kind != MetalPartKind::MarkerPiece || part.is_full_circle() || blend == 0.0 {
+        return part.clone();
+    }
+    let (w0, w1) = (
+        model::arc_width(part.arc0_deg),
+        model::arc_width(part.arc1_deg),
+    );
+    let start_fixed = (part.arc0_deg[0] - part.arc1_deg[0]).abs() < 1e-9;
+    let wide = w0.max(w1);
+    let len = part.z1_mm - part.z0_mm;
+    if len <= 0.0 {
+        return part.clone();
+    }
+    let knots: Vec<[f64; 3]> = (0..=PIECE_TAPER_KNOTS)
+        .map(|i| {
+            let z = part.z0_mm + len * i as f64 / PIECE_TAPER_KNOTS as f64;
+            let arc = part.arc_at(z);
+            let catalogue = model::arc_width(arc);
+            let s = if w0 >= w1 {
+                (z - part.z0_mm) / len
+            } else {
+                (part.z1_mm - z) / len
+            };
+            let round = wide * (1.0 - s * s).max(0.0).sqrt();
+            let w = (catalogue + blend * (round - catalogue)).clamp(0.0, 360.0);
+            if start_fixed {
+                [z, arc[0], arc[0] + w]
+            } else {
+                [z, arc[1] - w, arc[1]]
+            }
+        })
+        .collect();
+    let (first, last) = (knots[0], knots[knots.len() - 1]);
+    MetalPart {
+        arc0_deg: [first[1], first[2]],
+        arc1_deg: [last[1], last[2]],
+        knots,
         ..part.clone()
     }
 }
@@ -965,13 +1009,27 @@ pub fn estimate_roll_fusion(
     } else {
         vec![None]
     };
-    let arc_parts: Vec<Vec<MetalPart>> = arc_widths
-        .iter()
-        .map(|w| match w {
-            Some(w) => lm.parts.iter().map(|p| with_marker_arc(p, *w)).collect(),
-            None => lm.parts.to_vec(),
-        })
-        .collect();
+    let piece_width = family == RollFamily::SenSight
+        && std::env::var("DBSLOC_ROLL_PIECE_WIDTH").is_ok_and(|v| v == "nuisance");
+    let piece_blends: Vec<f64> = if piece_width {
+        PIECE_TAPER_BLENDS.to_vec()
+    } else {
+        Vec::new()
+    };
+    let arc_parts: Vec<Vec<MetalPart>> = if piece_width {
+        piece_blends
+            .iter()
+            .map(|&b| lm.parts.iter().map(|p| with_piece_taper(p, b)).collect())
+            .collect()
+    } else {
+        arc_widths
+            .iter()
+            .map(|w| match w {
+                Some(w) => lm.parts.iter().map(|p| with_marker_arc(p, *w)).collect(),
+                None => lm.parts.to_vec(),
+            })
+            .collect()
+    };
     let arc_models: Vec<LeadModel<'_>> = arc_parts
         .iter()
         .map(|parts| LeadModel {
@@ -985,7 +1043,11 @@ pub fn estimate_roll_fusion(
         .iter()
         .flat_map(|&s| (0..arc_models.len()).map(move |a| (s, a)))
         .collect();
-    let centre_shift = variants.len() / 2;
+    let centre_shift = if piece_width {
+        (shifts.len() / 2) * arc_models.len()
+    } else {
+        variants.len() / 2
+    };
     let grid_n = (360.0 / THETA_GRID_STEP_DEG).round() as usize;
     let cue_idx: Vec<usize> = (0..slices.len())
         .filter(|&i| slices[i].group.is_some())
@@ -1588,6 +1650,33 @@ pub fn estimate_roll_fusion(
             }),
         );
     }
+    if let (true, Some(obj)) = (piece_width, log.as_object_mut()) {
+        let per_variant: Vec<f64> = per_shift
+            .iter()
+            .zip(&log_prior)
+            .map(|(row, p)| log_sum_exp(row) + p)
+            .collect();
+        let evidence: Vec<f64> = (0..piece_blends.len())
+            .map(|a| {
+                let terms: Vec<f64> = per_variant
+                    .iter()
+                    .zip(&variants)
+                    .filter(|(_, v)| v.1 == a)
+                    .map(|(e, _)| *e)
+                    .collect();
+                log_sum_exp(&terms)
+            })
+            .collect();
+        let norm = log_sum_exp(&evidence);
+        obj.insert(
+            "piece_width".into(),
+            json!({
+                "blends": piece_blends,
+                "weights": evidence.iter().map(|e| (e - norm).exp()).collect::<Vec<_>>(),
+                "best_blend": piece_blends[variants[best_shift].1],
+            }),
+        );
+    }
     if let (true, Some(obj)) = (arc_widths.len() > 1, log.as_object_mut()) {
         let per_variant: Vec<f64> = per_shift
             .iter()
@@ -1957,6 +2046,45 @@ mod tests {
         let expected = (4.0f64.powi(2) + 10.0f64.powi(2)).sqrt();
         assert!((sd(&wide) - expected).abs() < 0.3, "{}", sd(&wide));
     }
+    #[test]
+    fn a_piece_taper_blend_keeps_the_fixed_edge_and_widens_the_middle() {
+        let Some(model) = crate::electrode_catalog::by_name("Medtronic B33005") else {
+            panic!("no B33005");
+        };
+        let pieces: Vec<&MetalPart> = model
+            .metal_parts()
+            .iter()
+            .filter(|p| p.kind == MetalPartKind::MarkerPiece)
+            .collect();
+        assert_eq!(pieces.len(), 2);
+        for piece in pieces {
+            let same = with_piece_taper(piece, 0.0);
+            assert_eq!(same.arc0_deg, piece.arc0_deg);
+            assert_eq!(same.knots, piece.knots);
+            let wide = with_piece_taper(piece, 1.0);
+            let half = with_piece_taper(piece, 0.5);
+            for i in 0..=10 {
+                let z = piece.z0_mm + (piece.z1_mm - piece.z0_mm) * i as f64 / 10.0;
+                let (a, b, h) = (piece.arc_at(z), wide.arc_at(z), half.arc_at(z));
+                let start_fixed = (piece.arc0_deg[0] - piece.arc1_deg[0]).abs() < 1e-9;
+                if start_fixed {
+                    assert!((a[0] - b[0]).abs() < 1e-9 && (a[0] - h[0]).abs() < 1e-9);
+                } else {
+                    assert!((a[1] - b[1]).abs() < 1e-9 && (a[1] - h[1]).abs() < 1e-9);
+                }
+                let (wa, wb, wh) = (
+                    model::arc_width(a),
+                    model::arc_width(b),
+                    model::arc_width(h),
+                );
+                assert!(wb >= wa - 2.0 || i == 0 || i == 10, "{z} {wa} {wb}");
+                assert!(wh >= wa.min(wb) - 1e-6 && wh <= wa.max(wb) + 1e-6, "{z}");
+            }
+            let mid = 0.5 * (piece.z0_mm + piece.z1_mm);
+            assert!(model::arc_width(wide.arc_at(mid)) > model::arc_width(piece.arc_at(mid)) + 5.0);
+        }
+    }
+
     #[test]
     fn a_marker_arc_variant_keeps_the_centre_and_sets_the_width() {
         let Some(model) = crate::electrode_catalog::by_name("Boston Scientific Vercise Directed")
