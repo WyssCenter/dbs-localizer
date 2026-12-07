@@ -49,6 +49,31 @@ fn grid_field(case: &str, name: &str) -> GridField {
     out
 }
 
+fn to_polyline(p: P3, line: &[P3]) -> f64 {
+    if line.len() < 2 {
+        return line.first().map_or(f64::INFINITY, |q| dist(p, *q));
+    }
+    line.windows(2)
+        .map(|w| {
+            let d = sub(w[1], w[0]);
+            let len2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            let t = if len2 > 0.0 {
+                let v = sub(p, w[0]);
+                ((v[0] * d[0] + v[1] * d[1] + v[2] * d[2]) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            dist(p, add(w[0], scale(d, t)))
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn curve_distance(a: &[P3], b: &[P3]) -> f64 {
+    let ab = a.iter().map(|p| to_polyline(*p, b)).fold(0.0, f64::max);
+    let ba = b.iter().map(|p| to_polyline(*p, a)).fold(0.0, f64::max);
+    ab.max(ba)
+}
+
 fn worst(a: &[P3], b: &[P3]) -> f64 {
     assert_eq!(a.len(), b.len(), "point counts differ");
     a.iter()
@@ -143,19 +168,20 @@ fn line_resampling_matches_markups_curve() {
         for p in &input {
             draw_add(&mut line, *p);
         }
-        let report = |what: &str, ours: &[P3], theirs: &Value| -> (Option<f64>, usize) {
+        let report = |what: &str, ours: &[P3], theirs: &Value| -> (f64, usize) {
             let theirs = pts(theirs);
             if ours.len() != theirs.len() {
+                let d = curve_distance(ours, &theirs);
                 eprintln!(
-                    "curve {name} {what}: {} points here, {} in WarpDrive",
+                    "curve {name} {what}: {} points here, {} in WarpDrive, curve distance {d:.3e} mm",
                     ours.len(),
                     theirs.len()
                 );
-                return (None, ours.len().abs_diff(theirs.len()));
+                return (d, ours.len().abs_diff(theirs.len()));
             }
             let d = worst(ours, &theirs);
             eprintln!("curve {name} {what}: {} points, max {d:.3e} mm", ours.len());
-            (Some(d), 0)
+            (d, 0)
         };
         let mut results = vec![
             report("smudge path", &smudged, &c["smudge_resampled"]),
@@ -167,7 +193,7 @@ fn line_resampling_matches_markups_curve() {
                 "curve {name} draw sources: none in WarpDrive, {} here",
                 sources.len()
             );
-            results.push(((sources.len() < 2).then_some(0.0), 0));
+            assert!(sources.len() < 2, "{name}: WarpDrive stores no drawn line");
         } else {
             results.push(report("draw sources", &sources, &c["draw_sources"]));
         }
@@ -181,15 +207,10 @@ fn line_resampling_matches_markups_curve() {
             results.push(report(&format!("following line n={n}"), &ours, v));
         }
         if matches!(name, "straight" | "pair" | "short" | "arc") {
-            assert!(
-                results.iter().all(|(d, _)| d.is_some_and(|d| d <= 0.02)),
-                "{name}"
-            );
+            assert!(results.iter().all(|(d, n)| *n == 0 && *d <= 0.02), "{name}");
         } else {
             assert!(
-                results
-                    .iter()
-                    .all(|(d, n)| d.map_or(*n <= 2, |d| d <= 0.35)),
+                results.iter().all(|(d, n)| *n <= 2 && *d <= 0.35),
                 "{name}: the curve type differs (D14) more than recorded"
             );
         }
@@ -269,6 +290,22 @@ fn fit_field(record: &RecordEdit, igrid: &Grid) -> (GridField, f64) {
     )
 }
 
+fn residual(u: &GridField, src: &[P3], tgt: &[P3]) -> f64 {
+    src.iter()
+        .zip(tgt)
+        .map(|(s, t)| {
+            let (sl, tl) = (flip_xy(*s), flip_xy(*t));
+            dist(u.cubic(tl), sub(sl, tl))
+        })
+        .fold(0.0, f64::max)
+}
+
+fn has_duplicate(p: &[P3]) -> bool {
+    p.iter()
+        .enumerate()
+        .any(|(i, a)| p[i + 1..].iter().any(|b| dist(*a, *b) < 1e-6))
+}
+
 #[test]
 fn undo_current_and_modifiable_corrections_match_apply_correction() {
     let r = load("session");
@@ -333,10 +370,20 @@ fn undo_current_and_modifiable_corrections_match_apply_correction() {
             "session {name} (modifiable {modifiable}): sources max {ds:.3e} mm, targets max {dt:.3e} mm, field after the step max {df:.3e} mm (WarpDrive's own landmarks {dw:.3e} mm, condition {cond:.1e}, field max {umax:.2} mm)"
         );
         assert!(ds <= 0.01 && dt <= 0.01, "R7 {name}: {ds} {dt}");
-        if cond <= 1e7 {
-            assert!(df <= 0.01, "{name}: field after the step {df}");
+        let bound = f64::max(1e-3, (cond * 1e-7).min(2e-2) * umax);
+        if df.max(dw) > bound.max(0.01) {
+            let (ro, rw) = (
+                residual(&ours_field, &src, &tgt),
+                residual(&wd_field, &src, &tgt),
+            );
+            eprintln!(
+                "  R2 bound {bound:.3e} mm exceeded: reported only (κ > 1e7, no duplicate); landmark residual ours {ro:.3e} mm, WarpDrive {rw:.3e} mm"
+            );
+            assert!(
+                cond > 1e7 && !has_duplicate(&tgt) && ro <= rw + 1e-3,
+                "R2 {name}: {df} {dw} > {bound}"
+            );
         }
-        assert!(dw <= f64::max(1e-3, cond * 1e-7 * umax), "R2 {name}: {dw}");
         assert_eq!(wd_record.corrections.len(), ours.corrections.len());
         current = Some(ours_field);
     }

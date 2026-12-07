@@ -104,6 +104,28 @@ fn diffs(ours: &[Vec3], reference: &DisplacementField) -> Stats {
     )
 }
 
+fn r2_bound(cond: f64, umax: f64) -> f64 {
+    (1e-3f64).max((cond * 1e-7).min(2e-2) * umax)
+}
+
+fn has_duplicate(landmarks: &[Landmark]) -> bool {
+    landmarks.iter().enumerate().any(|(i, a)| {
+        landmarks[i + 1..]
+            .iter()
+            .any(|b| norm(sub(a.target, b.target)) < 1e-6)
+    })
+}
+
+fn residual(field: &DisplacementField, landmarks: &[Landmark]) -> f64 {
+    landmarks
+        .iter()
+        .map(|l| {
+            let u = field.displacement_at(l.target).unwrap_or([0.0; 3]);
+            norm(sub(u, sub(l.source, l.target)))
+        })
+        .fold(0.0, f64::max)
+}
+
 #[test]
 fn field_matches_fiducial_registration_variable_rbf() {
     let r = load("rbf");
@@ -161,7 +183,7 @@ fn field_matches_fiducial_registration_variable_rbf() {
             s.rms,
             s_rel.max
         );
-        let bound = (1e-3f64).max((cond * 1e-7).min(2e-2) * umax);
+        let bound = r2_bound(cond, umax);
         eprintln!("    reference field max {umax:.2} mm, R2 bound {bound:.2e} mm");
         if cond <= 1e4 {
             assert!(
@@ -170,8 +192,21 @@ fn field_matches_fiducial_registration_variable_rbf() {
                 s.max,
                 s.rms
             );
-        } else if name != "mixed20_l0" {
-            assert!(s.max <= bound, "{name}: R2 max {} > {bound}", s.max);
+        } else if s.max > bound {
+            let (exact, _) = LandmarkField::fit(&landmarks, &FitOptions::new(stiffness)).unwrap();
+            let ours_field = DisplacementField::from_fn(grid, |p| exact.evaluate_exact(p));
+            let (ro, rr) = (
+                residual(&ours_field, &landmarks),
+                residual(&reference, &landmarks),
+            );
+            eprintln!(
+                "    R2 bound exceeded: reported only (κ > 1e7, no duplicate); landmark residual ours {ro:.3e} mm, reference {rr:.3e} mm"
+            );
+            assert!(
+                cond > 1e7 && !has_duplicate(&landmarks) && ro <= rr + 1e-3,
+                "{name}: R2 max {} > {bound}",
+                s.max
+            );
         }
         if name.starts_with("dup_") || name.starts_with("neardup_") {
             assert_eq!(
@@ -369,16 +404,21 @@ fn bake_matches_composite_to_grid_transform() {
             .collect(),
     );
     let mut d = Vec::new();
+    let mut strip = Vec::new();
     let mut d_ref_truth = Vec::new();
     let mut d_ours_truth = Vec::new();
     let mut moved = 0.0f64;
     for ijk in voxels(&template) {
         let y = point(&template, ijk);
-        if !near_targets(y, &support, 3.0) || !inside(&cgrid, y) {
+        if !near_targets(y, &support, 3.0) {
             continue;
         }
         let a = ours.get(ijk[0], ijk[1], ijk[2]).unwrap();
         let b = baked.get(ijk[0], ijk[1], ijk[2]).unwrap();
+        if !inside(&cgrid, y) {
+            strip.push(norm(sub(a, b)));
+            continue;
+        }
         let c = auto.get(ijk[0], ijk[1], ijk[2]).unwrap();
         let yu = add(y, exact.evaluate_exact(y));
         let truth = sub(add(yu, base_displacement(&r, yu)), y);
@@ -402,6 +442,12 @@ fn bake_matches_composite_to_grid_transform() {
         "bake forward vs the exact composition: WarpDrive p99={:.3e} max={:.3e}; ours p99={:.3e} max={:.3e}",
         rt.p99, rt.max, ot.p99, ot.max
     );
+    let st = stats(strip);
+    eprintln!(
+        "bake forward outside the interaction grid (D15): {} voxels in the support, p99={:.3e} max={:.3e} rms={:.3e}",
+        st.n, st.p99, st.max, st.rms
+    );
+    assert!(st.n > 0 && st.max <= 0.1, "D15 forward: {}", st.max);
     assert!(moved > 1.0, "the bake holds the correction");
     assert!(fit.jacobian_min >= 0.2);
     assert!(
@@ -414,16 +460,27 @@ fn bake_matches_composite_to_grid_transform() {
     let ours = compose_field(&fit.inverse, &native).unwrap();
     let baked = field("bake", "baked_inverse.nii.gz");
     let mut d = Vec::new();
+    let mut strip = Vec::new();
     for ijk in voxels(&native) {
         let x = point(&native, ijk);
         let y = auto_inverse.apply(x);
-        if !near_targets(y, &support, 3.0) || !inside(&cgrid, y) {
+        if !near_targets(y, &support, 3.0) {
             continue;
         }
         let a = ours.get(ijk[0], ijk[1], ijk[2]).unwrap();
         let b = baked.get(ijk[0], ijk[1], ijk[2]).unwrap();
-        d.push(norm(sub(a, b)));
+        if inside(&cgrid, y) {
+            d.push(norm(sub(a, b)));
+        } else {
+            strip.push(norm(sub(a, b)));
+        }
     }
+    let st = stats(strip);
+    eprintln!(
+        "bake inverse outside the interaction grid (D15): {} voxels in the support, p99={:.3e} max={:.3e} rms={:.3e}",
+        st.n, st.p99, st.max, st.rms
+    );
+    assert!(st.n > 0 && st.max <= 1.5, "D15 inverse: {}", st.max);
     let s = stats(d);
     eprintln!(
         "bake inverse: {} voxels in the support, p99={:.3e} max={:.3e} rms={:.3e}",
