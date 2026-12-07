@@ -33,15 +33,17 @@ use dbsloc_pipeline::backdrops::{BackdropKind, BackdropOption};
 use crate::app::{tokens, DbslocAppState, RunProgress, StageRunStatus};
 
 pub use dbsloc_ui::{
-    ants_programs_needed, finer_disabled_hover, finer_selection_warning, finer_than_voxel,
-    grid_size_text, norm_custom_range, precoreg_needed, registration_method_label,
-    stage_status_detail, stages_with_precoreg, stepped_grid_text, BrainshiftMaskChoice, ImageKind,
-    ImageRow, LeadReview, MetalContrast, NormResolution, PipelineReadiness, RecoSideSummary,
-    ReconMethod, RegistrationEngine, RegistrationReview, ReviewMode, RunRequest, StageMeta,
-    StageSettings, StageState, SubjectResult, UpstreamReviewWarning, BRAINSHIFT_MASK_HOVER,
-    BRAINSHIFT_MASK_LABEL, EL_MODEL_FROM_SUBJECT_HOVER, EL_MODEL_FROM_SUBJECT_LABEL,
-    REVIEW_MODE_HOVER, REVIEW_MODE_LABEL, REVIEW_REGISTRATIONS_HOVER, REVIEW_REGISTRATIONS_LABEL,
-    STAGE_META,
+    ants_programs_needed, brainshift_leaddbs_masks_text, finer_disabled_hover,
+    finer_selection_warning, finer_than_voxel, grid_size_text, norm_custom_range, precoreg_needed,
+    registration_method_label, stage_status_detail, stages_with_precoreg, stepped_grid_text,
+    BrainshiftMaskChoice, ImageKind, ImageRow, LeadReview, MetalContrast, NormResolution,
+    PipelineReadiness, RecoSideSummary, ReconMethod, RegistrationEngine, RegistrationReview,
+    ReviewMode, RunRequest, StageMeta, StageSettings, StageState, SubjectResult,
+    UpstreamReviewWarning, BRAINSHIFT_FINE_HINT, BRAINSHIFT_FINE_UNAVAILABLE,
+    BRAINSHIFT_LEADDBS_MASKS_TEXT, BRAINSHIFT_MASKS_SOURCE_HOVER, BRAINSHIFT_MASK_HOVER,
+    BRAINSHIFT_MASK_LABEL, BRAINSHIFT_OWN_MASKS_TEXT, EL_MODEL_FROM_SUBJECT_HOVER,
+    EL_MODEL_FROM_SUBJECT_LABEL, REVIEW_MODE_HOVER, REVIEW_MODE_LABEL, REVIEW_REGISTRATIONS_HOVER,
+    REVIEW_REGISTRATIONS_LABEL, STAGE_META,
 };
 
 /// One body-text line height — the layout unit for this GUI.
@@ -2053,41 +2055,81 @@ pub(crate) fn fold_unselected_cards(ctx: &egui::Context, settings: &StageSetting
 
 const SCENE_BRAINSHIFT_STALE_HOVER: &str = "The reconstruction file was built with another brain-shift correction state than the subject has now (switched on, switched off or computed again). The leads are drawn as the file has them until Reconstruct runs again.";
 
-const BRAINSHIFT_MASKS_NOTE: &str = "The subcortical masks are read from the Lead-DBS folder below, the same setting as in the Visualize step.";
-
 type MaskCheckKey = (Option<PathBuf>, Option<String>, BrainshiftMaskChoice);
 
-type MaskCheck = (MaskCheckKey, Option<&'static str>, std::time::Instant);
+#[derive(Clone, Debug, PartialEq)]
+struct MaskStatus {
+    missing: Option<&'static str>,
+    own: bool,
+    leaddbs_dir: Option<PathBuf>,
+}
+
+type MaskCheck = (MaskCheckKey, MaskStatus, std::time::Instant);
 
 static MASK_CHECK: std::sync::Mutex<Option<MaskCheck>> = std::sync::Mutex::new(None);
 
 const MASK_CHECK_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn brainshift_missing_mask(state: &DbslocAppState) -> Option<&'static str> {
+fn brainshift_mask_status(state: &DbslocAppState) -> MaskStatus {
     let key: MaskCheckKey = (
         state.stage.leaddbs_atlases_dir.clone(),
         state.normalization_template.clone(),
         state.stage.brainshift_mask,
     );
     let mut cache = MASK_CHECK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((k, missing, at)) = cache.as_ref() {
+    if let Some((k, status, at)) = cache.as_ref() {
         if *k == key && at.elapsed() < MASK_CHECK_MAX_AGE {
-            return *missing;
+            return status.clone();
         }
     }
     let mask = dbsloc_pipeline::options::BrainshiftMask::parse(key.2.value()).unwrap_or_default();
-    let missing = dbsloc_pipeline::brainshift::missing_mask(
-        key.0.as_deref(),
-        key.1.as_deref().map(Path::new),
-        mask,
-    );
-    *cache = Some((key, missing, std::time::Instant::now()));
-    missing
+    let dir = key.0.as_deref();
+    let template = key.1.as_deref().map(Path::new);
+    let masks = dbsloc_pipeline::brainshift::resolved_masks(dir, template);
+    let own = masks.source == dbsloc_pipeline::subcortical_mask::MaskSource::Dbsloc;
+    let status = MaskStatus {
+        missing: dbsloc_pipeline::brainshift::missing_mask(dir, template, mask),
+        own,
+        leaddbs_dir: (!own)
+            .then(|| masks.coarse.parent().map(Path::to_path_buf))
+            .flatten(),
+    };
+    *cache = Some((key, status.clone(), std::time::Instant::now()));
+    status
+}
+
+fn brainshift_mask_problem(state: &DbslocAppState) -> Option<String> {
+    let status = brainshift_mask_status(state);
+    if let Some(name) = status.missing {
+        return Some(brainshift_mask_text(name));
+    }
+    (status.own && state.stage.brainshift_mask == BrainshiftMaskChoice::CoarseFine)
+        .then(brainshift_fine_text)
+}
+
+fn brainshift_fine_text() -> String {
+    format!(
+        "{} {BRAINSHIFT_FINE_HINT} Or choose the mask {}.",
+        BRAINSHIFT_FINE_UNAVAILABLE,
+        BrainshiftMaskChoice::Coarse.label()
+    )
+}
+
+pub(crate) fn brainshift_masks_source_text(own: bool, leaddbs_dir: Option<&Path>) -> String {
+    match (own, leaddbs_dir) {
+        (true, _) => BRAINSHIFT_OWN_MASKS_TEXT.to_owned(),
+        (false, Some(dir)) => brainshift_leaddbs_masks_text(&dir.display().to_string()),
+        (false, None) => BRAINSHIFT_LEADDBS_MASKS_TEXT.to_owned(),
+    }
+}
+
+pub(crate) fn brainshift_own_masks_now(state: &DbslocAppState) -> bool {
+    brainshift_mask_status(state).own
 }
 
 fn brainshift_mask_text(name: &str) -> String {
     format!(
-        "The brain-shift correction needs the {name} subcortical mask of a Lead-DBS installation: choose the Lead-DBS atlases directory below, or the mask {}.",
+        "The brain-shift correction needs the {name} subcortical mask, which this installation lacks: reinstall the program, choose a Lead-DBS atlases directory below that holds Lead-DBS's masks, or choose the mask {}.",
         BrainshiftMaskChoice::None.label()
     )
 }
@@ -2100,10 +2142,11 @@ pub(crate) fn brainshift_mask_blocker(
     if !runnable.contains(&Stage::Brainshift) || readiness.has_brainshift {
         return None;
     }
-    brainshift_missing_mask(state).map(brainshift_mask_text)
+    brainshift_mask_problem(state)
 }
 
 fn brainshift_options(ui: &mut egui::Ui, state: &mut DbslocAppState) {
+    let status = brainshift_mask_status(state);
     ui.horizontal(|ui| {
         ui.add(egui::Label::new(format!("{BRAINSHIFT_MASK_LABEL}:")).selectable(false))
             .on_hover_text(BRAINSHIFT_MASK_HOVER);
@@ -2112,8 +2155,16 @@ fn brainshift_options(ui: &mut egui::Ui, state: &mut DbslocAppState) {
             .selected_text(current.label())
             .show_ui(ui, |ui| {
                 for choice in BrainshiftMaskChoice::ALL {
-                    ui.selectable_value(&mut state.stage.brainshift_mask, choice, choice.label())
-                        .on_hover_text(choice.hover());
+                    let offered = !(status.own && choice == BrainshiftMaskChoice::CoarseFine);
+                    ui.add_enabled_ui(offered, |ui| {
+                        ui.selectable_value(
+                            &mut state.stage.brainshift_mask,
+                            choice,
+                            choice.label(),
+                        )
+                        .on_hover_text(choice.hover())
+                        .on_disabled_hover_text(BRAINSHIFT_FINE_UNAVAILABLE);
+                    });
                 }
             })
             .response
@@ -2122,18 +2173,28 @@ fn brainshift_options(ui: &mut egui::Ui, state: &mut DbslocAppState) {
     let pal = palette(ui);
     ui.add(
         egui::Label::new(
-            egui::RichText::new(BRAINSHIFT_MASKS_NOTE)
-                .small()
-                .color(pal.text_muted),
+            egui::RichText::new(brainshift_masks_source_text(
+                status.own,
+                status.leaddbs_dir.as_deref(),
+            ))
+            .small()
+            .color(pal.text_muted),
         )
         .wrap(),
     )
-    .on_hover_text(BRAINSHIFT_MASK_HOVER);
-    if let Some(name) = brainshift_missing_mask(state) {
+    .on_hover_text(BRAINSHIFT_MASKS_SOURCE_HOVER);
+    if status.own {
         ui.add(
-            egui::Label::new(egui::RichText::new(brainshift_mask_text(name)).color(pal.warn))
-                .wrap(),
+            egui::Label::new(
+                egui::RichText::new(BRAINSHIFT_FINE_HINT)
+                    .small()
+                    .color(pal.text_muted),
+            )
+            .wrap(),
         );
+    }
+    if let Some(problem) = brainshift_mask_problem(state) {
+        ui.add(egui::Label::new(egui::RichText::new(problem).color(pal.warn)).wrap());
     }
     atlases_dir_row(ui, state);
 }

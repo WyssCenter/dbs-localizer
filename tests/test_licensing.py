@@ -76,6 +76,10 @@ SENTINELS = (
         "resources/templates/space/MNI152NLin2009bAsym/res-1mm/t1.nii.gz",
         "LicenseRef-MNI-ICBM2009",
     ),
+    (
+        "resources/templates/space/MNI152NLin2009bAsym/subcortical/*.nii.gz",
+        "CC-BY-4.0 AND LicenseRef-MNI-ICBM2009",
+    ),
     ("crates/dbsloc-viz/assets/fonts/IBMPlexSans-Regular.ttf", "OFL-1.1"),
     ("fastwarp/crates/fastwarp-reg/tests/data/ms0.mat", "Apache-2.0"),
     ("fastwarp/NOTICE", "Apache-2.0"),

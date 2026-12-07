@@ -734,16 +734,69 @@ fn mask_files(
     }
 }
 
+pub const FINE_NEEDS_LEADDBS: &str = "E_SCRF_fine: the coarse_fine mask needs Lead-DBS's subcortical masks; the program's own masks offer the coarse step only. Set the Lead-DBS folder (--leaddbs-atlases-dir, DBSLOC_LEADDBS_ATLASES_DIR or the Lead-DBS atlases directory of the application; specs/17) or use the mask coarse";
+
+pub fn resolved_masks(
+    leaddbs_dir: Option<&Path>,
+    template: Option<&Path>,
+) -> subcortical_mask::SubcorticalMasks {
+    let space = template.map_or_else(
+        || MASK_SPACE.to_owned(),
+        crate::template_catalog::infer_space,
+    );
+    subcortical_mask::resolve_installed(leaddbs_dir, &space)
+}
+
+pub fn fine_needs_leaddbs(
+    masks: &subcortical_mask::SubcorticalMasks,
+    mask: BrainshiftMask,
+) -> bool {
+    mask == BrainshiftMask::CoarseFine && masks.source == MaskSource::Dbsloc
+}
+
+pub fn fine_needs_leaddbs_message(leaddbs_dir: Option<&Path>) -> String {
+    match leaddbs_dir {
+        None => FINE_NEEDS_LEADDBS.to_owned(),
+        Some(dir) => format!(
+            "E_SCRF_fine: the coarse_fine mask needs Lead-DBS's subcortical masks, and the Lead-DBS folder {} has none (secondstepmask and thirdstepmask under templates/space/<space>/subcortical/); the program's own masks offer the coarse step only. Point the Lead-DBS folder to an installation that has them (specs/17) or use the mask coarse",
+            crate::paths::expand_user(dir).display()
+        ),
+    }
+}
+
+fn fine_mask_error(opts: &RunOptions, space: &str) -> Option<String> {
+    if opts.brainshift_mask != BrainshiftMask::CoarseFine {
+        return None;
+    }
+    let masks = subcortical_mask::resolve_installed(opts.leaddbs_atlases_dir.as_deref(), space);
+    fine_needs_leaddbs(&masks, opts.brainshift_mask)
+        .then(|| fine_needs_leaddbs_message(opts.leaddbs_atlases_dir.as_deref()))
+}
+
+fn check_fine_masks(opts: &RunOptions, space: &str) -> PipelineResult<()> {
+    match fine_mask_error(opts, space) {
+        Some(msg) => Err(fail(msg)),
+        None => Ok(()),
+    }
+}
+
+pub fn run_level_error(opts: &RunOptions) -> Option<String> {
+    if !opts.brainshift || !opts.stages.contains(&Stage::Brainshift) {
+        return None;
+    }
+    let space = opts.normalization_template.as_deref().map_or_else(
+        || MASK_SPACE.to_owned(),
+        crate::template_catalog::infer_space,
+    );
+    fine_mask_error(opts, &space).map(|msg| format!("brainshift: {msg}"))
+}
+
 pub fn missing_mask(
     leaddbs_dir: Option<&Path>,
     template: Option<&Path>,
     mask: BrainshiftMask,
 ) -> Option<&'static str> {
-    let space = template.map_or_else(
-        || MASK_SPACE.to_owned(),
-        crate::template_catalog::infer_space,
-    );
-    let masks = subcortical_mask::resolve_installed(leaddbs_dir, &space);
+    let masks = resolved_masks(leaddbs_dir, template);
     mask_files(&masks, mask)
         .into_iter()
         .find(|(_, p)| !p.is_file())
@@ -1403,6 +1456,7 @@ fn compute_once(
     cancel: Option<&AtomicBool>,
     tx: Option<&mpsc::Sender<RunEvent>>,
 ) -> PipelineResult<Option<BrainshiftMask>> {
+    check_fine_masks(opts, &inputs.space)?;
     let ants = match reg.engine {
         None => Some(crate::stage_impl::require_binary(
             "antsRegistration",
@@ -1496,11 +1550,13 @@ pub fn review_paths(sub: &Subject) -> Option<crate::checkreg::BrainshiftPaths> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReviewSummary {
     pub mask: Option<BrainshiftMask>,
     pub shift_mean_mm: Option<f64>,
     pub shift_max_mm: Option<f64>,
+    pub mask_source: Option<MaskSource>,
+    pub mask_dir: Option<PathBuf>,
 }
 
 pub fn review_summary(method_log: &Path) -> Option<ReviewSummary> {
@@ -1511,6 +1567,17 @@ pub fn review_summary(method_log: &Path) -> Option<ReviewSummary> {
         mask: recorded_mask(&rec),
         shift_mean_mm: read("mean"),
         shift_max_mm: read("max"),
+        mask_source: rec
+            .get("mask_source")
+            .and_then(Value::as_str)
+            .and_then(MaskSource::parse),
+        mask_dir: rec
+            .get("mask_files")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .and_then(|p| Path::new(p).parent())
+            .map(Path::to_path_buf),
     })
 }
 
@@ -1578,6 +1645,14 @@ fn write_outputs(
             .mask_paths
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()),
+    );
+    extra.insert(
+        "mask_sha256".into(),
+        json!(prepared
+            .mask_paths
+            .iter()
+            .map(|p| crate::sha256::file_sha256_hex(p).ok())
             .collect::<Vec<_>>()),
     );
     extra.insert("postop_modality".into(), json!(inputs.postop.as_str()));

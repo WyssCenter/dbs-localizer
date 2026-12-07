@@ -636,19 +636,27 @@ fn normalize_with_the_subcortical_refine_cites_schoenecker_and_lead_dbs() {
     );
     let own = json!({"method": "ants_syn", "reg_backend": "ants", "ants_scrf": true, "mask_source": "dbsloc"});
     let (p, refs) = normalize(&own, None).unwrap();
-    assert!(
-        p.contains("a coarse subcortical mask of the template"),
-        "{p}"
-    );
+    assert!(p.contains("AHEAD atlas"), "{p}");
+    assert!(p.contains("MASSP 2.0 atlas"), "{p}");
     assert_eq!(
         refs,
         vec![
             REF_AVANTS,
             REF_SCHOENECKER_2009,
             REF_HORN_KUEHN_2015,
+            REF_ALKEMADE_2020,
+            REF_BAZIN_2020,
+            REF_BAZIN_2024,
             REF_AVANTS_2011
         ]
     );
+    let unknown = json!({"method": "ants_syn", "reg_backend": "ants", "ants_scrf": true});
+    let (p, refs) = normalize(&unknown, None).unwrap();
+    assert!(
+        p.contains("a coarse subcortical mask of the template"),
+        "{p}"
+    );
+    assert!(!refs.contains(&REF_ALKEMADE_2020));
     let off = json!({"method": "ants_syn", "reg_backend": "ants", "ants_scrf": false});
     let (p, refs) = normalize(&off, None).unwrap();
     assert!(!p.contains("further SyN"), "{p}");
@@ -766,6 +774,26 @@ fn brainshift_reports_only_what_the_record_backs() {
     let bare = brainshift(&json!({"mask": "coarse"})).unwrap();
     assert!(bare.0.contains("coarse subcortical"), "{}", bare.0);
     assert!(!bare.0.contains("carried out"), "{}", bare.0);
+    assert!(!bare.0.contains("subcortical masks were"), "{}", bare.0);
+    let (p, refs) = brainshift(&json!({"mask": "coarse", "mask_source": "dbsloc"})).unwrap();
+    assert!(p.contains("those of Wyss DBS Localizer"), "{p}");
+    assert!(p.contains("(Alkemade et al. 2020)"), "{p}");
+    assert!(p.contains("MASSP 2.0 atlas"), "{p}");
+    assert_eq!(
+        refs,
+        vec![
+            REF_SCHOENECKER_2009,
+            REF_HORN_KUEHN_2015,
+            REF_ALKEMADE_2020,
+            REF_BAZIN_2020,
+            REF_BAZIN_2024
+        ]
+    );
+    let (p, refs) = brainshift(&json!({"mask": "coarse_fine", "mask_source": "leaddbs"})).unwrap();
+    assert!(p.contains("distributed with Lead-DBS"), "{p}");
+    assert!(!refs.contains(&REF_ALKEMADE_2020));
+    let (p, _) = brainshift(&json!({"mask": "none", "mask_source": "dbsloc"})).unwrap();
+    assert!(!p.contains("AHEAD"), "{p}");
 }
 
 fn reco_with_status(method: &str, right: &str, left: &str) -> Value {

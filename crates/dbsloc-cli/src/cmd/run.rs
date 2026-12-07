@@ -55,7 +55,7 @@ pub struct RunArgs {
     /// drop the rigid alignment to the template (precoreg) and the coregistration (coreg) stages
     #[arg(long, help_heading = "Stages")]
     pub no_coreg: bool,
-    /// run the brain-shift correction (subcortical refine), which is off by default; naming brainshift in --stages also turns it on
+    /// run the brain-shift correction (subcortical refine), which is off by default; naming brainshift in --stages also turns it on. The program's own masks offer the coarse step; the coarse, then fine mask (run option brainshift_mask coarse_fine) needs Lead-DBS's masks (--leaddbs-atlases-dir)
     #[arg(long, help_heading = "Stages")]
     pub brainshift: bool,
     /// drop reconstruct stage
@@ -157,7 +157,7 @@ pub struct RunArgs {
     /// output folder of the pipeline that holds sub-<id>/ with the locks and every derived file (default: <dataset_root>/derivatives/leaddbs); a relative path is taken from the current directory. Environment variable: DBSLOC_OUTPUT_DIR
     #[arg(long, value_name = "DIR", help_heading = "Output", value_hint = ValueHint::DirPath)]
     pub output_dir: Option<PathBuf>,
-    /// directory of further Lead-DBS atlases for the 3D scene: a Lead-DBS installation folder or its atlases directory; every atlas folder in it is listed beside the bundled atlases when reconstruct or visualize writes the scene manifest (never copied), and the subcortical refine of normalize (DBSLOC_ANTS_SCRF) uses the installation's subcortical masks when it has them; a relative path is taken from the current directory. Environment variable: DBSLOC_LEADDBS_ATLASES_DIR
+    /// directory of further Lead-DBS atlases for the 3D scene: a Lead-DBS installation folder or its atlases directory; every atlas folder in it is listed beside the bundled atlases when reconstruct or visualize writes the scene manifest (never copied), and the brain-shift correction and the subcortical refine of normalize (DBSLOC_ANTS_SCRF) use the installation's subcortical masks when it has them instead of the program's own (needed for the fine step of the brain-shift correction); a relative path is taken from the current directory. Environment variable: DBSLOC_LEADDBS_ATLASES_DIR
     #[arg(long, value_name = "DIR", help_heading = "Output", value_hint = ValueHint::DirPath)]
     pub leaddbs_atlases_dir: Option<PathBuf>,
     /// post-op images the pipeline uses when a subject has both a post-op CT and a post-op MR: auto = CT unless the subject's uiprefs.mat chose MR; ct / mri force one and fail with E_MISS_POSTOP when that image is missing. Environment variable: DBSLOC_POSTOP_MODALITY

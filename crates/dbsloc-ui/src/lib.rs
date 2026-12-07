@@ -28,13 +28,15 @@ pub use readiness::{
     StageState,
 };
 pub use settings::{
-    ants_programs_needed, coregister_engine_blocker, finer_disabled_hover, finer_selection_warning,
-    finer_than_voxel, grid_size_text, norm_custom_range, normalize_engine_blocker,
-    precoreg_engine_blocker, precoreg_needed, preprocess_engine_blocker, registration_method_label,
-    stage_status, stage_status_detail, stages_with_precoreg, stepped_grid_text,
-    BrainshiftMaskChoice, MetalContrast, NormResolution, PostopModality, ReconMethod,
-    RegistrationEngine, RunRequest, StageMeta, StageSettings, UpstreamReviewWarning,
-    BRAINSHIFT_MASK_HOVER, BRAINSHIFT_MASK_LABEL, EL_MODEL_FROM_SUBJECT_HOVER,
+    ants_programs_needed, brainshift_leaddbs_masks_text, coregister_engine_blocker,
+    finer_disabled_hover, finer_selection_warning, finer_than_voxel, grid_size_text,
+    norm_custom_range, normalize_engine_blocker, precoreg_engine_blocker, precoreg_needed,
+    preprocess_engine_blocker, registration_method_label, stage_status, stage_status_detail,
+    stages_with_precoreg, stepped_grid_text, BrainshiftMaskChoice, MetalContrast, NormResolution,
+    PostopModality, ReconMethod, RegistrationEngine, RunRequest, StageMeta, StageSettings,
+    UpstreamReviewWarning, BRAINSHIFT_FINE_HINT, BRAINSHIFT_FINE_UNAVAILABLE,
+    BRAINSHIFT_LEADDBS_MASKS_TEXT, BRAINSHIFT_MASKS_SOURCE_HOVER, BRAINSHIFT_MASK_HOVER,
+    BRAINSHIFT_MASK_LABEL, BRAINSHIFT_OWN_MASKS_TEXT, EL_MODEL_FROM_SUBJECT_HOVER,
     EL_MODEL_FROM_SUBJECT_LABEL, REVIEW_MODE_HOVER, REVIEW_MODE_LABEL, REVIEW_REGISTRATIONS_HOVER,
     REVIEW_REGISTRATIONS_LABEL, STAGE_META,
 };

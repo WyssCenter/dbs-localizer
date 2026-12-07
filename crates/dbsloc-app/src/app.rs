@@ -6449,6 +6449,8 @@ impl eframe::App for DbslocApp {
             RefineActivity::Idle
         };
         self.review_panel.set_refine_block(self.norm_refusal());
+        self.review_panel
+            .set_own_masks_now(crate::panels::brainshift_own_masks_now(&self.state));
         let norm_lock = (self.stage_panel.running
             && self
                 .norm_tab

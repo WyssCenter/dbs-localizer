@@ -3,13 +3,15 @@
 
 """
 End-to-end brain-shift correction (specs/18) on the synthetic head: preprocess, coreg and
-normalize, then ``--stages brainshift,reconstruct`` with stand-in subcortical masks in a fake
-Lead-DBS folder. The synthetic CT has no brain shift, so the correction must stay close to the
-identity. Runs the Rust ``dbsloc`` binary (``DBSLOC_BIN``); skips without ANTs or the binary.
+normalize, then ``--stages brainshift,reconstruct`` with stand-in subcortical masks in a
+fake Lead-DBS folder, and once more with the program's own masks (no Lead-DBS folder). The
+synthetic CT has no brain shift, so the correction must stay close to the identity. Runs the
+Rust ``dbsloc`` binary (``DBSLOC_BIN``); skips without ANTs or the binary.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -214,3 +216,17 @@ def test_brainshift_correction_on_the_synthetic_head(tmp_path: Path) -> None:
     for side, mni in plain["mni"].items():
         d = np.linalg.norm(np.asarray(mni["coords_mm"]) - first_mni[side], axis=1)
         assert d.max() < _MAX_SHIFT_MM + 0.5, (side, d)
+
+    coarse_box = anat / "sub-01_space-anchorNative_desc-secondstepmask.nii.gz"
+    stand_in = coarse_box.read_bytes()
+    own = _results(_run(tmp_path, tpl, "brainshift", "--overwrite-approved"))
+    assert own["brainshift"].startswith("ok:brainshift:coarse:"), own
+    rec = json.loads(
+        (bs / "log" / "sub-01_desc-brainshiftmethod.json").read_text(encoding="utf-8")
+    )
+    assert rec["mask_source"] == "dbsloc"
+    assert len(rec["mask_sha256"]) == len(rec["mask_files"]) == 1
+    own_mask = Path(rec["mask_files"][0])
+    assert rec["mask_sha256"][0] == hashlib.sha256(own_mask.read_bytes()).hexdigest()
+    assert rec["shift_mm"]["max"] < _MAX_SHIFT_MM, rec["shift_mm"]
+    assert coarse_box.read_bytes() != stand_in

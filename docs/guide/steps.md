@@ -60,8 +60,7 @@ by default: on the Lead-Tutor test data it made the electrode positions less acc
 meant for runs that should follow Lead-DBS; set the environment variable `DBSLOC_ANTS_SCRF=1` to turn
 it on for `dbsloc run`. It uses the subcortical mask of a Lead-DBS installation when the Lead-DBS
 atlases directory points to one, the mask of the template's own space when the installation has
-one; the program's own mask is not shipped yet, so for now the option needs that Lead-DBS
-directory. Before any registration the step checks that the mask can be read, is not empty and
+one, and otherwise the program's own coarse mask. Before any registration the step checks that the mask can be read, is not empty and
 overlaps the template, and otherwise stops with `E_SCRF_mask`; `dbsloc run --plan` shows the mask
 or the error. With `DBSLOC_ANTS_SCRF` unset an approved normalization is kept as it is; with `1`
 or `0` it is redone when it was made otherwise, or with another mask.
@@ -104,10 +103,33 @@ the anchor, affine and only inside a box around the deep brain structures, and t
 
 It is off by default, because it changes every electrode coordinate and should be reviewed. On the
 command line `--brainshift` turns it on, and so does naming it in `--stages`
-(`dbsloc run my-study 01 --stages brainshift`). It needs the normalization, and for now the
-subcortical masks of a Lead-DBS installation (`--leaddbs-atlases-dir`), because the program's own
-masks are not shipped yet. The mask choice (`coarse`, the default, `coarse_fine` or `none`) is
-the run option `brainshift_mask` and has no flag.
+(`dbsloc run my-study 01 --stages brainshift`). It needs the normalization.
+
+Two sets of subcortical masks can be used:
+
+- *Program's own masks, built from the AHEAD and MASSP 2.0 atlases (thalamus, striatum, pallidum,
+  subthalamic nucleus, red nucleus, substantia nigra)*: the AHEAD atlas masks of the globus
+  pallidus, subthalamic nucleus, red nucleus and substantia nigra and the MASSP 2.0 atlas maps of
+  the thalamus, caudate, putamen and nucleus accumbens, joined with part of the template brain mask
+  and shaped to cover the same region as Lead-DBS's masks. They are used unless the next set is
+  found, and they offer the coarse step only.
+- *Lead-DBS's masks (from <folder>)*: used when `--leaddbs-atlases-dir` (or the *Lead-DBS atlases
+  directory* in the application) points to a Lead-DBS installation that has its subcortical masks.
+  Only they offer *coarse, then fine*.
+
+The record `brainshift/log/…_desc-brainshiftmethod.json` says which set was used (`mask_source`:
+`dbsloc` or `leaddbs`, the files in `mask_files` and their SHA-256 in `mask_sha256`), and the
+methods text names it. The program's own masks do not yet pass the comparison with Lead-DBS's
+masks: on ten test subjects the corrected positions differed from those with Lead-DBS's masks by
+about 0.1 to 0.2 mm with the coarse mask (median 0.15 mm, for corrections of 0.3 to 1.9 mm). Use
+Lead-DBS's masks when the results must match Lead-DBS. The program does not download Lead-DBS's
+masks: they come only inside Lead-DBS's data package of several gigabytes, which has no fixed
+download address and no stated licence for them.
+
+The mask choice (`coarse`, the default, `coarse_fine` or `none`) is the run option
+`brainshift_mask` and has no flag. `coarse_fine` with the program's own masks stops the run before its
+first step with `brainshift: E_SCRF_fine: …`, which names the fix: set the Lead-DBS folder (or,
+when one is set, says that it has no masks), or use `coarse`.
 
 The results go to `brainshift/` with Lead-DBS's file names, so Lead-DBS reads them and this
 program reads Lead-DBS's. The step then pauses for the [registration review](review.md) with two
@@ -125,8 +147,11 @@ or delete that file to stop using it.
 In the application, tick the *Brain-shift correction* card (between *Normalize to template* and
 *Reconstruct electrode*) and choose the *Mask* beside it; the masks are read from the *Lead-DBS
 atlases directory* shown on the same card (the setting is shared with *Write electrode image*).
-The review shows the two images, the computed shift (mean and largest, in millimetres) and the
-mask. While a run waits there, *Compute again with this mask* computes the correction again with
+Below the mask the card names the set in use with the words above. With the program's own masks,
+*Coarse, then fine subcortical mask* cannot be chosen, and the card says: *For Lead-DBS's own
+masks and the fine step, set your Lead-DBS folder as the Lead-DBS atlases directory below.* The
+review shows the two images, the computed shift (mean and largest, in millimetres), the mask and
+the set of masks. While a run waits there, *Compute again with this mask* computes the correction again with
 the mask chosen in the review, replaces the two images and waits again; the chosen mask is also
 kept as the card's setting. A review opened later from the card cannot compute again: choose the
 mask on the card and run the step again. Rejecting means that the correction is not applied:

@@ -237,6 +237,21 @@ fn lock_inputs(sub: &Subject, opts: &RunOptions) -> BTreeMap<String, Vec<PathBuf
     d
 }
 
+fn brainshift_would_skip(plan: &RunPlan, opts: &RunOptions) -> bool {
+    if opts.overwrite_approved {
+        return false;
+    }
+    let name = Stage::Brainshift.cli_name();
+    let deps = plan
+        .lock_input_paths
+        .as_ref()
+        .and_then(|m| m.get(name))
+        .map(Vec::as_slice);
+    let lock = stage_approval_path(&plan.subject.locks_dir(), name);
+    lock_allows_skip_with(&lock, deps, &mut HashMemo::default()).unwrap_or(false)
+        && brainshift::approved_outputs_match(&plan.subject, opts).is_ok()
+}
+
 fn approved_outcome() -> StageOutcome {
     StageOutcome::skipped_as("approved in locks/ with unchanged inputs", "skip:approved")
 }
@@ -510,6 +525,33 @@ fn run_pipeline_with_runner<F: FnMut(&RunEvent)>(
         return failed;
     }
     let plan = plan_run(opts);
+    if let Some(msg) = brainshift::run_level_error(opts) {
+        let kept = plan.as_ref().is_ok_and(|p| brainshift_would_skip(p, opts));
+        if opts.plan_only || kept {
+            sink(&RunEvent::LogLine {
+                line: if kept {
+                    format!("dbsloc: note: {msg} (the approved brain-shift result is kept, so the run goes on)")
+                } else {
+                    format!("dbsloc: note: {msg}")
+                },
+            });
+        } else {
+            sink(&RunEvent::StageStarted {
+                stage: Stage::Brainshift.label().to_owned(),
+            });
+            let failed = emit_stage_failure(
+                &mut sink,
+                Stage::Brainshift,
+                &error::PipelineError::Message(msg),
+            );
+            sink(&RunEvent::PipelineCompleted {
+                stages_ok: 0,
+                stages_failed: failed,
+                stages_skipped: 0,
+            });
+            return failed;
+        }
+    }
     let mut ok: u32 = 0;
     let mut failed: u32 = 0;
     let mut skipped: u32 = 0;
@@ -1135,6 +1177,109 @@ mod driver_tests {
         assert!(!events.iter().any(
             |e| matches!(e, RunEvent::StageFailed { message, .. } if message == PACER_UNAVAILABLE)
         ));
+    }
+
+    #[test]
+    fn a_fine_brainshift_run_with_the_program_masks_fails_before_any_stage() {
+        let opts = RunOptions {
+            brainshift: true,
+            brainshift_mask: options::BrainshiftMask::CoarseFine,
+            stages: vec![Stage::Preprocess, Stage::Normalize, Stage::Brainshift],
+            ..RunOptions::new("/no/such/dataset", "1")
+        };
+        static RAN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let counting = |_: &RunOptions,
+                        _: Stage,
+                        _: Option<&mpsc::Sender<RunEvent>>,
+                        _: Option<&AtomicBool>|
+         -> error::PipelineResult<StageOutcome> {
+            RAN.fetch_add(1, Ordering::SeqCst);
+            Ok(approved_outcome())
+        };
+        let mut events = Vec::new();
+        let failed =
+            run_pipeline_with_runner(&opts, |e| events.push(e.clone()), None, None, &counting);
+        assert_eq!(failed, 1);
+        assert_eq!(RAN.load(Ordering::SeqCst), 0);
+        assert!(events.iter().any(|e| matches!(e,
+            RunEvent::StageFailed { stage, message }
+                if stage == Stage::Brainshift.label()
+                    && message.starts_with("brainshift: E_SCRF_fine: ")
+                    && message.contains("--leaddbs-atlases-dir"))));
+        let folder = RunOptions {
+            leaddbs_atlases_dir: Some(PathBuf::from("/no/such/leaddbs")),
+            ..opts.clone()
+        };
+        let e = brainshift::run_level_error(&folder).unwrap();
+        assert!(e.starts_with("brainshift: E_SCRF_fine: "), "{e}");
+        assert!(
+            e.contains("has none (secondstepmask and thirdstepmask"),
+            "{e}"
+        );
+        assert!(!e.contains("--leaddbs-atlases-dir"), "{e}");
+        for other in [
+            RunOptions {
+                brainshift_mask: options::BrainshiftMask::Coarse,
+                ..opts.clone()
+            },
+            RunOptions {
+                brainshift: false,
+                ..opts.clone()
+            },
+            RunOptions {
+                stages: vec![Stage::Preprocess],
+                ..opts.clone()
+            },
+        ] {
+            assert_eq!(brainshift::run_level_error(&other), None);
+        }
+    }
+
+    #[test]
+    fn a_fine_brainshift_run_keeps_an_approved_result_with_the_program_masks() {
+        let root = scratch("fine_kept");
+        let opts = RunOptions {
+            brainshift: true,
+            brainshift_mask: options::BrainshiftMask::CoarseFine,
+            stages: vec![Stage::Brainshift],
+            stop_on_error: false,
+            headless: true,
+            no_scene3d: true,
+            checkreg: false,
+            ..RunOptions::new(&root, "1")
+        };
+        let sub = opts.resolve_subject().unwrap();
+        let log = derivatives::brainshift_method_log(&sub);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, r#"{"approval": 1, "mask": "coarse_fine"}"#).unwrap();
+        let lock = stage_approval_path(&sub.locks_dir(), Stage::Brainshift.cli_name());
+        locks::write_approval(&lock, true, None, &[], None).unwrap();
+        let mut events = Vec::new();
+        let failed =
+            run_pipeline_with_runner(&opts, |e| events.push(e.clone()), None, None, &completing);
+        assert_eq!(failed, 0, "{events:?}");
+        let seen = outcomes(&events);
+        assert!(
+            seen.contains(&(
+                Stage::Brainshift.label().to_owned(),
+                "skip:approved".to_owned()
+            )),
+            "{seen:?}"
+        );
+        assert!(events.iter().any(|e| matches!(e, RunEvent::LogLine { line }
+            if line.starts_with("dbsloc: note: brainshift: E_SCRF_fine: ") && line.contains("is kept"))));
+        let again = RunOptions {
+            overwrite_approved: true,
+            ..opts
+        };
+        let mut events = Vec::new();
+        let failed =
+            run_pipeline_with_runner(&again, |e| events.push(e.clone()), None, None, &completing);
+        assert_eq!(failed, 1);
+        assert!(outcomes(&events)
+            .iter()
+            .all(|(_, r)| r.starts_with("error: brainshift: E_SCRF_fine: ")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
