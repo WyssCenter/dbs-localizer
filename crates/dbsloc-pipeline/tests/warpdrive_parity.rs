@@ -130,6 +130,7 @@ fn residual(field: &DisplacementField, landmarks: &[Landmark]) -> f64 {
 fn field_matches_fiducial_registration_variable_rbf() {
     let r = load("rbf");
     let mut svd_checked = 0;
+    let mut exempt: Vec<String> = Vec::new();
     for c in r["cases"].as_array().unwrap() {
         let name = c["name"].as_str().unwrap();
         let fixed = points(&c["fixed"]);
@@ -193,8 +194,8 @@ fn field_matches_fiducial_registration_variable_rbf() {
                 s.rms
             );
         } else if s.max > bound {
-            let (exact, _) = LandmarkField::fit(&landmarks, &FitOptions::new(stiffness)).unwrap();
-            let ours_field = DisplacementField::from_fn(grid, |p| exact.evaluate_exact(p));
+            let data = ours.iter().flat_map(|u| u.map(|x| x as f32)).collect();
+            let ours_field = DisplacementField::new(grid, data).unwrap();
             let (ro, rr) = (
                 residual(&ours_field, &landmarks),
                 residual(&reference, &landmarks),
@@ -207,6 +208,7 @@ fn field_matches_fiducial_registration_variable_rbf() {
                 "{name}: R2 max {} > {bound}",
                 s.max
             );
+            exempt.push(name.to_owned());
         }
         if name.starts_with("dup_") || name.starts_with("neardup_") {
             assert_eq!(
@@ -232,6 +234,7 @@ fn field_matches_fiducial_registration_variable_rbf() {
         }
     }
     assert_eq!(svd_checked, 1);
+    assert_eq!(exempt, ["mixed20_l0"], "the sets reported only under R2");
 }
 
 #[test]

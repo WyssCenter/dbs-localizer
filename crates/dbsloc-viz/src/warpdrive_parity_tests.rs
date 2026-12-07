@@ -300,6 +300,10 @@ fn residual(u: &GridField, src: &[P3], tgt: &[P3]) -> f64 {
         .fold(0.0, f64::max)
 }
 
+fn r2_bound(cond: f64, umax: f64) -> f64 {
+    f64::max(1e-3, (cond * 1e-7).min(2e-2) * umax)
+}
+
 fn has_duplicate(p: &[P3]) -> bool {
     p.iter()
         .enumerate()
@@ -323,6 +327,7 @@ fn undo_current_and_modifiable_corrections_match_apply_correction() {
     ours.stiffness = 0.1;
     ours.field_spacing_mm = 2.0;
     let mut current: Option<GridField> = None;
+    let mut exempt: Vec<String> = Vec::new();
     for (n, s) in steps.iter().enumerate() {
         let name = s["name"].as_str().unwrap();
         let radius: f64 = s["radius_text"].as_str().unwrap().parse().unwrap();
@@ -355,7 +360,7 @@ fn undo_current_and_modifiable_corrections_match_apply_correction() {
         let wd_field = grid_field("session", s["field_after"].as_str().unwrap());
         let (ours_field, cond) = fit_field(&ours, &igrid);
         let wd_record = record_from(&r["steps"], n);
-        let (wd_fit, _) = fit_field(&wd_record, &igrid);
+        let (wd_fit, cond_wd) = fit_field(&wd_record, &igrid);
         let mut df = 0.0f64;
         let mut dw = 0.0f64;
         let mut umax = 0.0f64;
@@ -370,21 +375,59 @@ fn undo_current_and_modifiable_corrections_match_apply_correction() {
             "session {name} (modifiable {modifiable}): sources max {ds:.3e} mm, targets max {dt:.3e} mm, field after the step max {df:.3e} mm (WarpDrive's own landmarks {dw:.3e} mm, condition {cond:.1e}, field max {umax:.2} mm)"
         );
         assert!(ds <= 0.01 && dt <= 0.01, "R7 {name}: {ds} {dt}");
-        let bound = f64::max(1e-3, (cond * 1e-7).min(2e-2) * umax);
-        if df.max(dw) > bound.max(0.01) {
+        let wd_src: Vec<P3> = wd_record
+            .corrections
+            .iter()
+            .flat_map(|c| c.source.clone())
+            .collect();
+        let wd_tgt: Vec<P3> = wd_record
+            .corrections
+            .iter()
+            .flat_map(|c| c.target.clone())
+            .collect();
+        let checks = [
+            (
+                "R2",
+                dw,
+                r2_bound(cond_wd, umax),
+                cond_wd,
+                &wd_fit,
+                &wd_src,
+                &wd_tgt,
+            ),
+            (
+                "R7 field",
+                df,
+                r2_bound(cond, umax).max(0.01),
+                cond,
+                &ours_field,
+                &src,
+                &tgt,
+            ),
+        ];
+        for (what, d, bound, k, field, s_pts, t_pts) in checks {
+            if d <= bound {
+                continue;
+            }
             let (ro, rw) = (
-                residual(&ours_field, &src, &tgt),
-                residual(&wd_field, &src, &tgt),
+                residual(field, s_pts, t_pts),
+                residual(&wd_field, s_pts, t_pts),
             );
             eprintln!(
-                "  R2 bound {bound:.3e} mm exceeded: reported only (κ > 1e7, no duplicate); landmark residual ours {ro:.3e} mm, WarpDrive {rw:.3e} mm"
+                "  {what} bound {bound:.3e} mm exceeded: reported only (κ > 1e7, no duplicate); landmark residual ours {ro:.3e} mm, WarpDrive {rw:.3e} mm"
             );
             assert!(
-                cond > 1e7 && !has_duplicate(&tgt) && ro <= rw + 1e-3,
-                "R2 {name}: {df} {dw} > {bound}"
+                k > 1e7 && !has_duplicate(t_pts) && ro <= rw + 1e-3,
+                "{what} {name}: {d} > {bound}"
             );
+            exempt.push(format!("{name} {what}"));
         }
         assert_eq!(wd_record.corrections.len(), ours.corrections.len());
         current = Some(ours_field);
     }
+    assert_eq!(
+        exempt,
+        ["smudge_1 R2", "smudge_1 R7 field"],
+        "the steps reported only under R2"
+    );
 }
