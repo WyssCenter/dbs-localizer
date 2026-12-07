@@ -123,3 +123,10 @@ precedence = "closest"
 SPDX-FileCopyrightText = "2026 Wyss Center for Bio and Neuroengineering"
 SPDX-License-Identifier = "GPL-3.0-only"
 SPDX-FileComment = "Session reports with invented content, written by scripts/make_synthetic_session_report.py; no file from vendor software."
+
+[[annotations]]
+path = "tests/fixtures/warpdrive/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Wyss Center for Bio and Neuroengineering"
+SPDX-License-Identifier = "GPL-3.0-only"
+SPDX-FileComment = "Generated data: synthetic landmarks and fields written by scripts/warpdrive_reference.py, which runs 3D Slicer with the SlicerNetstim extension (WarpDrive) as the reference tool; no patient data and no SlicerNetstim code."

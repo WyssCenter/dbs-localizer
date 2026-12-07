@@ -1822,7 +1822,7 @@ impl WarpRefinePanel {
     fn finish_draw(&mut self, plane: RefinePlane, line: Vec<P3>, first: Option<Vec<P3>>) {
         let line = resample_curve(&line, SAMPLE_STEP_MM);
         if line.len() < 2 {
-            self.tool_note = Some("The line is too short; draw at least 2 mm.".into());
+            self.tool_note = Some("The line is too short; draw at least 1 mm.".into());
             if let Some(first) = first {
                 self.pending = Pending::DrawWaiting { first };
             }
