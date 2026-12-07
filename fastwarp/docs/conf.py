@@ -55,7 +55,12 @@ intersphinx_mapping = {
     "ants": ("https://antspyx.readthedocs.io/en/latest", None),
 }
 
-linkcheck_ignore = [r"https://github\.com/WyssCenter/fastwarp/releases/download/v0\.2\.0/.*"]
+linkcheck_ignore = [
+    r"https://github\.com/WyssCenter/fastwarp/releases/download/v0\.2\.0/.*",
+    r"http://localhost(:\d+)?/.*",
+]
+linkcheck_timeout = 30
+linkcheck_retries = 3
 
 copybutton_exclude = ".linenos, .gp, .go"
 copybutton_selector = "div:not(.fw-output) > div.highlight > pre"
