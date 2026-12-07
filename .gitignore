@@ -38,6 +38,7 @@ target/
 !/resources/templates/space/MNI152NLin2009bAsym/
 /resources/templates/space/MNI152NLin2009bAsym/*
 !/resources/templates/space/MNI152NLin2009bAsym/res-1mm/
+!/resources/templates/space/MNI152NLin2009bAsym/subcortical/
 
 # Local/agent smoke renders under `artifacts/` (JSON manifests may be committed)
 artifacts/**/*.png

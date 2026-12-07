@@ -105,6 +105,21 @@ SPDX-License-Identifier = "LicenseRef-MNI-ICBM2009"
 SPDX-FileComment = "ICBM 2009b T1w / T2w templates subsampled to 1.0 mm and the ICBM 2009c brain mask carried onto that grid (scripts/build_shipped_template.py)."
 
 [[annotations]]
+path = [
+    "resources/templates/space/MNI152NLin2009bAsym/subcortical/coarse_mask.nii.gz",
+    "resources/templates/space/MNI152NLin2009bAsym/subcortical/fine_mask.nii.gz",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = [
+    "2020 Alkemade, Mulder, Groot, Isaacs, van Berendonk, Lute et al. (AHEAD)",
+    "2024 Bazin, Forstmann, Alkemade, Miletic (MASSP 2.0 Lifespan Probabilistic Atlas, AHEAD)",
+    "1993-2004 Louis Collins, McConnell Brain Imaging Centre, Montreal Neurological Institute, McGill University",
+    "2026 Wyss Center for Bio and Neuroengineering (derived masks)",
+]
+SPDX-License-Identifier = "CC-BY-4.0 AND LicenseRef-MNI-ICBM2009"
+SPDX-FileComment = "Coarse and fine subcortical masks for brain-shift correction (specs/18 3.3a), built by scripts/build_subcortical_masks.py from AHEAD structure masks (doi:10.21942/uva.10007840.v2), MASSP 2.0 thalamus and striatum maps (doi:10.21942/uva.27291579.v2; thresholded at 0.5, dilated, closed) and the shipped ICBM 2009 brain mask cut by an ellipsoid and axial planes."
+
+[[annotations]]
 path = "crates/dbsloc-ctsim/assets/xcom_mass_attenuation.tsv"
 precedence = "closest"
 SPDX-FileCopyrightText = "National Institute of Standards and Technology (NIST XCOM, Standard Reference Database 8; Berger et al. 2010, doi:10.18434/T48G6X)"

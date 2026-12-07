@@ -449,4 +449,33 @@ mod tests {
         assert!(!overlaps(&mask_at([11.0, 4.0, 4.0]), &grid));
         assert!(!overlaps(&mask_at([4.0, -40.0, 4.0]), &grid));
     }
+
+    #[test]
+    fn the_shipped_masks_resolve_without_a_leaddbs_folder_and_cover_the_deep_structures() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let m = resolve(None, Some(&root), MASK_SPACE);
+        assert_eq!(m.source, MaskSource::Dbsloc);
+        let stn_lps = [12.0, 13.0, -6.0];
+        for (path, lo_ml, hi_ml) in [(&m.coarse, 250.0, 400.0), (&m.fine, 35.0, 75.0)] {
+            require(path, "brainshift").unwrap();
+            let mask = load_mask(path).unwrap();
+            assert_eq!(mask.grid().spacing(), [0.5; 3]);
+            let inside = mask.data().iter().filter(|v| **v != 0.0).count();
+            let ml = inside as f64 * 0.125 / 1000.0;
+            assert!(ml > lo_ml && ml < hi_ml, "{}: {ml} ml", path.display());
+            for x in [stn_lps[0], -stn_lps[0]] {
+                let idx = mask.grid().point_to_index([x, stn_lps[1], stn_lps[2]]);
+                let [nx, ny, nz] = mask.grid().size();
+                for (v, n) in idx.iter().zip([nx, ny, nz]) {
+                    assert!(
+                        *v > -0.5 && *v < n as f64 - 0.5,
+                        "{idx:?} outside {nx}x{ny}x{nz}"
+                    );
+                }
+                let ijk = idx.map(|v| v.round() as usize);
+                let value = mask.data()[ijk[0] + nx * (ijk[1] + ny * ijk[2])];
+                assert_eq!(value, 1.0, "{}: no STN at x = {x}", path.display());
+            }
+        }
+    }
 }

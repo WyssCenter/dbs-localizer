@@ -2053,7 +2053,7 @@ pub(crate) fn fold_unselected_cards(ctx: &egui::Context, settings: &StageSetting
 
 const SCENE_BRAINSHIFT_STALE_HOVER: &str = "The reconstruction file was built with another brain-shift correction state than the subject has now (switched on, switched off or computed again). The leads are drawn as the file has them until Reconstruct runs again.";
 
-const BRAINSHIFT_MASKS_NOTE: &str = "The subcortical masks are read from the Lead-DBS folder below, the same setting as in the Visualize step.";
+const BRAINSHIFT_MASKS_NOTE: &str = "The program's own subcortical masks are used. When the Lead-DBS folder below holds Lead-DBS's subcortical masks, those are used instead; it is the same setting as in the Visualize step.";
 
 type MaskCheckKey = (Option<PathBuf>, Option<String>, BrainshiftMaskChoice);
 
@@ -2087,7 +2087,7 @@ fn brainshift_missing_mask(state: &DbslocAppState) -> Option<&'static str> {
 
 fn brainshift_mask_text(name: &str) -> String {
     format!(
-        "The brain-shift correction needs the {name} subcortical mask of a Lead-DBS installation: choose the Lead-DBS atlases directory below, or the mask {}.",
+        "The brain-shift correction needs the {name} subcortical mask, which this installation lacks: reinstall the program, choose a Lead-DBS atlases directory below that holds Lead-DBS's masks, or choose the mask {}.",
         BrainshiftMaskChoice::None.label()
     )
 }

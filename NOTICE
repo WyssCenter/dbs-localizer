@@ -188,6 +188,26 @@ structure mask set when installed under ``resources/atlases/ahead/``.
 Redistribution requires attribution, a license link, and indication of changes.
 See ``docs/ATLAS_AHEAD.md`` and ``resources/atlases/ahead/manifest.json``.
 
+Subcortical masks for brain-shift correction
+--------------------------------------------
+``resources/templates/space/MNI152NLin2009bAsym/subcortical/{coarse,fine}_mask.nii.gz``
+are derived works built by ``scripts/build_subcortical_masks.py`` (specs/18 section 3.3a).
+Changes made: the AHEAD structure masks above (GPe, GPi, STN, red nucleus, substantia
+nigra) and the MASSP 2.0 average maps of thalamus, caudate, putamen and accumbens
+(thresholded at 0.5) are joined, dilated and closed, joined with a part of the shipped
+ICBM 2009 brain mask (below) cut by an ellipsoid, and limited by axial planes. The margins
+and cut parameters were fitted once to the Dice coefficient against the masks of Lead-DBS;
+no voxel of those masks is used.
+
+  Dataset: MASSP 2.0 Lifespan Probabilistic Atlas (AHEAD database)
+  Citation: Bazin, P.-L.; Forstmann, B.U.; Alkemade, A.; Miletic, S. (2024).
+    MASSP 2.0 Lifespan Probabilistic Atlas. University of Amsterdam / Amsterdam
+    University of Applied Sciences. Dataset. Method: Bazin, P.-L. et al. (2020).
+    Multi-contrast anatomical subcortical structures parcellation. eLife 9:e59430.
+  DOI: https://doi.org/10.21942/uva.27291579.v2
+  License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+  License text: https://creativecommons.org/licenses/by/4.0/
+
 MNI ICBM 2009 nonlinear templates (Fonov et al.)
 ------------------------------------------------
 ``resources/templates/space/MNI152NLin2009bAsym/res-1mm/{t1,t2}.nii.gz`` are the

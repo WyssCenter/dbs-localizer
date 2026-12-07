@@ -40,7 +40,7 @@ dbsloc run my-study 01 --plan                            # show the plan, run no
 dbsloc run my-study 01 --reg-backend ants                # register on the processor
 dbsloc run my-study 01 --template MNI152NLin2009bAsym_res-0.5mm
 dbsloc run my-study 01 --output-dir /data/results        # write results elsewhere
-dbsloc run my-study 01 --brainshift --leaddbs-atlases-dir /opt/leaddbs   # with brain-shift correction
+dbsloc run my-study 01 --brainshift   # with brain-shift correction
 ```
 
 The step names for `--stages` are, in order: `bids`, `preprocess`, `precoreg`, `coreg`,

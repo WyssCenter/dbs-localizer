@@ -60,8 +60,7 @@ by default: on the Lead-Tutor test data it made the electrode positions less acc
 meant for runs that should follow Lead-DBS; set the environment variable `DBSLOC_ANTS_SCRF=1` to turn
 it on for `dbsloc run`. It uses the subcortical mask of a Lead-DBS installation when the Lead-DBS
 atlases directory points to one, the mask of the template's own space when the installation has
-one; the program's own mask is not shipped yet, so for now the option needs that Lead-DBS
-directory. Before any registration the step checks that the mask can be read, is not empty and
+one, and otherwise the program's own coarse mask. Before any registration the step checks that the mask can be read, is not empty and
 overlaps the template, and otherwise stops with `E_SCRF_mask`; `dbsloc run --plan` shows the mask
 or the error. With `DBSLOC_ANTS_SCRF` unset an approved normalization is kept as it is; with `1`
 or `0` it is redone when it was made otherwise, or with another mask.
@@ -104,9 +103,14 @@ the anchor, affine and only inside a box around the deep brain structures, and t
 
 It is off by default, because it changes every electrode coordinate and should be reviewed. On the
 command line `--brainshift` turns it on, and so does naming it in `--stages`
-(`dbsloc run my-study 01 --stages brainshift`). It needs the normalization, and for now the
-subcortical masks of a Lead-DBS installation (`--leaddbs-atlases-dir`), because the program's own
-masks are not shipped yet. The mask choice (`coarse`, the default, `coarse_fine` or `none`) is
+(`dbsloc run my-study 01 --stages brainshift`). It needs the normalization. The subcortical masks are the program's
+own, built from the AHEAD and MASSP 2.0 atlases of the deep brain structures and the template brain
+mask and fitted to cover the same region as Lead-DBS's masks; when `--leaddbs-atlases-dir` points
+to a Lead-DBS installation that has its subcortical masks, those are used instead. The record
+`brainshift/log/…_desc-brainshiftmethod.json` says which (`mask_source`: `dbsloc` or `leaddbs`).
+The two give slightly different corrections: on ten test subjects the corrected positions moved
+by about 0.1 to 0.2 mm with the coarse mask and by 0.4 to 1.4 mm with *coarse, then fine*, so use
+Lead-DBS's masks when the results must match Lead-DBS. The mask choice (`coarse`, the default, `coarse_fine` or `none`) is
 the run option `brainshift_mask` and has no flag.
 
 The results go to `brainshift/` with Lead-DBS's file names, so Lead-DBS reads them and this

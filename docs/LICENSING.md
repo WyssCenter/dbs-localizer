@@ -22,6 +22,7 @@ The repository follows the [REUSE](https://reuse.software/spec-3.3/) conventions
 | `resources/atlases/leaddbs/` | `GPL-3.0-only AND LicenseRef-LeadDBS-Atlas-Terms` | Verbatim Lead-DBS atlas data (DISTAL Minimal). Data read at run time, never compiled into a program. Research-only until the atlas terms are settled (`NOTICE`, `ATLAS_DISTAL.md`). |
 | `resources/atlases/ahead/structures_mni09b/` | `CC-BY-4.0` | AHEAD structure masks and the surface meshes computed from them. |
 | `resources/templates/space/MNI152NLin2009bAsym/res-1mm/` (images) | `LicenseRef-MNI-ICBM2009` | ICBM 2009b templates, McGill permission notice. |
+| `resources/templates/space/MNI152NLin2009bAsym/subcortical/` | `CC-BY-4.0 AND LicenseRef-MNI-ICBM2009` | Subcortical masks for brain-shift correction, derived from AHEAD / MASSP 2.0 structures and the template brain mask (`scripts/build_subcortical_masks.py`, `NOTICE`). |
 | `resources/licenses/connectomes/` | `LicenseRef-Third-Party-Terms` | Dataset owners' terms, reproduced only to show them. |
 | `tests/fixtures/reports/synthetic/` (PDF reports, expected values) | `GPL-3.0-only` | Session reports with invented content, written by `scripts/make_synthetic_session_report.py`. Reports exported from vendor software are not in the repository (owner decision 2026-11-10); the tests that compare against them read a folder named by `DBSLOC_MEDTRONIC_FIXTURES` and are skipped without it. |
 | `crates/dbsloc-viz/assets/fonts/` | `OFL-1.1` | IBM Plex Sans. |

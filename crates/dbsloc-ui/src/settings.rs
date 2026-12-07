@@ -452,9 +452,8 @@ impl BrainshiftMaskChoice {
 
 pub const BRAINSHIFT_MASK_LABEL: &str = "Mask";
 pub const BRAINSHIFT_MASK_HOVER: &str = "Which part of the box around the deep brain structures \
-     drives the registration of the post-operative image to the pre-operative anchor. Until the \
-     program's own masks ship, the masks come from a Lead-DBS folder (the Lead-DBS atlases folder \
-     below).";
+     drives the registration of the post-operative image to the pre-operative anchor. The masks \
+     are the program's own, or Lead-DBS's when the Lead-DBS atlases folder below holds them.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MetalContrast {
