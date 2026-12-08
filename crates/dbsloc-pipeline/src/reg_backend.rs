@@ -128,7 +128,7 @@ fn describe(backend: &WgpuBackend) -> GpuProbe {
     };
     probe.detail = if verdict == Verdict::NoGo && software {
         format!(
-            "software adapter {} accepted by the opt-in although its storage bindings of {} bytes are small; volumes beyond that limit fall back or fail the capacity check",
+            "software adapter {} accepted by the opt-in although its storage bindings of {} bytes are small; normalize, Snap and the template bridge check the volume against the limit before they start; the other stages fail with an error when a buffer is too large, and under auto they do not fall back to ANTs",
             info.name, ctx.caps.max_storage_buffer_binding_size
         )
     } else if verdict == Verdict::NoGo {
