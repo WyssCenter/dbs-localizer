@@ -33,6 +33,8 @@ The script finds Slicer through `DBSLOC_SLICER_BIN` (the `Slicer` launcher), els
 | `bake` | `LeadDBSCall.applyChanges` (`CompositeToGridTransform`) on a synthetic base pair | `warpdrive_parity.rs` (R3, R4) |
 | `frame` | `invertSourceTargetNodes` to the native frame and back (reads the base pair of `bake`) | `warpdrive_parity.rs` (R6) |
 
+Optional case, not in the default run and without a fixture yet: `quicksyn` (`--cases quicksyn`) reads the SlicerANTs *QuickSyN* preset as WarpDrive's Snap takes it (`antsRegistration.PresetManager().getPresetParametersByName('QuickSyN')`, the last stage) and writes it to `result.json` with the SlicerANTs version, the preset's module file and `checks`, a comparison with the parameters pinned in `specs/19` §4.5 from the preset file of SlicerANTs commit `2a55324` (`all_ok` true when every value is found). It needs the SlicerANTs extension, which is not installed on the machine of package 2; Snap of WarpDrive itself (harness case (d), R8) is not scripted yet.
+
 ```bash
 cargo test -p dbsloc-pipeline --test warpdrive_parity -- --nocapture
 cargo test -p dbsloc-viz --features warp-refine-embed --lib warpdrive_parity -- --nocapture

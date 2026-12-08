@@ -29,6 +29,7 @@ fn corr(name: &str, kind: &str, source: Vec<P3>, target: Vec<P3>) -> CorrectionE
         include: true,
         source,
         target,
+        snap: None,
     }
 }
 
@@ -269,6 +270,10 @@ fn modifiable_corrections_move_earlier_targets_by_the_new_inverse() {
     let t0 = [3.0, 2.0, 1.0];
     rec.corrections
         .push(corr("point_1", "point", vec![[5.0, 2.0, 1.0]], vec![t0]));
+    rec.corrections[0].snap = Some(crate::warp_refine_app::SnapMark {
+        mode: crate::warp_refine_app::SnapMode::LastCorrection,
+        previous_target: vec![[5.0, 2.0, 1.0]],
+    });
     let new = NewCorrection {
         kind: "point",
         name: CorrectionName::Numbered("point"),
@@ -287,6 +292,7 @@ fn modifiable_corrections_move_earlier_targets_by_the_new_inverse() {
     let alone = fit_alone(&new.source, &new.target, 15.0, rec.stiffness, &g).unwrap();
     assert!(close(through(Some(&alone), moved), t0, 1e-4));
     assert_eq!(out.corrections[0].source, rec.corrections[0].source);
+    assert_eq!(out.corrections[0].snap, None);
     let plain = prepare(
         &rec,
         new,
@@ -297,6 +303,7 @@ fn modifiable_corrections_move_earlier_targets_by_the_new_inverse() {
     )
     .unwrap();
     assert_eq!(plain.corrections[0].target[0], t0);
+    assert_eq!(plain.corrections[0].snap, rec.corrections[0].snap);
 }
 
 #[test]

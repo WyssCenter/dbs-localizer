@@ -266,6 +266,7 @@ pub fn write_fixture(dir: &Path, opts: &FixtureOptions) -> VizResult<Fixture> {
                 include: true,
                 source: vec![source],
                 target: vec![target],
+                snap: None,
             }],
         }),
         subject_images: vec![ImageChoice {

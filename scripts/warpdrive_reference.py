@@ -36,6 +36,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 CASES = ("rbf", "rbf_node", "grid", "curve", "session", "bake", "frame")
+OPTIONAL_CASES = ("quicksyn",)
 NEEDS_MAIN_WINDOW = {"bake"}
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = REPO / "tests" / "fixtures" / "warpdrive"
@@ -796,6 +797,126 @@ def case_session(out: Path):
     }
 
 
+def plain(value):
+    if isinstance(value, dict):
+        return {str(k): plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [plain(v) for v in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return repr(value)
+
+
+QUICKSYN_EXPECTED = {
+    "stages[-1].transformParameters.transform": "SyN",
+    "stages[-1].transformParameters.settings": [0.1, 3.0, 0.0],
+    "stages[-1].metrics[0].type": "MI",
+    "stages[-1].metrics[0].settings": [1.0, 32.0],
+    "stages[-1].levels.steps[].convergence": [100.0, 100.0, 70.0, 50.0, 0.0],
+    "stages[-1].levels.steps[].smoothingSigmas": [5.0, 3.0, 2.0, 1.0, 0.0],
+    "stages[-1].levels.steps[].shrinkFactors": [10.0, 6.0, 4.0, 2.0, 1.0],
+    "stages[-1].levels.convergenceThreshold": [6.0],
+    "stages[-1].levels.convergenceWindowSize": [10.0],
+    "stages[-1].levels.smoothingSigmasUnit": "vox",
+    "generalSettings.histogramMatching": [0.0],
+    "generalSettings.winsorizeImageIntensities": [0.005, 0.995],
+    "generalSettings.computationPrecision": "float",
+    "initialTransformSettings.initializationFeature": [1.0],
+}
+
+MISSING = object()
+
+
+def preset_value(value, path: str):
+    parts = path.split(".")
+    for i, part in enumerate(parts):
+        name, _, index = part.partition("[")
+        if name:
+            if not isinstance(value, dict) or name not in value:
+                return MISSING
+            value = value[name]
+        if not index:
+            continue
+        if not isinstance(value, list):
+            return MISSING
+        if index == "]":
+            rest = ".".join(parts[i + 1 :])
+            items = [preset_value(v, rest) for v in value]
+            return [None if v is MISSING else v for v in items]
+        try:
+            at = int(index[:-1])
+        except ValueError:
+            return MISSING
+        if not -len(value) <= at < len(value):
+            return MISSING
+        value = value[at]
+    return value
+
+
+def as_numbers(value) -> list[float] | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return [float(value)]
+    if isinstance(value, str):
+        try:
+            return [float(p) for p in re.split(r"[,x\s]+", value.strip("[] ")) if p]
+        except ValueError:
+            return None
+    if isinstance(value, list):
+        out = []
+        for v in value:
+            n = as_numbers(v)
+            if n is None:
+                return None
+            out.extend(n)
+        return out
+    return None
+
+
+def quicksyn_checks(preset) -> dict:
+    checks = {}
+    for path, want in QUICKSYN_EXPECTED.items():
+        have = preset_value(preset, path)
+        if have is MISSING:
+            checks[path] = {"expected": want, "found": None, "ok": False}
+            continue
+        if isinstance(want, list):
+            got = as_numbers(have)
+            ok = got is not None and len(got) == len(want)
+            ok = ok and all(math.isclose(a, b, abs_tol=1e-9) for a, b in zip(got, want))
+        else:
+            ok = have == want
+        checks[path] = {"expected": want, "found": have, "ok": ok}
+    checks["all_ok"] = all(c["ok"] for c in checks.values())
+    return checks
+
+
+def case_quicksyn(out: Path):
+    import slicer
+
+    try:
+        import antsRegistration
+    except ImportError as e:
+        raise RuntimeError(
+            "module antsRegistration is missing: install the SlicerANTs extension"
+        ) from e
+    preset = antsRegistration.PresetManager().getPresetParametersByName("QuickSyN")
+    stages = preset.get("stages") or []
+    em = slicer.app.extensionsManagerModel()
+    meta = dict(em.extensionMetadata("SlicerANTs"))
+    syn = plain(stages[-1]) if stages else None
+    return {
+        "preset": plain(preset),
+        "syn_stage": syn,
+        "expected": QUICKSYN_EXPECTED,
+        "checks": quicksyn_checks(plain(preset)),
+        "slicerants_revision": str(meta.get("revision", "")),
+        "slicerants_archive": str(meta.get("archivename", "")),
+        "module_file": str(Path(antsRegistration.__file__).resolve()),
+    }
+
+
 def versions():
     import slicer
 
@@ -820,7 +941,7 @@ def slicer_main(argv):
     import slicer
 
     p = argparse.ArgumentParser()
-    p.add_argument("--case", required=True, choices=CASES)
+    p.add_argument("--case", required=True, choices=CASES + OPTIONAL_CASES)
     p.add_argument("--out", required=True)
     a, _ = p.parse_known_args(argv)
     out = Path(a.out)
@@ -980,7 +1101,7 @@ def host_main(argv) -> int:
         return 2
     out = a.out or default_out()
     cases = [c for c in a.cases.split(",") if c]
-    unknown = [c for c in cases if c not in CASES]
+    unknown = [c for c in cases if c not in CASES + OPTIONAL_CASES]
     if unknown:
         print(f"warpdrive_reference: unknown cases {unknown}", file=sys.stderr)
         return 2

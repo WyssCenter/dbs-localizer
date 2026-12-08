@@ -265,6 +265,7 @@ fn record_from(steps: &Value, upto: usize) -> RecordEdit {
                 include: true,
                 source: vec![src[i]],
                 target: vec![tgt[i]],
+                snap: None,
             }),
         }
     }

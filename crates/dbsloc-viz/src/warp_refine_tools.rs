@@ -458,6 +458,7 @@ pub(crate) fn prepare(
                 for t in &mut c.target {
                     *t = invert_point(&alone, *t);
                 }
+                c.snap = None;
             }
         }
     }
@@ -477,6 +478,7 @@ pub(crate) fn prepare(
         include: true,
         source,
         target: new.target,
+        snap: None,
     });
     Ok(out)
 }

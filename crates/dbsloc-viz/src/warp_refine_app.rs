@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -39,7 +39,6 @@ use crate::warp_refine_tools::{
     NewCorrection, Pending, RingMode, Tool, RING_AMOUNT_DEFAULT_PCT, RING_AMOUNT_RANGE_PCT,
     SAMPLE_STEP_MM,
 };
-use crate::widgets;
 
 pub const RADIUS_MIN_MM: f64 = 1.0;
 pub const TOOL_RADIUS_MIN_MM: f64 = 5.0;
@@ -140,6 +139,71 @@ pub struct CorrectionEdit {
     pub include: bool,
     pub source: Vec<[f64; 3]>,
     pub target: Vec<[f64; 3]>,
+    #[serde(
+        default,
+        deserialize_with = "lenient_snap",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub snap: Option<SnapMark>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapMode {
+    #[default]
+    LastCorrection,
+    AllCorrections,
+}
+
+impl SnapMode {
+    pub const ALL: [SnapMode; 2] = [SnapMode::LastCorrection, SnapMode::AllCorrections];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SnapMode::LastCorrection => "Last correction",
+            SnapMode::AllCorrections => "All corrections",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            SnapMode::LastCorrection => "Only the targets of the last correction move; the registration runs in a box around them, at least 30 mm beyond its points.",
+            SnapMode::AllCorrections => "The targets of every correction move; the registration runs on the whole image and takes longer.",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SnapMark {
+    pub mode: SnapMode,
+    pub previous_target: Vec<[f64; 3]>,
+}
+
+fn lenient_snap<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SnapMark>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapRequest {
+    pub record: RecordEdit,
+    pub mode: SnapMode,
+    pub subject_image: PathBuf,
+    pub template_image: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapMoved {
+    pub index: usize,
+    pub name: String,
+    pub previous_target: Vec<[f64; 3]>,
+    pub target: Vec<[f64; 3]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapAnswer {
+    pub moved: Vec<SnapMoved>,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -262,18 +326,23 @@ pub trait WarpRefineHost: Send + Sync {
     fn check(&self, record: &RecordEdit) -> Result<Option<FoldWarning>, String>;
     fn save(&self, record: &RecordEdit, approve: bool) -> Result<String, String>;
     fn revert(&self) -> Result<String, String>;
+    fn snap(&self, _request: &SnapRequest, _cancel: &AtomicBool) -> Result<SnapAnswer, String> {
+        Err("Snap needs the application".into())
+    }
 }
 
 enum HostJob {
     Check(RecordEdit, bool),
     Save(RecordEdit, bool),
     Revert,
+    Snap(SnapRequest, Arc<AtomicBool>),
 }
 
 enum HostDone {
     Checked(RecordEdit, bool, Option<FoldWarning>),
     Saved(RecordEdit, bool, String),
     Reverted(String),
+    Snapped(Box<RecordEdit>, SnapMode, Result<SnapAnswer, String>, bool),
     Failed(&'static str, String),
 }
 
@@ -291,7 +360,43 @@ fn run_host_job(host: &dyn WarpRefineHost, job: HostJob) -> HostDone {
             Ok(msg) => HostDone::Reverted(msg),
             Err(e) => HostDone::Failed("The automatic normalization could not be restored", e),
         },
+        HostJob::Snap(request, cancel) => {
+            let answer = host.snap(&request, &cancel);
+            let cancelled = cancel.load(Ordering::Relaxed);
+            HostDone::Snapped(Box::new(request.record), request.mode, answer, cancelled)
+        }
     }
+}
+
+pub fn apply_snap(
+    record: &RecordEdit,
+    sent: &RecordEdit,
+    mode: SnapMode,
+    moved: &[SnapMoved],
+) -> (RecordEdit, usize) {
+    let mut next = record.clone();
+    if record.frame != sent.frame
+        || record.stiffness != sent.stiffness
+        || record.corrections != sent.corrections
+    {
+        return (next, 0);
+    }
+    let mut applied = 0;
+    for m in moved {
+        let Some(c) = next.corrections.get_mut(m.index) else {
+            continue;
+        };
+        if c.name != m.name || c.target != m.previous_target || m.target.len() != c.target.len() {
+            continue;
+        }
+        c.target.clone_from(&m.target);
+        c.snap = Some(SnapMark {
+            mode,
+            previous_target: m.previous_target.clone(),
+        });
+        applied += 1;
+    }
+    (next, applied)
 }
 
 pub fn fold_question(f: &FoldWarning) -> String {
@@ -923,6 +1028,16 @@ pub struct WarpRefinePanel {
     revert_ask: bool,
     host_note: Option<String>,
     host_error: Option<(&'static str, String)>,
+    snap_mode: SnapMode,
+    snap_auto: bool,
+    snap_cancel: Option<Arc<AtomicBool>>,
+    snap_again: bool,
+}
+
+impl Drop for WarpRefinePanel {
+    fn drop(&mut self) {
+        self.cancel_snap();
+    }
 }
 
 impl WarpRefinePanel {
@@ -1117,6 +1232,10 @@ impl WarpRefinePanel {
             revert_ask: false,
             host_note: None,
             host_error: None,
+            snap_mode: SnapMode::default(),
+            snap_auto: false,
+            snap_cancel: None,
+            snap_again: false,
             req,
         })
     }
@@ -1136,6 +1255,7 @@ impl WarpRefinePanel {
     pub fn set_locked(&mut self, reason: Option<String>) {
         if reason.is_some() && self.locked.is_none() {
             self.cancel_pending();
+            self.cancel_snap();
             self.tool = Tool::Crosshair;
         }
         self.locked = reason;
@@ -1413,6 +1533,7 @@ impl WarpRefinePanel {
                     if self.editor.replace(next) {
                         self.tool_note = name.map(|n| format!("Added {n}."));
                         self.after_edit();
+                        self.auto_snap();
                     }
                 }
                 Err(e) => self.tool_note = Some(e.to_string()),
@@ -1545,6 +1666,116 @@ impl WarpRefinePanel {
         self.host_error.as_ref().map(|e| e.1.as_str())
     }
 
+    pub fn snap_mode(&self) -> SnapMode {
+        self.snap_mode
+    }
+
+    pub fn set_snap_mode(&mut self, mode: SnapMode) {
+        self.snap_mode = mode;
+    }
+
+    pub fn snap_auto(&self) -> bool {
+        self.snap_auto
+    }
+
+    pub fn set_snap_auto(&mut self, on: bool) {
+        self.snap_auto = on;
+    }
+
+    pub fn is_snapping(&self) -> bool {
+        self.snap_cancel.is_some()
+    }
+
+    fn snap_images(&self) -> Option<(PathBuf, PathBuf)> {
+        let subject = &self.subjects.get(self.subj_sel)?.choice;
+        let choices: Vec<ImageChoice> = self.templates.iter().map(|s| s.choice.clone()).collect();
+        let template = choices.get(template_for(&subject.key, &choices))?;
+        Some((subject.path.clone(), template.path.clone()))
+    }
+
+    pub fn snap_blocked(&self) -> Option<String> {
+        if let Some(why) = &self.locked {
+            return Some(why.clone());
+        }
+        let why = if self.host.is_none() {
+            "Snap needs the application."
+        } else if self.job.is_some() {
+            "Wait until the current check, save or Snap has finished."
+        } else if self
+            .editor
+            .record()
+            .corrections
+            .iter()
+            .all(|c| !c.include || c.target.is_empty())
+        {
+            "Add or include a correction first."
+        } else if self.snap_images().is_none() {
+            "Snap needs a subject image and a template image."
+        } else {
+            return None;
+        };
+        Some(why.to_owned())
+    }
+
+    pub fn request_snap(&mut self) -> bool {
+        if self.snap_blocked().is_some() {
+            return false;
+        }
+        let Some((subject_image, template_image)) = self.snap_images() else {
+            return false;
+        };
+        self.cancel_pending();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.snap_cancel = Some(cancel.clone());
+        self.snap_again = false;
+        let request = SnapRequest {
+            record: self.editor.record().clone(),
+            mode: self.snap_mode,
+            subject_image,
+            template_image,
+        };
+        self.spawn_job(HostJob::Snap(request, cancel), "Snapping…");
+        true
+    }
+
+    pub fn cancel_snap(&mut self) {
+        self.snap_again = false;
+        if let Some(c) = &self.snap_cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn auto_snap(&mut self) {
+        if !self.snap_auto || self.locked.is_some() || self.host.is_none() {
+            return;
+        }
+        if self.job.is_some() {
+            self.snap_again = true;
+        } else {
+            self.request_snap();
+        }
+    }
+
+    fn snapped(&mut self, sent: &RecordEdit, mode: SnapMode, answer: SnapAnswer) {
+        if self.locked.is_some() {
+            self.host_note =
+                Some("Snap ended while the view was locked; the targets are unchanged.".into());
+            return;
+        }
+        let (next, applied) = apply_snap(self.editor.record(), sent, mode, &answer.moved);
+        if applied < answer.moved.len() {
+            self.host_note = Some(
+                "The corrections changed while Snap ran, so its result was dropped and the targets are unchanged; run Snap again."
+                    .into(),
+            );
+            return;
+        }
+        if applied > 0 && self.editor.replace(next) {
+            self.after_edit();
+        }
+        self.host_note = Some(answer.message);
+    }
+
     fn spawn_job(&mut self, job: HostJob, label: &'static str) {
         let Some(host) = self.host.clone() else {
             return;
@@ -1553,6 +1784,7 @@ impl WarpRefinePanel {
             HostJob::Check(..) => "The corrections could not be checked",
             HostJob::Save(..) => "The corrections could not be saved",
             HostJob::Revert => "The automatic normalization could not be restored",
+            HostJob::Snap(..) => "Snap failed; the targets are unchanged",
         };
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -1571,10 +1803,15 @@ impl WarpRefinePanel {
             Ok(d) => d,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
+                self.snap_again = false;
                 HostDone::Failed(self.job_title, "the work stopped unexpectedly".into())
             }
         };
         self.job = None;
+        let cancel_pressed = self
+            .snap_cancel
+            .take()
+            .is_some_and(|c| c.load(Ordering::Relaxed));
         match done {
             HostDone::Checked(record, approve, Some(fold)) => {
                 self.fold_ask = Some((fold, record, approve));
@@ -1598,7 +1835,25 @@ impl WarpRefinePanel {
                     "{msg} The view still shows the corrections; Save applies them again."
                 ));
             }
+            HostDone::Snapped(sent, mode, result, cancelled) => {
+                let cancelled = cancelled || cancel_pressed;
+                if cancelled {
+                    self.snap_again = false;
+                }
+                match result {
+                    _ if cancelled => {
+                        self.host_note =
+                            Some("Snap was cancelled; the targets are unchanged.".into());
+                    }
+                    Ok(answer) => self.snapped(&sent, mode, answer),
+                    Err(e) => self.host_error = Some(("Snap failed; the targets are unchanged", e)),
+                }
+            }
             HostDone::Failed(title, msg) => self.host_error = Some((title, msg)),
+        }
+        if self.snap_again && self.job.is_none() {
+            self.snap_again = false;
+            self.auto_snap();
         }
     }
 
@@ -2771,6 +3026,8 @@ impl WarpRefinePanel {
         ui.separator();
         ui.add_enabled_ui(unlocked, |ui| self.corrections_ui(ui, &pal));
         ui.separator();
+        self.snap_ui(ui);
+        ui.separator();
         ui.label(egui::RichText::new("Subject image").strong());
         let mut sel = self.subj_sel;
         if Self::image_combo(
@@ -2969,7 +3226,52 @@ impl WarpRefinePanel {
                         }
                     });
             });
-        widgets::info_icon(ui, "Snap is not part of this view yet.");
+    }
+
+    fn snap_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Snap").strong());
+        let blocked = self.snap_blocked();
+        let what = match self.frame {
+            RefineFrame::Template => "Register the subject image, as the corrections show it, to the template with a local SyN registration and move the correction targets with it. Undo takes it back.",
+            RefineFrame::Native => "Register the template, as the corrections pull it into native space, to the subject image with a local SyN registration and move the correction targets with it. Undo takes it back.",
+        };
+        ui.horizontal(|ui| {
+            if self.is_snapping() {
+                ui.spinner();
+                if ui
+                    .button("Cancel Snap")
+                    .on_hover_text("Stop the registration; the targets stay as they are.")
+                    .clicked()
+                {
+                    self.cancel_snap();
+                }
+            } else if ui
+                .add_enabled(blocked.is_none(), egui::Button::new("Snap"))
+                .on_hover_text(what)
+                .on_disabled_hover_text(blocked.as_deref().unwrap_or(what))
+                .clicked()
+            {
+                self.request_snap();
+            }
+            let mut mode = self.snap_mode;
+            ui.add_enabled_ui(!self.is_snapping(), |ui| {
+                egui::ComboBox::from_id_salt("warp_refine_snap_mode")
+                    .selected_text(mode.label())
+                    .show_ui(ui, |ui| {
+                        for m in SnapMode::ALL {
+                            ui.selectable_value(&mut mode, m, m.label())
+                                .on_hover_text(m.tooltip());
+                        }
+                    })
+                    .response
+                    .on_hover_text(self.snap_mode.tooltip());
+            });
+            self.snap_mode = mode;
+        });
+        ui.add_enabled_ui(self.locked.is_none(), |ui| {
+            ui.checkbox(&mut self.snap_auto, "Auto apply")
+                .on_hover_text("Run Snap after every new correction.");
+        });
     }
 
     fn tools_ui(&mut self, ui: &mut egui::Ui) {
@@ -3772,6 +4074,295 @@ mod tests {
         }
     }
 
+    struct SnapHost {
+        fail: bool,
+        wait_for_cancel: bool,
+        calls: Mutex<Vec<SnapRequest>>,
+        saw_cancel: AtomicBool,
+    }
+
+    impl SnapHost {
+        fn new(fail: bool, wait_for_cancel: bool) -> Arc<Self> {
+            Arc::new(Self {
+                fail,
+                wait_for_cancel,
+                calls: Mutex::new(Vec::new()),
+                saw_cancel: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl WarpRefineHost for SnapHost {
+        fn check(&self, _record: &RecordEdit) -> Result<Option<FoldWarning>, String> {
+            Ok(None)
+        }
+
+        fn save(&self, _record: &RecordEdit, _approve: bool) -> Result<String, String> {
+            Ok("Saved.".into())
+        }
+
+        fn revert(&self) -> Result<String, String> {
+            Ok("Reverted.".into())
+        }
+
+        fn snap(&self, request: &SnapRequest, cancel: &AtomicBool) -> Result<SnapAnswer, String> {
+            self.calls.lock().unwrap().push(request.clone());
+            if self.wait_for_cancel {
+                let end = Instant::now() + Duration::from_secs(10);
+                while !cancel.load(Ordering::Relaxed) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                self.saw_cancel
+                    .store(cancel.load(Ordering::Relaxed), Ordering::Relaxed);
+                return Err("cancelled by user".into());
+            }
+            if self.fail {
+                return Err("refine: E_REG_BACKEND: no device".into());
+            }
+            let i = request.record.corrections.len() - 1;
+            let c = &request.record.corrections[i];
+            Ok(SnapAnswer {
+                moved: vec![SnapMoved {
+                    index: i,
+                    name: c.name.clone(),
+                    previous_target: c.target.clone(),
+                    target: c.target.iter().map(|t| [t[0] + 1.0, t[1], t[2]]).collect(),
+                }],
+                message: "Snap moved 1 target.".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn snap_moves_the_last_targets_through_the_host_and_undo_restores_them() {
+        let mut s = Session::new();
+        assert_eq!(
+            s.p.snap_blocked().as_deref(),
+            Some("Snap needs the application.")
+        );
+        assert!(!s.p.request_snap());
+        let host = SnapHost::new(false, false);
+        s.p.set_host(Some(host.clone()));
+        assert_eq!(s.p.snap_blocked(), None);
+        let before = s.p.record().corrections.last().unwrap().target.clone();
+        assert!(s.p.request_snap());
+        assert!(s.p.is_snapping());
+        assert!(s.p.snap_blocked().is_some());
+        s.settle();
+        assert!(!s.p.is_snapping());
+        let c = s.p.record().corrections.last().unwrap().clone();
+        assert!((c.target[0][0] - before[0][0] - 1.0).abs() < 1e-12);
+        assert_eq!(
+            c.snap,
+            Some(SnapMark {
+                mode: SnapMode::LastCorrection,
+                previous_target: before.clone()
+            })
+        );
+        assert_eq!(s.p.host_note(), Some("Snap moved 1 target."));
+        assert!(s.p.is_dirty());
+        {
+            let calls = host.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].mode, SnapMode::LastCorrection);
+            assert_eq!(calls[0].subject_image, s.p.request().subject_images[0].path);
+            assert_eq!(
+                calls[0].template_image,
+                s.p.request().template_images[0].path
+            );
+            assert_eq!(calls[0].record.corrections.last().unwrap().target, before);
+        }
+        assert!(s.p.undo());
+        s.settle();
+        let c = s.p.record().corrections.last().unwrap();
+        assert_eq!((c.target.clone(), c.snap.clone()), (before, None));
+        s.p.set_snap_mode(SnapMode::AllCorrections);
+        s.p.set_snap_auto(true);
+        s.p.set_tool(Tool::FixedPoint);
+        s.click(s.at(5.0, -20.0));
+        s.settle();
+        let calls = host.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].mode, SnapMode::AllCorrections);
+        let last = s.p.record().corrections.last().unwrap();
+        assert_eq!(last.kind, "fixed");
+        assert_eq!(
+            last.snap.as_ref().map(|m| m.mode),
+            Some(SnapMode::AllCorrections)
+        );
+        assert!((last.target[0][0] - last.source[0][0] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_snap_keeps_the_targets() {
+        let mut s = Session::new();
+        s.p.set_host(Some(SnapHost::new(true, false)));
+        let before = s.p.record().clone();
+        assert!(s.p.request_snap());
+        s.settle();
+        assert_eq!(s.p.record(), &before);
+        assert_eq!(s.p.host_error(), Some("refine: E_REG_BACKEND: no device"));
+        s.p.set_host(Some(SnapHost::new(false, true)));
+        assert!(s.p.request_snap());
+        s.step(Vec::new());
+        s.p.cancel_snap();
+        s.settle();
+        assert_eq!(s.p.record(), &before);
+        assert_eq!(
+            s.p.host_note(),
+            Some("Snap was cancelled; the targets are unchanged.")
+        );
+        s.p.set_locked(Some("A run is in progress.".into()));
+        assert_eq!(s.p.snap_blocked().as_deref(), Some("A run is in progress."));
+        assert!(!s.p.request_snap());
+    }
+
+    struct PanicHost;
+
+    impl WarpRefineHost for PanicHost {
+        fn check(&self, _record: &RecordEdit) -> Result<Option<FoldWarning>, String> {
+            Ok(None)
+        }
+
+        fn save(&self, _record: &RecordEdit, _approve: bool) -> Result<String, String> {
+            Ok("Saved.".into())
+        }
+
+        fn revert(&self) -> Result<String, String> {
+            Ok("Reverted.".into())
+        }
+
+        fn snap(&self, _request: &SnapRequest, _cancel: &AtomicBool) -> Result<SnapAnswer, String> {
+            panic!("the snap worker stopped");
+        }
+    }
+
+    #[test]
+    fn a_snap_worker_that_stops_ends_the_snap() {
+        let mut s = Session::new();
+        s.p.set_host(Some(Arc::new(PanicHost)));
+        let before = s.p.record().clone();
+        assert!(s.p.request_snap());
+        s.settle();
+        assert!(!s.p.is_snapping());
+        assert_eq!(s.p.record(), &before);
+        assert_eq!(s.p.host_error(), Some("the work stopped unexpectedly"));
+        assert_eq!(s.p.snap_blocked(), None);
+    }
+
+    #[test]
+    fn locking_or_closing_the_view_cancels_a_running_snap() {
+        let mut s = Session::new();
+        let host = SnapHost::new(false, true);
+        s.p.set_host(Some(host.clone()));
+        let before = s.p.record().clone();
+        assert!(s.p.request_snap());
+        s.step(Vec::new());
+        s.p.set_locked(Some("A run is in progress.".into()));
+        s.settle();
+        assert!(!s.p.is_snapping());
+        assert!(host.saw_cancel.load(Ordering::Relaxed));
+        assert_eq!(s.p.record(), &before);
+        s.p.set_locked(None);
+        let host = SnapHost::new(false, true);
+        s.p.set_host(Some(host.clone()));
+        assert!(s.p.request_snap());
+        s.step(Vec::new());
+        drop(s);
+        let end = Instant::now() + Duration::from_secs(10);
+        while !host.saw_cancel.load(Ordering::Relaxed) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(host.saw_cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn cancel_with_auto_apply_does_not_start_another_snap() {
+        let mut s = Session::new();
+        let host = SnapHost::new(false, true);
+        s.p.set_host(Some(host.clone()));
+        s.p.set_snap_auto(true);
+        assert!(s.p.request_snap());
+        s.step(Vec::new());
+        let before = s.p.record().corrections.len();
+        s.p.set_tool(Tool::FixedPoint);
+        s.click(s.at(5.0, -20.0));
+        s.step(Vec::new());
+        assert_eq!(s.p.record().corrections.len(), before + 1);
+        assert!(s.p.is_snapping() && s.p.snap_again);
+        s.p.cancel_snap();
+        assert!(!s.p.snap_again);
+        s.settle();
+        assert!(!s.p.is_snapping());
+        assert_eq!(host.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_snap_result_is_dropped_when_any_correction_changed_meanwhile() {
+        let rec = RecordEdit {
+            frame: RefineFrame::Template,
+            stiffness: 0.1,
+            field_spacing_mm: 2.0,
+            corrections: vec![
+                CorrectionEdit {
+                    name: "a".into(),
+                    kind: "point".into(),
+                    radius_mm: 12.0,
+                    include: true,
+                    source: vec![[0.0; 3]],
+                    target: vec![[1.0, 0.0, 0.0]],
+                    snap: None,
+                },
+                CorrectionEdit {
+                    name: "b".into(),
+                    kind: "point".into(),
+                    radius_mm: 12.0,
+                    include: true,
+                    source: vec![[0.0; 3]],
+                    target: vec![[2.0, 0.0, 0.0]],
+                    snap: None,
+                },
+            ],
+        };
+        let moved = vec![
+            SnapMoved {
+                index: 0,
+                name: "a".into(),
+                previous_target: vec![[1.0, 0.0, 0.0]],
+                target: vec![[1.5, 0.0, 0.0]],
+            },
+            SnapMoved {
+                index: 1,
+                name: "b".into(),
+                previous_target: vec![[9.0, 0.0, 0.0]],
+                target: vec![[3.0, 0.0, 0.0]],
+            },
+        ];
+        let mut changed = rec.clone();
+        changed.corrections[1].target = vec![[9.0, 0.0, 0.0]];
+        let (kept, none) = apply_snap(&changed, &rec, SnapMode::AllCorrections, &moved[..1]);
+        assert_eq!((none, &kept), (0, &changed));
+        let mut excluded = rec.clone();
+        excluded.corrections[1].include = false;
+        assert_eq!(
+            apply_snap(&excluded, &rec, SnapMode::AllCorrections, &moved[..1]).1,
+            0
+        );
+        let (next, applied) = apply_snap(&rec, &rec, SnapMode::AllCorrections, &moved);
+        assert_eq!(applied, 1);
+        assert_eq!(next.corrections[0].target, vec![[1.5, 0.0, 0.0]]);
+        assert_eq!(next.corrections[1], rec.corrections[1]);
+        let text = serde_json::to_string(&next).unwrap();
+        assert!(
+            text.contains(r#""snap":{"mode":"all_corrections","previous_target":[[1.0,0.0,0.0]]}"#)
+        );
+        let back: RecordEdit = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, next);
+        let odd = text.replace(r#""mode":"all_corrections""#, r#""mode":"sideways""#);
+        let lenient: RecordEdit = serde_json::from_str(&odd).unwrap();
+        assert_eq!(lenient.corrections[0].snap, None);
+    }
+
     #[test]
     fn save_asks_about_a_fold_and_goes_through_the_host() {
         let mut s = Session::new();
@@ -4021,6 +4612,7 @@ mod tests {
             include: true,
             source: vec![[1.0, 2.0, 3.0]],
             target: vec![[4.0, 5.0, 6.0]],
+            snap: None,
         });
         rec.corrections.push(CorrectionEdit {
             name: "b".into(),
@@ -4029,6 +4621,7 @@ mod tests {
             include: false,
             source: vec![[0.0; 3]],
             target: vec![[0.0; 3]],
+            snap: None,
         });
         let lm = record_landmarks(&rec).unwrap();
         assert_eq!(lm.len(), 1);
@@ -4372,6 +4965,7 @@ mod tests {
                     include: true,
                     source: vec![src],
                     target: vec![tgt],
+                    snap: None,
                 });
             }
             p.set_record(rec).unwrap();
