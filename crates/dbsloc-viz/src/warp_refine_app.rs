@@ -1803,11 +1803,15 @@ impl WarpRefinePanel {
             Ok(d) => d,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
+                self.snap_again = false;
                 HostDone::Failed(self.job_title, "the work stopped unexpectedly".into())
             }
         };
         self.job = None;
-        self.snap_cancel = None;
+        let cancel_pressed = self
+            .snap_cancel
+            .take()
+            .is_some_and(|c| c.load(Ordering::Relaxed));
         match done {
             HostDone::Checked(record, approve, Some(fold)) => {
                 self.fold_ask = Some((fold, record, approve));
@@ -1832,6 +1836,7 @@ impl WarpRefinePanel {
                 ));
             }
             HostDone::Snapped(sent, mode, result, cancelled) => {
+                let cancelled = cancelled || cancel_pressed;
                 if cancelled {
                     self.snap_again = false;
                 }
@@ -4279,10 +4284,14 @@ mod tests {
         s.p.set_snap_auto(true);
         assert!(s.p.request_snap());
         s.step(Vec::new());
+        let before = s.p.record().corrections.len();
         s.p.set_tool(Tool::FixedPoint);
         s.click(s.at(5.0, -20.0));
         s.step(Vec::new());
+        assert_eq!(s.p.record().corrections.len(), before + 1);
+        assert!(s.p.is_snapping() && s.p.snap_again);
         s.p.cancel_snap();
+        assert!(!s.p.snap_again);
         s.settle();
         assert!(!s.p.is_snapping());
         assert_eq!(host.calls.lock().unwrap().len(), 1);
