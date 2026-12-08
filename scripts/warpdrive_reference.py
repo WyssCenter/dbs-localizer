@@ -807,6 +807,95 @@ def plain(value):
     return repr(value)
 
 
+QUICKSYN_EXPECTED = {
+    "initialization_feature": [1.0],
+    "transform": "SyN",
+    "transform_settings": [0.1, 3.0, 0.0],
+    "metric": "MI",
+    "metric_settings": [32.0],
+    "convergence": [100.0, 100.0, 70.0, 50.0, 0.0],
+    "shrink": [10.0, 6.0, 4.0, 2.0, 1.0],
+    "smoothing": [5.0, 3.0, 2.0, 1.0, 0.0],
+}
+
+
+def numbers(value) -> list[float]:
+    if isinstance(value, bool):
+        return []
+    if isinstance(value, (int, float)):
+        return [float(value)]
+    if isinstance(value, str):
+        out = []
+        for part in re.split(r"[x,\[\]\s]+", value):
+            try:
+                out.append(float(part))
+            except ValueError:
+                pass
+        return out
+    return []
+
+
+def collect(value, buckets: dict, texts: dict, key: str = ""):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            collect(v, buckets, texts, str(k).lower())
+    elif isinstance(value, list):
+        for v in value:
+            collect(v, buckets, texts, key)
+    else:
+        buckets.setdefault(key, []).extend(numbers(value))
+        if isinstance(value, str):
+            texts.setdefault(key, []).append(value)
+
+
+def quicksyn_checks(preset, syn) -> dict:
+    whole, syn_n, syn_t = {}, {}, {}
+    collect(preset, whole, {})
+    collect(syn, syn_n, syn_t)
+
+    def found(buckets, test):
+        return [x for k, v in buckets.items() if test(k) for x in v] or None
+
+    def text(test):
+        return " ".join(t for k, v in syn_t.items() if test(k) for t in v)
+
+    def is_conv(k):
+        return "converg" in k and "threshold" not in k and "window" not in k
+
+    got = {
+        "initialization_feature": found(whole, lambda k: "initializationfeature" in k),
+        "transform": "SyN" if "SyN" in text(lambda k: "transform" in k) else None,
+        "transform_settings": found(
+            syn_n, lambda k: "transform" in k or k == "settings"
+        ),
+        "metric": "MI"
+        if "MI" in text(lambda k: "metric" in k or k == "type")
+        else None,
+        "metric_settings": found(syn_n, lambda k: k == "settings"),
+        "convergence": found(syn_n, is_conv),
+        "shrink": found(syn_n, lambda k: "shrink" in k),
+        "smoothing": found(syn_n, lambda k: "smooth" in k and "unit" not in k),
+    }
+    checks = {}
+    for name, want in QUICKSYN_EXPECTED.items():
+        have = got[name]
+        if isinstance(want, list):
+            ok = have is not None and contains_run(have, want)
+        else:
+            ok = have == want
+        checks[name] = {"expected": want, "found": have, "ok": ok}
+    checks["all_ok"] = all(c["ok"] for c in checks.values() if isinstance(c, dict))
+    return checks
+
+
+def contains_run(have: list[float], want: list[float]) -> bool:
+    n = len(want)
+    return any(
+        all(abs(have[i + j] - want[j]) < 1e-9 for j in range(n))
+        for i in range(len(have) - n + 1)
+    )
+
+
 def case_quicksyn(out: Path):
     import slicer
 
@@ -820,9 +909,12 @@ def case_quicksyn(out: Path):
     stages = preset.get("stages") or []
     em = slicer.app.extensionsManagerModel()
     meta = dict(em.extensionMetadata("SlicerANTs"))
+    syn = plain(stages[-1]) if stages else None
     return {
         "preset": plain(preset),
-        "syn_stage": plain(stages[-1]) if stages else None,
+        "syn_stage": syn,
+        "expected": QUICKSYN_EXPECTED,
+        "checks": quicksyn_checks(plain(preset), syn),
         "slicerants_revision": str(meta.get("revision", "")),
         "slicerants_archive": str(meta.get("archivename", "")),
         "module_file": str(Path(antsRegistration.__file__).resolve()),

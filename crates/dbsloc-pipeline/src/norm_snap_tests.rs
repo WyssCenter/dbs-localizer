@@ -184,22 +184,54 @@ fn the_quicksyn_stage_runs_as_these_ants_arguments() {
         "1",
         "--collapse-output-transforms",
         "1",
+        "--initial-moving-transform",
+        "[f.nii.gz,m.nii.gz,1]",
         "--transform",
         "SyN[0.1,3,0]",
         "--metric",
         "MI[f.nii.gz,m.nii.gz,1,32]",
         "--convergence",
-        "[100x70x50x0,1e-6,10]",
+        "[100x100x70x50x0,1e-6,10]",
         "--shrink-factors",
-        "8x4x2x1",
+        "10x6x4x2x1",
         "--smoothing-sigmas",
-        "3x2x1x0vox",
+        "5x3x2x1x0vox",
     ];
     assert_eq!(argv, want);
     let plan = snap_plan();
     plan.validate().unwrap();
-    assert_eq!(plan.initial, InitialTransform::Identity);
+    assert_eq!(plan.initial, InitialTransform::CentreOfMass);
     assert!(plan.linear.is_empty() && plan.syn.len() == 1 && !plan.histogram_matching);
+}
+
+fn pure_blob(g: &Grid, centre_lps: [f64; 3]) -> Volume<f64> {
+    let data: Vec<f64> = (0..g.num_voxels())
+        .map(|i| {
+            let [a, b, k] = g.ijk(i);
+            let p = g.index_to_point([a as f64, b as f64, k as f64]);
+            let d2: f64 = (0..3).map(|x| (p[x] - centre_lps[x]).powi(2)).sum();
+            1000.0 * (-d2 / (2.0 * 5.0f64.powi(2))).exp()
+        })
+        .collect();
+    Volume::from_vec(*g, data).unwrap()
+}
+
+#[test]
+fn snap_starts_from_the_centres_of_mass_and_keeps_that_translation_in_the_composite() {
+    let g = grid();
+    let fixed_c = [-6.0, 0.0, 0.0];
+    let moving_c = [6.0, 0.0, 0.0];
+    let out = cpu(
+        &snap_plan(),
+        &pure_blob(&g, fixed_c),
+        &pure_blob(&g, moving_c),
+        None,
+    )
+    .unwrap();
+    let fwd = out.pair.forward.apply(fixed_c);
+    assert!(dist(fwd, moving_c) < 0.5, "{fwd:?}");
+    let inv = out.pair.inverse.apply(moving_c);
+    assert!(dist(inv, fixed_c) < 0.5, "{inv:?}");
 }
 
 #[test]

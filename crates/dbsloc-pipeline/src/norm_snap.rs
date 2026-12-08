@@ -57,11 +57,11 @@ pub fn quicksyn_syn_stage() -> SynRecipe {
         mi_bins: 32,
         channel_metrics: vec![SynMetric::Mattes],
         channel_weights: vec![1.0],
-        iterations: vec![100, 70, 50, 0],
+        iterations: vec![100, 100, 70, 50, 0],
         convergence_threshold: 1e-6,
         convergence_window: 10,
-        shrink_factors: vec![8, 4, 2, 1],
-        smoothing_sigmas: vec![3.0, 2.0, 1.0, 0.0],
+        shrink_factors: vec![10, 6, 4, 2, 1],
+        smoothing_sigmas: vec![5.0, 3.0, 2.0, 1.0, 0.0],
         sigma_units: SigmaUnits::Voxels,
         fixed_mask: None,
         moving_mask: None,
@@ -70,7 +70,7 @@ pub fn quicksyn_syn_stage() -> SynRecipe {
 
 pub fn snap_plan() -> StagePlan {
     StagePlan {
-        initial: InitialTransform::Identity,
+        initial: InitialTransform::CentreOfMass,
         linear: Vec::new(),
         syn: vec![quicksyn_syn_stage()],
         winsorize: Some(SNAP_WINSORIZE),
@@ -381,6 +381,8 @@ pub fn snap_ants_argv(exe: &Path, fixed: &Path, moving: &Path, prefix: &Path) ->
         "1".into(),
         "--collapse-output-transforms".into(),
         "1".into(),
+        "--initial-moving-transform".into(),
+        format!("[{f},{m},1]"),
     ];
     a.extend(quicksyn_syn_stage().to_ants_args(&[(&f, &m)]));
     a

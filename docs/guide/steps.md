@@ -199,14 +199,15 @@ step before it) again closes the tab. *Open Refine
 normalization in separate window* (or `F11`) shows it in its own window.
 
 *Snap* fine-tunes the targets of the corrections with a short registration: one SyN stage
-registers the image to the template (in *Native space*, the template to the image), starting from
-the current refined normalization, and moves the targets by the result. *Last correction* registers
+registers the image, as the current refined normalization shows it, to the template (in *Native
+space*, the template to the image), after lining up their centres of mass, and moves the targets by
+the result. *Last correction* registers
 a box around the targets of the last correction (at least 30 mm on each side) and moves only those
 targets; *All corrections* registers the whole image and moves the targets of every correction.
 *Auto apply* runs Snap after each new correction. *Cancel Snap* stops it and keeps the targets;
 *Undo* takes a snap back. Snap runs on the graphics card when the normalization does, else on the
-processor or with ANTs. Its SyN settings are a provisional stand-in for WarpDrive's *QuickSyN*
-preset until they are checked against it.
+processor or with ANTs. Its settings are those of WarpDrive's Snap: the SyN stage of the SlicerANTs
+*QuickSyN* preset.
 
 On the command line the step applies a saved refinement record,
 `warpdrive/sub-<id>_desc-refinement.json`, with `dbsloc norm refine my-study 01`; `--revert` goes
