@@ -72,6 +72,7 @@ fn peak(recipe: &SynRecipe, channels: usize) -> Option<u64> {
 }
 
 #[test]
+#[ignore = "full.yml: slow, about 66 s"]
 fn the_gpu_capacity_plan_bounds_the_pool_peak_of_the_leaddbs_preset() {
     let caps = CapacityCaps {
         max_storage_buffer_binding_size: u64::MAX,

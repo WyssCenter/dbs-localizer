@@ -1761,6 +1761,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "full.yml: slow, about 42 s"]
     fn v2_fits_the_axis_and_the_tilt_nuisance_on_a_tilted_rendered_lead() {
         let Some(model) = crate::electrode_catalog::by_name("Medtronic B33005") else {
             panic!("catalogue model missing");
@@ -1955,6 +1956,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "full.yml: slow, about 16 s"]
     fn v2_resolves_a_rendered_window_marker_lead_and_logs_the_marker_arc() {
         let Some(model) = crate::electrode_catalog::by_name("Boston Scientific Vercise Directed")
         else {

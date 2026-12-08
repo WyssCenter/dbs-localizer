@@ -33,19 +33,38 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      pull-requests: read
     outputs:
       run: ${{ steps.check.outputs.run }}
+      gpu: ${{ steps.check.outputs.gpu }}
+      ctsim: ${{ steps.check.outputs.ctsim }}
     steps:
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
         run: |
           run=true
+          gpu=true
+          ctsim=true
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
             last=$(gh run list -R "$GITHUB_REPOSITORY" -w "$GITHUB_WORKFLOW" -b main -s success -L 1 --json headSha -q '.[0].headSha') || last=
             [ "$last" = "$GITHUB_SHA" ] && run=false
           fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$CHANGED" -le 3000 ]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)') || files=
+            if [ -n "$files" ]; then
+              gpu_re='^fastwarp/|^crates/dbsloc-(cli|checkreg|reconstruct|pacer|protocol)/|^crates/dbsloc-pipeline/(build\.rs|Cargo\.toml)$|^dbsloc/|^tests/(test_e2e_synthetic_wgpu|synthetic_head|dbsloc_bin|conftest)\.py$|^resources/(ants|templates)/|^(Cargo\.(toml|lock)|uv\.lock|pyproject\.toml|rust-toolchain\.toml)$|^\.(cargo|config)/|^\.github/workflows/full\.yml$'
+              pipeline_skip_re='^crates/dbsloc-pipeline/(tests/|src/(vat|group|connectome[^/]*|atlas[^/]*|backdrop[^/]*|leaddbs_data[^/]*|reports[^/]*|tutor|batch|display|md5|sha1|sha256|legacy_env|system_proxy)(/|\.rs$)|src/.*_tests\.rs$)'
+              ctsim_re='^crates/dbsloc-ctsim/|^(Cargo\.(toml|lock)|rust-toolchain\.toml)$|^\.(cargo|config)/|^\.github/workflows/full\.yml$'
+              if ! grep -Eq "$gpu_re" <<<"$files" && ! grep -E '^crates/dbsloc-pipeline/' <<<"$files" | grep -Evq "$pipeline_skip_re"; then gpu=false; fi
+              grep -Eq "$ctsim_re" <<<"$files" || ctsim=false
+            fi
+          fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "gpu=$gpu" >> "$GITHUB_OUTPUT"
+          echo "ctsim=$ctsim" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build dbsloc and the extension
@@ -131,19 +150,48 @@ jobs:
           --run-ignored only
           -E 'binary_id(fastwarp-reg::ants_compat) | binary_id(fastwarp-reg::coreg_metric) | binary_id(fastwarp-reg::n4_ants)'
 
-      - name: Cargo test (wgpu VAT engine on the software adapter)
+      - name: Cargo test (wgpu VAT engine on the software adapter, slow roll, orientation and capacity tests)
         env:
           DBSLOC_GPU_ALLOW_SOFTWARE: "1"
         run: >-
-          cargo nextest run --locked --workspace --profile ci
-          -E 'package(dbsloc-pipeline) & kind(lib) & test(=vat::stage::tests::the_wgpu_engine_matches_the_cpu_field_and_records_its_adapter)'
+          cargo nextest run --locked -p dbsloc-pipeline -p dbsloc-reconstruct --lib --test syn_preset_capacity --profile ci --run-ignored all
+          -E 'test(vat::stage::tests::the_wgpu_engine_matches_the_cpu_field_and_records_its_adapter)
+          | test(roll::tests::v2_fits_the_axis_and_the_tilt_nuisance_on_a_tilted_rendered_lead)
+          | test(roll::tests::v2_resolves_a_rendered_window_marker_lead_and_logs_the_marker_arc)
+          | test(orientation_stage::tests::a_rod_without_roll_information_is_low_signal_and_keeps_its_markers)
+          | test(orientation_stage::tests::roll_fusion_v2_runs_on_the_rod_and_logs_its_additions)
+          | test(the_gpu_capacity_plan_bounds_the_pool_peak_of_the_leaddbs_preset)'
 
-      - name: Cargo test CT simulator (whole quick set, sample of the full and null sets)
-        timeout-minutes: 12
-        run: cargo nextest run --locked --workspace --profile ci --run-ignored only -E 'package(dbsloc-ctsim)'
+  ctsim:
+    name: CT simulator tests
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && needs.gate.outputs.ctsim == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: dev-test-ctsim
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest
+
+      - name: Cargo test CT simulator (all slow tests, whole quick set, sample of the full and null sets)
+        timeout-minutes: 25
+        run: cargo nextest run --locked -p dbsloc-ctsim --profile ci --run-ignored only
 
   pytest:
-    name: Pytest with the extension and wgpu end-to-end
+    name: Pytest with the extension
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -184,19 +232,63 @@ jobs:
       - name: Pytest
         env:
           DBSLOC_REQUIRE_MASSP: "1"
-        run: uv run pytest --ignore=tests/test_e2e_synthetic.py --ignore=tests/test_e2e_synthetic_wgpu.py
-
-      - name: Pytest GPU end-to-end (lavapipe)
-        env:
-          DBSLOC_GPU_ALLOW_SOFTWARE: "1"
-          DBSLOC_REQUIRE_GPU: "1"
-        run: uv run pytest -rs tests/test_e2e_synthetic_wgpu.py
+        run: uv run pytest --durations=20 --ignore=tests/test_e2e_synthetic.py --ignore=tests/test_e2e_synthetic_wgpu.py
 
       - name: Upload the recorded values
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
           name: e2e-metrics-pytest
+          path: e2e-metrics.jsonl
+          if-no-files-found: ignore
+          retention-days: 7
+
+  pytest-gpu:
+    name: Pytest wgpu end-to-end (lavapipe)
+    needs: [gate, build]
+    if: needs.gate.outputs.run == 'true' && needs.gate.outputs.gpu == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      DBSLOC_SKIP_EXT_BIN_PREREQ: "1"
+      WGPU_FORCE_FALLBACK_ADAPTER: "1"
+      ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS: "2"
+      DBSLOC_BIN: ${{ github.workspace }}/target/release/dbsloc
+      DBSLOC_E2E_METRICS: ${{ github.workspace }}/e2e-metrics.jsonl
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          python-version: "3.14"
+
+      - name: Install Mesa Vulkan software driver (lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dbsloc-build
+
+      - name: Sync Python deps and install the extension
+        run: |
+          chmod +x target/release/dbsloc
+          uv sync --locked
+          uv pip install dist/*.whl
+
+      - name: Pytest GPU end-to-end (lavapipe)
+        env:
+          DBSLOC_GPU_ALLOW_SOFTWARE: "1"
+          DBSLOC_REQUIRE_GPU: "1"
+        run: uv run pytest -rs --durations=20 tests/test_e2e_synthetic_wgpu.py
+
+      - name: Upload the recorded values
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-metrics-pytest-gpu
           path: e2e-metrics.jsonl
           if-no-files-found: ignore
           retention-days: 7
@@ -244,7 +336,7 @@ jobs:
             exit 1
           fi
           mapfile -t tests < shard.txt
-          uv run pytest "${tests[@]}"
+          uv run pytest --durations=20 "${tests[@]}"
 
       - name: Upload the recorded values
         if: ${{ !cancelled() }}
