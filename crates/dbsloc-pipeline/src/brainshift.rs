@@ -41,6 +41,11 @@ pub const BB_ORIGIN_RAS: [f64; 3] = [-53.0, -63.0, -25.0];
 pub const BOX_VOXEL_MM: f64 = 0.4;
 const LARGE_BOX_VOXELS: usize = 256;
 const SHIFT_WARNING_MM: f64 = 5.0;
+pub const CT_ZERO_FRACTION_LIMIT: f64 = 0.05;
+pub const FINE_DISPLACEMENT_LIMIT_MM: f64 = 2.5;
+pub const FINE_SCALE_CHANGE_LIMIT: f64 = 0.12;
+pub const COARSE_SHIFT_LIMIT_MM: f64 = 10.0;
+pub const COARSE_SCALE_RANGE: [f64; 2] = [0.9, 1.1];
 const OFF_REASON: &str = "off (enable with --brainshift or the GUI setting)";
 pub const OFF_RESULT: &str = "skip:brainshift: off (enable with --brainshift or the GUI setting)";
 const NO_POSTOP_REASON: &str = "no post-op image";
@@ -704,6 +709,16 @@ pub fn approved_outputs_match(sub: &Subject, opts: &RunOptions) -> Result<(), St
             ));
         }
     }
+    let guard = &rec["fine_guard"];
+    if opts.brainshift_override_fine_guard
+        && guard["rejected"].as_bool() == Some(true)
+        && guard["overridden"].as_bool() != Some(true)
+    {
+        return Err(
+            "the approved correction kept the coarse result after the fine step was rejected, this run asks to keep the fine step"
+                .to_owned(),
+        );
+    }
     let requested = opts.backend_for(Stage::Coregister);
     if requested != RegBackend::Auto {
         let made = rec
@@ -803,9 +818,9 @@ pub fn missing_mask(
         .map(|(name, _)| name)
 }
 
-pub fn options_for_result(opts: &RunOptions, result: &str) -> Option<RunOptions> {
-    let mask = result.strip_prefix("ok:brainshift:")?.split(':').next()?;
-    let mask = BrainshiftMask::parse(mask).ok()?;
+pub fn options_for_result(sub: &Subject, opts: &RunOptions, result: &str) -> Option<RunOptions> {
+    result.strip_prefix("ok:brainshift:")?;
+    let mask = BrainshiftMask::parse(subject_mask(sub)?.as_str()).ok()?;
     (mask != opts.brainshift_mask).then(|| RunOptions {
         brainshift_mask: mask,
         ..opts.clone()
@@ -911,6 +926,7 @@ struct Prepared {
     masks: Vec<(&'static str, Vec<f64>)>,
     mask_source: Option<MaskSource>,
     mask_paths: Vec<PathBuf>,
+    ct_check: Option<CtCheck>,
 }
 
 type PointMap = Box<dyn Fn(Vec3) -> Vec3 + Sync>;
@@ -1021,7 +1037,8 @@ fn prepare(
     let mut masks = Vec::new();
     let mut mask_source = None;
     let mut mask_paths = Vec::new();
-    if opts.brainshift_mask != BrainshiftMask::None {
+    let mut check_mask = None;
+    if opts.brainshift_mask != BrainshiftMask::None || inputs.postop == Postop::Ct {
         let resolved =
             subcortical_mask::resolve_installed(opts.leaddbs_atlases_dir.as_deref(), &inputs.space);
         if let Some(note) = &resolved.note {
@@ -1033,19 +1050,53 @@ fn prepare(
             bridge.as_ref()
         };
         let to_mask = to_space(&inverse, mask_bridge);
-        for (name, path) in mask_files(&resolved, opts.brainshift_mask) {
-            subcortical_mask::require(&path, "brainshift").map_err(PipelineError::Message)?;
-            let mask = subcortical_mask::load_mask(&path).map_err(fail)?;
+        let sample = |name: &str, path: &Path| -> PipelineResult<Vec<f64>> {
+            subcortical_mask::require(path, "brainshift").map_err(PipelineError::Message)?;
+            let mask = subcortical_mask::load_mask(path).map_err(fail)?;
             let data = sample_mask(&mask, &grid, to_mask.as_ref());
             if !data.iter().any(|v| *v != 0.0) {
                 return Err(fail(format!(
                     "E_SCRF_mask_empty: the {name} mask has no voxel inside the registration box; check the normalization"
                 )));
             }
-            masks.push((name, data));
-            mask_paths.push(path);
+            Ok(data)
+        };
+        if opts.brainshift_mask == BrainshiftMask::None {
+            let (data, warning) =
+                check_only_mask(&resolved.coarse, || sample("coarse", &resolved.coarse));
+            check_mask = data;
+            if let Some(w) = warning {
+                log(tx, w);
+            }
+        } else {
+            for (name, path) in mask_files(&resolved, opts.brainshift_mask) {
+                masks.push((name, sample(name, &path)?));
+                mask_paths.push(path);
+            }
+            mask_source = Some(resolved.source);
         }
-        mask_source = Some(resolved.source);
+    }
+    let coarse = check_mask
+        .as_deref()
+        .or_else(|| masks.first().map(|(_, d)| d.as_slice()));
+    let ct_check = ct_check_for(
+        inputs.postop,
+        coarse,
+        moving.data(),
+        opts.brainshift_override_ct_check,
+    )
+    .map_err(fail)?;
+    if let Some(check) = ct_check {
+        if check.overridden {
+            log(
+                    tx,
+                    format!(
+                        "dbsloc: warning: brainshift: {:.1} % of the tone-mapped CT voxels inside the coarse mask are 0 (limit {:.0} %); the correction runs anyway, as the override asks",
+                        check.zero_fraction * 100.0,
+                        CT_ZERO_FRACTION_LIMIT * 100.0
+                    ),
+            );
+        }
     }
     Ok(Prepared {
         box_grid,
@@ -1055,7 +1106,304 @@ fn prepare(
         masks,
         mask_source,
         mask_paths,
+        ct_check,
     })
+}
+
+fn check_only_mask(
+    path: &Path,
+    sample: impl FnOnce() -> PipelineResult<Vec<f64>>,
+) -> (Option<Vec<f64>>, Option<String>) {
+    if !path.is_file() {
+        return (
+            None,
+            Some(format!(
+                "dbsloc: warning: brainshift: the coarse mask {} is missing, so the CT signal check is skipped; the mask none needs no mask file otherwise",
+                path.display()
+            )),
+        );
+    }
+    match sample() {
+        Ok(data) => (Some(data), None),
+        Err(e) => (
+            None,
+            Some(format!(
+                "dbsloc: warning: brainshift: the coarse mask {} cannot be used for the CT signal check ({}), so the check is skipped; the mask none needs no mask file otherwise",
+                path.display(),
+                e.to_string().trim_start_matches("brainshift: ")
+            )),
+        ),
+    }
+}
+
+fn ct_check_for(
+    postop: Postop,
+    coarse: Option<&[f64]>,
+    moving: &[f64],
+    allow: bool,
+) -> Result<Option<CtCheck>, String> {
+    match (postop, coarse) {
+        (Postop::Ct, Some(mask)) => ct_check(zero_fraction(moving, mask), allow).map(Some),
+        _ => Ok(None),
+    }
+}
+
+pub fn zero_fraction(values: &[f64], mask: &[f64]) -> f64 {
+    let (zero, inside) = values
+        .iter()
+        .zip(mask)
+        .filter(|(_, m)| **m != 0.0)
+        .fold((0usize, 0usize), |(z, n), (v, _)| {
+            (z + usize::from(*v == 0.0), n + 1)
+        });
+    if inside == 0 {
+        0.0
+    } else {
+        zero as f64 / inside as f64
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CtCheck {
+    pub zero_fraction: f64,
+    pub overridden: bool,
+}
+
+impl CtCheck {
+    pub fn passed(&self) -> bool {
+        self.zero_fraction <= CT_ZERO_FRACTION_LIMIT
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "zero_fraction": round6(self.zero_fraction),
+            "limit": CT_ZERO_FRACTION_LIMIT,
+            "passed": self.passed(),
+            "overridden": self.overridden,
+        })
+    }
+}
+
+pub fn ct_check(zero_fraction: f64, allow: bool) -> Result<CtCheck, String> {
+    let check = CtCheck {
+        zero_fraction,
+        overridden: false,
+    };
+    if check.passed() {
+        Ok(check)
+    } else if allow {
+        Ok(CtCheck {
+            overridden: true,
+            ..check
+        })
+    } else {
+        Err(format!(
+            "E_SCRF_moving: {:.1} % of the tone-mapped CT voxels inside the coarse mask are 0 (limit {:.0} %), so the CT holds no usable signal in the subcortical region; check the CT and its coregistration, or override the check (run option brainshift_override_ct_check, or the brain-shift step's setting in the application)",
+            zero_fraction * 100.0,
+            CT_ZERO_FRACTION_LIMIT * 100.0
+        ))
+    }
+}
+
+fn linear3(m: &Mat4) -> [[f64; 3]; 3] {
+    [0, 1, 2].map(|r| [m[r][0], m[r][1], m[r][2]])
+}
+
+fn mul4(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [[0.0; 4]; 4];
+    for (r, row) in out.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            *v = (0..4).map(|k| a[r][k] * b[k][c]).sum();
+        }
+    }
+    out
+}
+
+pub fn singular_values(a: &[[f64; 3]; 3]) -> [f64; 3] {
+    let mut s = [[0.0; 3]; 3];
+    for (i, row) in s.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = (0..3).map(|k| a[k][i] * a[k][j]).sum();
+        }
+    }
+    for _ in 0..64 {
+        let off = s[0][1].powi(2) + s[0][2].powi(2) + s[1][2].powi(2);
+        let diag = s[0][0].powi(2) + s[1][1].powi(2) + s[2][2].powi(2);
+        if off.partial_cmp(&(1e-30 * diag.max(1e-300))) != Some(std::cmp::Ordering::Greater) {
+            break;
+        }
+        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+            let apq = s[p][q];
+            if apq == 0.0 {
+                continue;
+            }
+            let theta = (s[q][q] - s[p][p]) / (2.0 * apq);
+            let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+            let c = 1.0 / (t * t + 1.0).sqrt();
+            let sn = t * c;
+            let r = 3 - p - q;
+            let (arp, arq) = (s[r][p], s[r][q]);
+            s[p][p] -= t * apq;
+            s[q][q] += t * apq;
+            s[p][q] = 0.0;
+            s[q][p] = 0.0;
+            s[r][p] = c * arp - sn * arq;
+            s[p][r] = s[r][p];
+            s[r][q] = sn * arp + c * arq;
+            s[q][r] = s[r][q];
+        }
+    }
+    let mut out = [s[0][0], s[1][1], s[2][2]].map(|v| v.max(0.0).sqrt());
+    out.sort_by(|a, b| b.total_cmp(a));
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FineGuard {
+    pub mean_displacement_mm: f64,
+    pub max_scale_change: f64,
+    pub overridden: bool,
+}
+
+fn within(value: f64, limit: f64) -> bool {
+    matches!(
+        value.partial_cmp(&limit),
+        Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+    )
+}
+
+pub fn fine_displacement_over(mean_mm: f64) -> bool {
+    !within(mean_mm, FINE_DISPLACEMENT_LIMIT_MM)
+}
+
+pub fn fine_scale_over(change: f64) -> bool {
+    !within(change, FINE_SCALE_CHANGE_LIMIT)
+}
+
+impl FineGuard {
+    pub fn displacement_over(&self) -> bool {
+        fine_displacement_over(self.mean_displacement_mm)
+    }
+
+    pub fn scale_over(&self) -> bool {
+        fine_scale_over(self.max_scale_change)
+    }
+
+    pub fn rejected(&self) -> bool {
+        self.displacement_over() || self.scale_over()
+    }
+
+    pub fn keeps_fine(&self) -> bool {
+        !self.rejected() || self.overridden
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "mean_displacement_mm": round3(self.mean_displacement_mm),
+            "max_scale_change": round6(self.max_scale_change),
+            "limits": {
+                "mean_displacement_mm": FINE_DISPLACEMENT_LIMIT_MM,
+                "max_scale_change": FINE_SCALE_CHANGE_LIMIT,
+            },
+            "rejected": self.rejected(),
+            "overridden": self.overridden,
+            "applied": if self.keeps_fine() { "fine" } else { "coarse" },
+        })
+    }
+
+    fn reason(&self) -> String {
+        let mut parts = Vec::new();
+        if self.displacement_over() {
+            parts.push(format!(
+                "moves the fine mask by {:.2} mm on average (limit {FINE_DISPLACEMENT_LIMIT_MM} mm)",
+                self.mean_displacement_mm
+            ));
+        }
+        if self.scale_over() {
+            parts.push(format!(
+                "changes a scale by {:.1} % (limit {:.0} %)",
+                self.max_scale_change * 100.0,
+                FINE_SCALE_CHANGE_LIMIT * 100.0
+            ));
+        }
+        format!("it {}", parts.join(" and "))
+    }
+}
+
+pub fn fine_guard(
+    coarse: &Mat4,
+    fine: &Mat4,
+    grid: &Grid,
+    fine_mask: &[f64],
+    allow: bool,
+) -> FineGuard {
+    let (mean, _) = distance_stats(fine, Some(coarse), grid, Some(fine_mask));
+    let step = invert_affine4(coarse).map(|ci| mul4(fine, &ci));
+    let max_scale_change = step.map_or(f64::INFINITY, |s| {
+        singular_values(&linear3(&s))
+            .iter()
+            .map(|v| (v - 1.0).abs())
+            .fold(0.0, |acc: f64, v| {
+                if v.is_nan() {
+                    f64::INFINITY
+                } else {
+                    acc.max(v)
+                }
+            })
+    });
+    FineGuard {
+        mean_displacement_mm: mean,
+        max_scale_change,
+        overridden: false,
+    }
+    .with_override(allow)
+}
+
+impl FineGuard {
+    fn with_override(self, allow: bool) -> FineGuard {
+        FineGuard {
+            overridden: allow && self.rejected(),
+            ..self
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoarseLimits {
+    pub max_shift_mm: f64,
+    pub singular_values: [f64; 3],
+}
+
+impl CoarseLimits {
+    pub fn of(m: &Mat4, grid: &Grid, coarse_mask: &[f64]) -> CoarseLimits {
+        CoarseLimits {
+            max_shift_mm: distance_stats(m, None, grid, Some(coarse_mask)).1,
+            singular_values: singular_values(&linear3(m)),
+        }
+    }
+
+    pub fn error(&self) -> Option<String> {
+        let [lo, hi] = COARSE_SCALE_RANGE;
+        let scales_ok = self.singular_values.iter().all(|v| (lo..=hi).contains(v));
+        if self.max_shift_mm <= COARSE_SHIFT_LIMIT_MM && scales_ok {
+            return None;
+        }
+        Some(format!(
+            "E_SCRF_limits: the coarse-mask result moves the coarse mask by up to {:.1} mm and scales it by {:.3} to {:.3}, outside the limits of {COARSE_SHIFT_LIMIT_MM} mm and {lo} to {hi}, so the registration has failed; check the post-op image, its coregistration and the normalization",
+            self.max_shift_mm, self.singular_values[2], self.singular_values[0]
+        ))
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "max_shift_mm": round3(self.max_shift_mm),
+            "singular_values": self.singular_values.map(round6),
+            "limits": {
+                "max_shift_mm": COARSE_SHIFT_LIMIT_MM,
+                "singular_values": COARSE_SCALE_RANGE,
+            },
+        })
+    }
 }
 
 fn mask_volume(grid: &Grid, data: &[f64]) -> PipelineResult<MaskVolume> {
@@ -1101,19 +1449,8 @@ pub(crate) fn stage_plan(
     })
 }
 
-/// The `antsRegistration` argv of `specs/18` §3.6.
-pub(crate) fn ants_argv(
-    exe: &Path,
-    fixed: &Path,
-    moving: &Path,
-    prefix: &Path,
-    masks: &[PathBuf],
-    schedule: &Schedule,
-) -> Vec<String> {
-    let f = fixed.to_string_lossy().into_owned();
-    let m = moving.to_string_lossy().into_owned();
-    let init = format!("[{f},{m},1]");
-    let mut a: Vec<String> = vec![
+fn ants_head(exe: &Path, prefix: &Path) -> Vec<String> {
+    vec![
         exe.to_string_lossy().into_owned(),
         "--verbose".into(),
         "1".into(),
@@ -1131,9 +1468,23 @@ pub(crate) fn ants_argv(
         "[0.005,0.995]".into(),
         "--random-seed".into(),
         fastwarp_reg::linear::COHORT_RANDOM_SEED.to_string(),
-        "--initial-moving-transform".into(),
-        init.clone(),
-    ];
+    ]
+}
+
+/// The `antsRegistration` argv of `specs/18` §3.6.
+pub(crate) fn ants_argv(
+    exe: &Path,
+    fixed: &Path,
+    moving: &Path,
+    prefix: &Path,
+    masks: &[PathBuf],
+    schedule: &Schedule,
+) -> Vec<String> {
+    let f = fixed.to_string_lossy().into_owned();
+    let m = moving.to_string_lossy().into_owned();
+    let init = format!("[{f},{m},1]");
+    let mut a = ants_head(exe, prefix);
+    a.extend(["--initial-moving-transform".to_owned(), init.clone()]);
     for kind in [LinearKind::Rigid, LinearKind::Affine] {
         a.extend(schedule.recipe(kind).to_ants_args(&f, &m));
         if !masks.is_empty() {
@@ -1151,8 +1502,70 @@ pub(crate) fn ants_argv(
     a
 }
 
+pub(crate) fn ants_fine_argv(
+    exe: &Path,
+    fixed: &Path,
+    moving: &Path,
+    prefix: &Path,
+    coarse: &Path,
+    fine_mask: &Path,
+    schedule: &Schedule,
+) -> Vec<String> {
+    let f = fixed.to_string_lossy().into_owned();
+    let m = moving.to_string_lossy().into_owned();
+    let mut a = ants_head(exe, prefix);
+    a.extend([
+        "--initial-moving-transform".to_owned(),
+        coarse.to_string_lossy().into_owned(),
+    ]);
+    a.extend(schedule.recipe(LinearKind::Affine).to_ants_args(&f, &m));
+    let p = fine_mask.to_string_lossy();
+    a.extend(["--masks".to_owned(), format!("[{p},{p}]")]);
+    a
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AntsCall {
+    pub argv: Vec<String>,
+    pub result: PathBuf,
+}
+
+pub(crate) fn ants_calls(
+    exe: &Path,
+    fixed: &Path,
+    moving: &Path,
+    work: &Path,
+    masks: &[PathBuf],
+    schedule: &Schedule,
+) -> Vec<AntsCall> {
+    let prefix = work.join("bs_");
+    let first = &masks[..masks.len().min(1)];
+    let mut calls = vec![AntsCall {
+        argv: ants_argv(exe, fixed, moving, &prefix, first, schedule),
+        result: derivatives::suffixed(&prefix, derivatives::ANTS_AFFINE_SUFFIX),
+    }];
+    if let Some(fine) = masks.get(1) {
+        let fine_prefix = work.join("bs_fine_");
+        let argv = ants_fine_argv(
+            exe,
+            fixed,
+            moving,
+            &fine_prefix,
+            &calls[0].result,
+            fine,
+            schedule,
+        );
+        calls.push(AntsCall {
+            argv,
+            result: derivatives::suffixed(&fine_prefix, derivatives::ANTS_AFFINE_SUFFIX),
+        });
+    }
+    calls
+}
+
 struct Registered {
     total: AffineTransform,
+    coarse: Option<AffineTransform>,
     extra: Map<String, Value>,
 }
 
@@ -1227,8 +1640,18 @@ fn register_native(
                 .collect(),
         ),
     );
+    let coarse = match prepared.masks.len() {
+        0 => None,
+        1 => Some(out.total),
+        _ => out.linear.get(..3).map(|stages| {
+            stages.iter().fold(out.initial, |acc, s| {
+                AffineTransform::compose(&acc, &s.affine)
+            })
+        }),
+    };
     Ok(Registered {
         total: out.total,
+        coarse,
         extra,
     })
 }
@@ -1262,31 +1685,41 @@ fn register_ants(
             save_f32(&vol, &p)?;
             masks.push(p);
         }
-        let prefix = work.join("bs_");
-        let argv = ants_argv(exe, &fixed, &moving, &prefix, &masks, schedule);
-        log(
-            tx,
-            format!("[brainshift] antsRegistration {} stage(s)", 2 + masks.len()),
-        );
+        let calls = ants_calls(exe, &fixed, &moving, &work, &masks, schedule);
         let started = Instant::now();
-        let mut cmd = crate::stage_impl::command_from(&argv, opts);
-        crate::stage_impl::spawn_logged(&mut cmd, "brainshift", cancel, tx).map_err(
-            |e| match e {
-                PipelineError::ToolFailed { code, .. } => {
-                    fail(format!("antsRegistration failed with {code}"))
+        let mut results = Vec::with_capacity(calls.len());
+        for (i, call) in calls.iter().enumerate() {
+            log(
+                tx,
+                format!(
+                    "[brainshift] antsRegistration call {} of {}: {} stage(s)",
+                    i + 1,
+                    calls.len(),
+                    if i == 0 { 2 + masks.len().min(1) } else { 1 }
+                ),
+            );
+            let mut cmd = crate::stage_impl::command_from(&call.argv, opts);
+            crate::stage_impl::spawn_logged(&mut cmd, "brainshift", cancel, tx).map_err(
+                |e| match e {
+                    PipelineError::ToolFailed { code, .. } => {
+                        fail(format!("antsRegistration failed with {code}"))
+                    }
+                    other => other,
+                },
+            )?;
+            let total = match read_chain(&call.result)?.queue() {
+                [TransformElem::Affine(a)] => *a,
+                _ => {
+                    return Err(fail(format!(
+                        "{}: expected one affine transform",
+                        call.result.display()
+                    )))
                 }
-                other => other,
-            },
-        )?;
-        let mat = crate::derivatives::suffixed(&prefix, derivatives::ANTS_AFFINE_SUFFIX);
-        let total = match read_chain(&mat)?.queue() {
-            [TransformElem::Affine(a)] => *a,
-            _ => {
-                return Err(fail(format!(
-                    "{}: expected one affine transform",
-                    mat.display()
-                )))
-            }
+            };
+            results.push(total);
+        }
+        let (Some(first), Some(total)) = (results.first().copied(), results.last().copied()) else {
+            return Err(fail("antsRegistration wrote no result"));
         };
         let mut extra = Map::new();
         extra.insert(
@@ -1294,7 +1727,12 @@ fn register_ants(
             json!({"total_s": started.elapsed().as_secs_f64()}),
         );
         extra.insert("reg_levels".into(), Value::Null);
-        Ok(Registered { total, extra })
+        extra.insert("ants_calls".into(), json!(calls.len()));
+        Ok(Registered {
+            total,
+            coarse: (!masks.is_empty()).then_some(first),
+            extra,
+        })
     };
     let out = run();
     let _ = std::fs::remove_dir_all(&work);
@@ -1336,13 +1774,23 @@ fn grid_of(path: &Path) -> PipelineResult<Grid> {
 }
 
 fn shift_stats(m: &Mat4, grid: &Grid, inside: Option<&[f64]>) -> (f64, f64) {
+    distance_stats(m, None, grid, inside)
+}
+
+fn distance_stats(
+    m: &Mat4,
+    other: Option<&Mat4>,
+    grid: &Grid,
+    inside: Option<&[f64]>,
+) -> (f64, f64) {
     let (sum, max, n) = (0..grid.num_voxels())
         .into_par_iter()
-        .filter(|lin| inside.is_none_or(|d| d[*lin] != 0.0))
+        .filter(|lin| inside.is_none_or(|d| d.get(*lin).is_some_and(|v| *v != 0.0)))
         .map(|lin| {
             let p = lps_to_ras(grid.index_to_point(grid.ijk(lin).map(|v| v as f64)));
             let q = apply_ras(m, p);
-            let d = ((q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2)).sqrt();
+            let r = other.map_or(p, |o| apply_ras(o, p));
+            let d = ((q[0] - r[0]).powi(2) + (q[1] - r[1]).powi(2) + (q[2] - r[2]).powi(2)).sqrt();
             (d, d, 1usize)
         })
         .reduce(
@@ -1358,6 +1806,10 @@ fn shift_stats(m: &Mat4, grid: &Grid, inside: Option<&[f64]>) -> (f64, f64) {
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+fn round6(v: f64) -> f64 {
+    (v * 1e6).round() / 1e6
 }
 
 pub(crate) struct Config {
@@ -1426,23 +1878,108 @@ fn run_with(
     tx: Option<&mpsc::Sender<RunEvent>>,
 ) -> PipelineResult<StageOutcome> {
     let mut current = opts.clone();
-    while let Some(mask) =
+    while let Some(redo) =
         compute_once(sub, &current, inputs, &mut reg, config, review, cancel, tx)?
     {
-        log(
-            tx,
-            format!(
-                "dbsloc: note: brainshift: computing the correction again with the mask {}, as asked in the review",
-                mask.as_str()
-            ),
-        );
-        current.brainshift_mask = mask;
+        match redo {
+            Redo::Mask(mask) => {
+                log(
+                    tx,
+                    format!(
+                        "dbsloc: note: brainshift: computing the correction again with the mask {}, as asked in the review",
+                        mask.as_str()
+                    ),
+                );
+                current.brainshift_mask = mask;
+                current.brainshift_override_fine_guard = opts.brainshift_override_fine_guard;
+            }
+            Redo::KeepFine => {
+                log(
+                    tx,
+                    "dbsloc: note: brainshift: computing the correction again and keeping the fine step's result, as asked in the review".to_owned(),
+                );
+                current.brainshift_mask = BrainshiftMask::CoarseFine;
+                current.brainshift_override_fine_guard = true;
+            }
+        }
     }
+    let applied = subject_applied_mask(sub).unwrap_or(current.brainshift_mask);
     Ok(StageOutcome::done(format!(
         "ok:brainshift:{}:{}",
-        current.brainshift_mask.as_str(),
+        applied.as_str(),
         reg.resolution.as_str()
     )))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Redo {
+    Mask(BrainshiftMask),
+    KeepFine,
+}
+
+struct Checked {
+    applied: AffineTransform,
+    limits: Option<CoarseLimits>,
+    guard: Option<FineGuard>,
+}
+
+fn check_result(
+    registered: &Registered,
+    prepared: &Prepared,
+    mask: BrainshiftMask,
+    allow_fine: bool,
+) -> PipelineResult<Checked> {
+    let stored_matrix =
+        |a: &AffineTransform| instore_and_matrix(a).map(|(_, _, m)| m).map_err(fail);
+    let total = stored_matrix(&registered.total)?;
+    let (Some(coarse), Some((_, coarse_mask))) = (registered.coarse, prepared.masks.first()) else {
+        return Ok(Checked {
+            applied: registered.total,
+            limits: None,
+            guard: None,
+        });
+    };
+    let coarse_m = stored_matrix(&coarse)?;
+    let limits = CoarseLimits::of(&coarse_m, &prepared.grid, coarse_mask);
+    if let Some(e) = limits.error() {
+        return Err(fail(e));
+    }
+    let guard = match (mask, prepared.masks.get(1)) {
+        (BrainshiftMask::CoarseFine, Some((_, fine_mask))) => Some(fine_guard(
+            &coarse_m,
+            &total,
+            &prepared.grid,
+            fine_mask,
+            allow_fine,
+        )),
+        _ => None,
+    };
+    let applied = match guard {
+        Some(g) if !g.keeps_fine() => coarse,
+        _ => registered.total,
+    };
+    Ok(Checked {
+        applied,
+        limits: Some(limits),
+        guard,
+    })
+}
+
+fn guard_warning(guard: &FineGuard) -> Option<String> {
+    if !guard.rejected() {
+        return None;
+    }
+    Some(if guard.overridden {
+        format!(
+            "dbsloc: warning: brainshift: the fine step fails its check ({}) but its result is kept, as the override asks",
+            guard.reason()
+        )
+    } else {
+        format!(
+            "dbsloc: warning: brainshift: the fine step was rejected ({}); the coarse-mask result is kept. Check it in the review; the review's button Use the fine result or the run option brainshift_override_fine_guard keeps the fine result instead",
+            guard.reason()
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1455,7 +1992,7 @@ fn compute_once(
     review: Option<&crate::checkreg::ReviewSetup>,
     cancel: Option<&AtomicBool>,
     tx: Option<&mpsc::Sender<RunEvent>>,
-) -> PipelineResult<Option<BrainshiftMask>> {
+) -> PipelineResult<Option<Redo>> {
     check_fine_masks(opts, &inputs.space)?;
     let ants = match reg.engine {
         None => Some(crate::stage_impl::require_binary(
@@ -1499,13 +2036,23 @@ fn compute_once(
     if cancelled(cancel) {
         return Err(PipelineError::Cancelled);
     }
-    let (instore, stored, matrix) = instore_and_matrix(&registered.total).map_err(fail)?;
+    let checked = check_result(
+        &registered,
+        &prepared,
+        opts.brainshift_mask,
+        opts.brainshift_override_fine_guard,
+    )?;
+    if let Some(line) = checked.guard.as_ref().and_then(guard_warning) {
+        log(tx, line);
+    }
+    let (instore, stored, matrix) = instore_and_matrix(&checked.applied).map_err(fail)?;
     let converted = matrix_mat_bytes(&matrix).map_err(fail)?;
     write_outputs(
         sub,
         opts,
         inputs,
         &prepared,
+        &checked,
         &stored,
         &instore,
         &converted,
@@ -1524,9 +2071,14 @@ fn compute_once(
             log_method: derivatives::brainshift_method_log(sub),
         };
         let gate = crate::checkreg::run_brainshift_checkreg(sub, opts, &paths, review, cancel, tx);
-        if let Err(crate::checkreg::GateError::Recompute(mask)) = gate {
+        let redo = match &gate {
+            Err(crate::checkreg::GateError::Recompute(mask)) => Some(Redo::Mask(*mask)),
+            Err(crate::checkreg::GateError::KeepFine) => Some(Redo::KeepFine),
+            _ => None,
+        };
+        if redo.is_some() {
             crate::checkreg::set_approval(&paths.log_method, "brainshift", None, false, false)?;
-            return Ok(Some(mask));
+            return Ok(redo);
         }
         let synced = sync_switch(
             &paths.log_method,
@@ -1557,6 +2109,29 @@ pub struct ReviewSummary {
     pub shift_max_mm: Option<f64>,
     pub mask_source: Option<MaskSource>,
     pub mask_dir: Option<PathBuf>,
+    pub fine_guard: Option<FineGuard>,
+    pub ct_check: Option<CtCheck>,
+}
+
+fn recorded_guard(v: &Value) -> Option<FineGuard> {
+    Some(FineGuard {
+        mean_displacement_mm: v.get("mean_displacement_mm")?.as_f64()?,
+        max_scale_change: v.get("max_scale_change")?.as_f64()?,
+        overridden: v
+            .get("overridden")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn recorded_ct_check(v: &Value) -> Option<CtCheck> {
+    Some(CtCheck {
+        zero_fraction: v.get("zero_fraction")?.as_f64()?,
+        overridden: v
+            .get("overridden")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
 }
 
 pub fn review_summary(method_log: &Path) -> Option<ReviewSummary> {
@@ -1578,6 +2153,8 @@ pub fn review_summary(method_log: &Path) -> Option<ReviewSummary> {
             .and_then(Value::as_str)
             .and_then(|p| Path::new(p).parent())
             .map(Path::to_path_buf),
+        fine_guard: rec.get("fine_guard").and_then(recorded_guard),
+        ct_check: rec.get("ct_check").and_then(recorded_ct_check),
     })
 }
 
@@ -1601,6 +2178,7 @@ fn write_outputs(
     opts: &RunOptions,
     inputs: &Inputs,
     prepared: &Prepared,
+    checked: &Checked,
     stored: &AffineTransform,
     instore: &[u8],
     converted: &[u8],
@@ -1633,8 +2211,39 @@ fn write_outputs(
             ),
         );
     }
+    let applied_mask = match checked.guard {
+        Some(g) if !g.keeps_fine() => BrainshiftMask::Coarse,
+        _ => opts.brainshift_mask,
+    };
+    let overrides: Vec<&str> = [
+        prepared
+            .ct_check
+            .is_some_and(|c| c.overridden)
+            .then_some("ct_check"),
+        checked
+            .guard
+            .is_some_and(|g| g.overridden)
+            .then_some("fine_guard"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let mut extra = Map::new();
     extra.insert("mask".into(), json!(opts.brainshift_mask.as_str()));
+    extra.insert("applied_mask".into(), json!(applied_mask.as_str()));
+    extra.insert(
+        "ct_check".into(),
+        prepared.ct_check.map_or(Value::Null, |c| c.json()),
+    );
+    extra.insert(
+        "coarse_limits".into(),
+        checked.limits.map_or(Value::Null, |l| l.json()),
+    );
+    extra.insert(
+        "fine_guard".into(),
+        checked.guard.map_or(Value::Null, |g| g.json()),
+    );
+    extra.insert("overrides".into(), json!(overrides));
     extra.insert(
         "mask_source".into(),
         json!(prepared.mask_source.map(MaskSource::as_str)),
@@ -1681,10 +2290,7 @@ fn write_outputs(
         json!({"mean": round3(mean), "max": round3(max)}),
     );
     extra.extend(reg_extra);
-    let mut mlog = method_log_base(
-        opts.brainshift_mask.leaddbs_method(),
-        reg.resolution.as_str(),
-    );
+    let mut mlog = method_log_base(applied_mask.leaddbs_method(), reg.resolution.as_str());
     mlog.extend(crate::stage_impl::reg_record(reg, Some(extra)));
     let log_out = derivatives::brainshift_method_log(sub);
     let corrected = corrected_images(sub, inputs);
@@ -1842,7 +2448,12 @@ fn moved_side(side: &Value, m: &Mat4) -> Value {
 
 /// The `scrf` block of `reco` (`M` applied to every native point, `specs/18` §7.2) when
 /// `correction` is set; without one the block is dropped. `meta.brainshift` records the state.
-pub fn set_scrf_block(reco: &mut Value, correction: Option<&Correction>, mask: Option<&str>) {
+pub fn set_scrf_block(
+    reco: &mut Value,
+    correction: Option<&Correction>,
+    mask: Option<&str>,
+    applied_mask: Option<&str>,
+) {
     let Some(obj) = reco.as_object_mut() else {
         return;
     };
@@ -1883,9 +2494,20 @@ pub fn set_scrf_block(reco: &mut Value, correction: Option<&Correction>, mask: O
                 "active": correction.is_some(),
                 "transform_sha256": correction.map(|c| c.sha256.clone()),
                 "mask": correction.and(mask),
+                "applied_mask": correction.and(applied_mask),
             }),
         );
     }
+}
+
+pub fn subject_applied_mask(sub: &Subject) -> Option<BrainshiftMask> {
+    let rec = std::fs::read_to_string(derivatives::brainshift_method_log(sub))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())?;
+    rec.get("applied_mask")
+        .and_then(Value::as_str)
+        .and_then(|m| BrainshiftMask::parse(m).ok())
+        .or_else(|| recorded_mask(&rec))
 }
 
 pub fn subject_mask(sub: &Subject) -> Option<String> {
@@ -1905,7 +2527,13 @@ pub fn sync_scrf_block(sub: &Subject, reco: &mut Value, log: &mut dyn FnMut(Stri
             let changed = reconstruction_state_change(sub, reco);
             let recorded = reco.pointer("/meta/brainshift").cloned();
             let mask = subject_mask(sub);
-            set_scrf_block(reco, c.as_ref(), mask.as_deref());
+            let applied = subject_applied_mask(sub);
+            set_scrf_block(
+                reco,
+                c.as_ref(),
+                mask.as_deref(),
+                applied.as_ref().map(|m| m.as_str()),
+            );
             if let Some(why) = changed {
                 if let Some(meta) = reco.get_mut("meta").and_then(Value::as_object_mut) {
                     match recorded {

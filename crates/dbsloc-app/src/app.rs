@@ -1364,6 +1364,7 @@ fn pipeline_run_options(
             req.brainshift_mask.value(),
         )
         .unwrap_or_default(),
+        brainshift_override_ct_check: req.brainshift_override_ct_check,
         ..dbsloc_pipeline::options::RunOptions::new(bids_dir, subject)
     }
 }
@@ -4901,10 +4902,15 @@ impl DbslocApp {
         if let Some(mask) = out.recompute {
             self.progress.on_review_answered(Stage::Brainshift);
             self.state.stage.brainshift_mask = mask;
-            self.log_panel.push(format!(
-                "↻ brainshift: computing the correction again with the mask: {}",
-                mask.label()
-            ));
+            self.log_panel.push(if out.keep_fine {
+                "↻ brainshift: computing the correction again and keeping the fine step's result"
+                    .to_owned()
+            } else {
+                format!(
+                    "↻ brainshift: computing the correction again with the mask: {}",
+                    mask.label()
+                )
+            });
         }
         if let Some((stage, approved)) = out.answered {
             self.progress.on_review_answered(stage);

@@ -30,6 +30,7 @@ pub enum GateError {
     QcPending { stage: String, manifest: String },
     Message(String),
     Recompute(crate::options::BrainshiftMask),
+    KeepFine,
 }
 
 impl std::fmt::Display for GateError {
@@ -44,6 +45,9 @@ impl std::fmt::Display for GateError {
                 "brainshift: the review asked to compute the correction again with the mask {}",
                 mask.as_str()
             ),
+            GateError::KeepFine => f.write_str(
+                "brainshift: the review asked to compute the correction again and keep the fine step's result",
+            ),
         }
     }
 }
@@ -55,7 +59,7 @@ impl From<GateError> for crate::error::PipelineError {
                 crate::error::PipelineError::QcPending { stage, manifest }
             }
             GateError::Message(m) => crate::error::PipelineError::Message(m),
-            other @ GateError::Recompute(_) => {
+            other @ (GateError::Recompute(_) | GateError::KeepFine) => {
                 crate::error::PipelineError::Message(other.to_string())
             }
         }
@@ -88,6 +92,7 @@ pub enum ReviewOutcome {
     Cancelled,
     Failed(String),
     Recompute(crate::options::BrainshiftMask),
+    KeepFine,
 }
 
 pub type ReviewHook = dyn Fn(&ReviewRequest, Option<&AtomicBool>) -> ReviewOutcome + Send + Sync;
@@ -509,7 +514,10 @@ pub fn viewer_and_gate_slides(
             ReviewOutcome::Recompute(mask) if stage == Stage::Brainshift => {
                 return Err(GateError::Recompute(mask));
             }
-            ReviewOutcome::Recompute(_) => {
+            ReviewOutcome::KeepFine if stage == Stage::Brainshift => {
+                return Err(GateError::KeepFine);
+            }
+            ReviewOutcome::Recompute(_) | ReviewOutcome::KeepFine => {
                 return Err(GateError::Message(format!(
                     "{err_prefix}: review failed: computing again is offered only for the brain-shift correction"
                 )));
@@ -1026,6 +1034,27 @@ mod tests {
             review: None,
             png: PngWriter::Viz,
         }
+    }
+
+    #[test]
+    fn a_keep_fine_answer_reaches_only_the_brainshift_gate() {
+        let (root, sub) = gate_subject("keep_fine");
+        let log = root.join("log.json");
+        std::fs::write(&log, r#"{"approval": 0}"#).unwrap();
+        let mut e = env(true, false, None);
+        e.review = Some(Arc::new(|_r: &ReviewRequest, _c: Option<&AtomicBool>| {
+            ReviewOutcome::KeepFine
+        }));
+        let got = viewer_and_gate_slides(&sub, "brainshift", &log, true, &e, &[], None, None);
+        assert_eq!(got, Err(GateError::KeepFine));
+        let other = viewer_and_gate_slides(&sub, "norm", &log, true, &e, &[], None, None);
+        assert!(
+            matches!(&other, Err(GateError::Message(m)) if m.contains("computing again is offered only")),
+            "{other:?}"
+        );
+        assert!(crate::error::PipelineError::from(GateError::KeepFine)
+            .to_string()
+            .contains("keep the fine step's result"));
     }
 
     #[test]

@@ -131,6 +131,29 @@ The mask choice (`coarse`, the default, `coarse_fine` or `none`) is the run opti
 first step with `brainshift: E_SCRF_fine: …`, which names the fix: set the Lead-DBS folder (or,
 when one is set, says that it has no masks), or use `coarse`.
 
+The step checks its input and its result:
+
+- **CT signal.** With a post-op CT, the step stops before registering when more than 5 % of the CT
+  voxels inside the coarse mask are empty after the CT's intensities are mapped to the brain range
+  (`brainshift: E_SCRF_moving: …`): such a CT holds no usable signal near the deep brain
+  structures, and the correction would fail. Check the CT and its coregistration. To compute the
+  correction anyway, tick *Run even if the CT signal check fails* on the card, or set the run option
+  `brainshift_override_ct_check`; the record and the methods text note it.
+- **Result limits.** A coarse result that moves the coarse region by more than 10 mm or scales it
+  by more than 10 % has failed, and the step stops with `brainshift: E_SCRF_limits: …`. There is no
+  override.
+- **Fine step.** With *Coarse, then fine*, the fine step is not used when it moves the fine region
+  by more than 2.5 mm on average, or changes a scale by more than 12 %, compared with the coarse
+  result: the coarse result is applied, a warning names both values, and the record
+  (`fine_guard`, `applied_mask`) and the methods text say so. The review then offers *Use the fine
+  result*, which computes the correction again and keeps the fine step's result; the run option
+  `brainshift_override_fine_guard` does the same without the review. On a post-op CT the fine step is
+  unstable (ANTs itself gives results up to about 2 mm apart from one run to the next), so the card
+  warns when it is chosen for a CT; the coarse mask is recommended.
+
+With ANTs, *Coarse, then fine* runs as two `antsRegistration` calls, the coarse one and then the
+fine step starting from its result, so that the fine step can be checked.
+
 The results go to `brainshift/` with Lead-DBS's file names, so Lead-DBS reads them and this
 program reads Lead-DBS's. The step then pauses for the [registration review](review.md) with two
 images: the post-op image over the anchor before and after the correction. The correction is used

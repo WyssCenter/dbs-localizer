@@ -39,7 +39,8 @@ pub use dbsloc_ui::{
     BrainshiftMaskChoice, ImageKind, ImageRow, LeadReview, MetalContrast, NormResolution,
     PipelineReadiness, RecoSideSummary, ReconMethod, RegistrationEngine, RegistrationReview,
     ReviewMode, RunRequest, StageMeta, StageSettings, StageState, SubjectResult,
-    UpstreamReviewWarning, BRAINSHIFT_FINE_HINT, BRAINSHIFT_FINE_UNAVAILABLE,
+    UpstreamReviewWarning, BRAINSHIFT_CT_FINE_WARNING, BRAINSHIFT_CT_OVERRIDE_HOVER,
+    BRAINSHIFT_CT_OVERRIDE_LABEL, BRAINSHIFT_FINE_HINT, BRAINSHIFT_FINE_UNAVAILABLE,
     BRAINSHIFT_LEADDBS_MASKS_TEXT, BRAINSHIFT_MASKS_SOURCE_HOVER, BRAINSHIFT_MASK_HOVER,
     BRAINSHIFT_MASK_LABEL, BRAINSHIFT_OWN_MASKS_TEXT, EL_MODEL_FROM_SUBJECT_HOVER,
     EL_MODEL_FROM_SUBJECT_LABEL, REVIEW_MODE_HOVER, REVIEW_MODE_LABEL, REVIEW_REGISTRATIONS_HOVER,
@@ -2028,7 +2029,7 @@ pub(crate) fn stage_options(
             );
             atlases_dir_row(ui, state);
         }
-        Stage::Brainshift => brainshift_options(ui, state),
+        Stage::Brainshift => brainshift_options(ui, state, readiness),
         Stage::Bids | Stage::Precoreg | Stage::Refine => {}
     }
     browse
@@ -2145,7 +2146,27 @@ pub(crate) fn brainshift_mask_blocker(
     brainshift_mask_problem(state)
 }
 
-fn brainshift_options(ui: &mut egui::Ui, state: &mut DbslocAppState) {
+pub(crate) fn brainshift_postop_is_ct(
+    choice: dbsloc_ui::PostopModality,
+    readiness: &PipelineReadiness,
+) -> bool {
+    match (readiness.has_raw_postop_ct, readiness.has_raw_postop_mr) {
+        (true, false) => true,
+        (false, true) => false,
+        (true, true) => match choice {
+            dbsloc_ui::PostopModality::Ct => true,
+            dbsloc_ui::PostopModality::Mri => false,
+            dbsloc_ui::PostopModality::Auto => readiness.auto_postop_is_ct,
+        },
+        (false, false) => readiness.auto_postop_is_ct,
+    }
+}
+
+fn brainshift_options(
+    ui: &mut egui::Ui,
+    state: &mut DbslocAppState,
+    readiness: &PipelineReadiness,
+) {
     let status = brainshift_mask_status(state);
     ui.horizontal(|ui| {
         ui.add(egui::Label::new(format!("{BRAINSHIFT_MASK_LABEL}:")).selectable(false))
@@ -2195,6 +2216,19 @@ fn brainshift_options(ui: &mut egui::Ui, state: &mut DbslocAppState) {
     }
     if let Some(problem) = brainshift_mask_problem(state) {
         ui.add(egui::Label::new(egui::RichText::new(problem).color(pal.warn)).wrap());
+    }
+    if brainshift_postop_is_ct(state.stage.postop_modality, readiness) {
+        if state.stage.brainshift_mask == BrainshiftMaskChoice::CoarseFine {
+            ui.add(
+                egui::Label::new(egui::RichText::new(BRAINSHIFT_CT_FINE_WARNING).color(pal.warn))
+                    .wrap(),
+            );
+        }
+        ui.checkbox(
+            &mut state.stage.brainshift_override_ct_check,
+            BRAINSHIFT_CT_OVERRIDE_LABEL,
+        )
+        .on_hover_text(BRAINSHIFT_CT_OVERRIDE_HOVER);
     }
     atlases_dir_row(ui, state);
 }
@@ -6574,5 +6608,53 @@ mod tests {
             state.scene.manifest_path,
             default_manifest_path(&scene_state("sub-01", "", false), "sub-01")
         );
+    }
+}
+
+#[cfg(test)]
+mod brainshift_card_tests {
+    use super::*;
+
+    #[test]
+    fn the_card_treats_the_post_op_image_as_ct_by_choice_and_availability() {
+        let only_ct = PipelineReadiness {
+            has_raw_postop_ct: true,
+            ..PipelineReadiness::default()
+        };
+        let only_mr = PipelineReadiness {
+            has_raw_postop_mr: true,
+            auto_postop_is_ct: true,
+            ..PipelineReadiness::default()
+        };
+        let both = PipelineReadiness {
+            has_raw_postop_ct: true,
+            has_raw_postop_mr: true,
+            auto_postop_is_ct: true,
+            ..PipelineReadiness::default()
+        };
+        use dbsloc_ui::PostopModality as P;
+        assert!(brainshift_postop_is_ct(P::Mri, &only_ct));
+        assert!(!brainshift_postop_is_ct(P::Ct, &only_mr));
+        assert!(brainshift_postop_is_ct(P::Auto, &both));
+        assert!(brainshift_postop_is_ct(P::Ct, &both));
+        assert!(!brainshift_postop_is_ct(P::Mri, &both));
+        assert!(!brainshift_postop_is_ct(
+            P::Auto,
+            &PipelineReadiness::default()
+        ));
+    }
+
+    #[test]
+    fn the_ct_override_is_not_saved_with_the_settings() {
+        let s = dbsloc_ui::StageSettings {
+            brainshift_override_ct_check: true,
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(!text.contains("brainshift_override_ct_check"), "{text}");
+        let back: dbsloc_ui::StageSettings = serde_json::from_str(&text).unwrap();
+        assert!(!back.brainshift_override_ct_check);
+        let req = s.run_request(&[Stage::Brainshift], None).unwrap();
+        assert!(req.brainshift_override_ct_check);
     }
 }

@@ -455,6 +455,9 @@ pub const BRAINSHIFT_OWN_MASKS_TEXT: &str = "Program's own masks, built from the
 pub const BRAINSHIFT_MASKS_SOURCE_HOVER: &str = "The program's own masks join the AHEAD atlas masks of the globus pallidus, subthalamic nucleus, red nucleus and substantia nigra and the MASSP 2.0 atlas maps of the thalamus, caudate, putamen and nucleus accumbens with part of the template brain mask, shaped to cover the same region as Lead-DBS's masks. When the Lead-DBS atlases directory holds Lead-DBS's subcortical masks, those are used instead.";
 pub const BRAINSHIFT_FINE_HINT: &str = "For Lead-DBS's own masks and the fine step, set your Lead-DBS folder as the Lead-DBS atlases directory below.";
 pub const BRAINSHIFT_FINE_UNAVAILABLE: &str = "The fine step needs Lead-DBS's subcortical masks; the program's own masks offer the coarse step only.";
+pub const BRAINSHIFT_CT_FINE_WARNING: &str = "On a post-op CT the fine step is unstable: ANTs itself gives results up to about 2 mm apart from one run to the next, as large as the correction. The coarse mask is recommended.";
+pub const BRAINSHIFT_CT_OVERRIDE_LABEL: &str = "Run even if the CT signal check fails";
+pub const BRAINSHIFT_CT_OVERRIDE_HOVER: &str = "The step stops when more than 5 % of the CT voxels inside the coarse mask are empty after the tone map, which means the CT holds no usable signal in the deep brain region. Tick to compute the correction anyway; the method log and the methods text record the override. Not saved: it applies until the application closes.";
 
 pub const BRAINSHIFT_LEADDBS_MASKS_TEXT: &str = "Lead-DBS's masks";
 
@@ -503,6 +506,8 @@ pub struct StageSettings {
     pub run_norm: bool,
     pub run_brainshift: bool,
     pub brainshift_mask: BrainshiftMaskChoice,
+    #[serde(skip)]
+    pub brainshift_override_ct_check: bool,
     pub run_reconstruct: bool,
     pub run_orientation: bool,
     pub run_vat: bool,
@@ -579,6 +584,7 @@ impl Default for StageSettings {
             run_norm: true,
             run_brainshift: false,
             brainshift_mask: BrainshiftMaskChoice::Coarse,
+            brainshift_override_ct_check: false,
             run_reconstruct: true,
             run_orientation: true,
             run_vat: true,
@@ -927,6 +933,7 @@ impl StageSettings {
             postop_modality: self.postop_modality,
             leaddbs_atlases_dir: self.leaddbs_atlases_dir.clone(),
             brainshift_mask: self.brainshift_mask,
+            brainshift_override_ct_check: self.brainshift_override_ct_check,
             vat_labels: Vec::new(),
         })
     }
@@ -959,6 +966,7 @@ pub struct RunRequest {
     pub postop_modality: PostopModality,
     pub leaddbs_atlases_dir: Option<PathBuf>,
     pub brainshift_mask: BrainshiftMaskChoice,
+    pub brainshift_override_ct_check: bool,
     /// Stimulation labels the volume of activated tissue step computes; empty = every label.
     pub vat_labels: Vec<String>,
 }

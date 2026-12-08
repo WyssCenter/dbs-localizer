@@ -18,8 +18,9 @@ MRI, or the patient's MRI over the template. Check that edges, ventricles and th
   bone.
 
 The brain-shift review adds the computed shift, the mask and *Compute again with this mask*
-([Brain-shift correction](steps.md#brain-shift-correction)); there, rejecting means that the
-correction is not applied.
+([Brain-shift correction](steps.md#brain-shift-correction)); when the fine step was not used
+because it failed its check, it says so and offers *Use the fine result*. There, rejecting means
+that the correction is not applied.
 
 You can review a finished registration later with *Review registration* on its card. The cards
 show *Reviewed ✔*, *Rejected* or *Not reviewed*. Later steps warn when they use a registration

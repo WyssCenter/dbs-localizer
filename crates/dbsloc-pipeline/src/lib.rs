@@ -168,6 +168,8 @@ impl RunPlan {
             "linear_check_mask": opts.linear_check_mask,
             "brainshift": opts.brainshift,
             "brainshift_mask": opts.brainshift_mask.as_str(),
+            "brainshift_override_ct_check": opts.brainshift_override_ct_check,
+            "brainshift_override_fine_guard": opts.brainshift_override_fine_guard,
             "refine_normalization": opts.refine_normalization,
             "scrf_mask": self.scrf_mask.as_ref().and_then(|r| r.as_ref().ok()).map(|p| p.to_string_lossy().into_owned()),
             "scrf_mask_error": self.scrf_mask.as_ref().and_then(|r| r.as_ref().err()),
@@ -238,19 +240,43 @@ fn lock_inputs(sub: &Subject, opts: &RunOptions) -> BTreeMap<String, Vec<PathBuf
     d
 }
 
-fn brainshift_would_skip(plan: &RunPlan, opts: &RunOptions) -> bool {
+fn approved_mismatch(sub: &bids::Subject, opts: &RunOptions, stage: Stage) -> Option<String> {
+    match stage {
+        Stage::Preprocess => stage_impl::preprocess_approved_outputs_match(sub, opts).err(),
+        Stage::Normalize => stage_impl::approved_outputs_match(sub, opts).err(),
+        Stage::Coregister => stage_impl::coreg_approved_outputs_match(sub, opts).err(),
+        Stage::Precoreg => precoreg::precoreg_approved_outputs_match(sub, opts).err(),
+        Stage::Orientation => orientation_stage::approved_outputs_match(sub, opts).err(),
+        Stage::Brainshift => brainshift::approved_outputs_match(sub, opts).err(),
+        Stage::Reconstruct => brainshift::reconstruction_matches_switch(sub).err(),
+        _ => None,
+    }
+}
+
+fn stage_would_skip(plan: &RunPlan, opts: &RunOptions, stage: Stage, memo: &mut HashMemo) -> bool {
     if opts.overwrite_approved {
         return false;
     }
-    let name = Stage::Brainshift.cli_name();
+    let name = stage.cli_name();
     let deps = plan
         .lock_input_paths
         .as_ref()
         .and_then(|m| m.get(name))
         .map(Vec::as_slice);
     let lock = stage_approval_path(&plan.subject.locks_dir(), name);
-    lock_allows_skip_with(&lock, deps, &mut HashMemo::default()).unwrap_or(false)
-        && brainshift::approved_outputs_match(&plan.subject, opts).is_ok()
+    lock_allows_skip_with(&lock, deps, memo).unwrap_or(false)
+        && approved_mismatch(&plan.subject, opts, stage).is_none()
+}
+
+fn brainshift_would_skip(plan: &RunPlan, opts: &RunOptions) -> bool {
+    let mut memo = HashMemo::default();
+    stage_would_skip(plan, opts, Stage::Brainshift, &mut memo)
+        && opts
+            .stages
+            .iter()
+            .take_while(|s| **s != Stage::Brainshift)
+            .filter(|s| s.invalidated_dependents().contains(&Stage::Brainshift))
+            .all(|s| stage_would_skip(plan, opts, *s, &mut memo))
 }
 
 fn approved_outcome() -> StageOutcome {
@@ -526,7 +552,10 @@ fn run_pipeline_with_runner<F: FnMut(&RunEvent)>(
         return failed;
     }
     let plan = plan_run(opts);
-    if let Some(msg) = brainshift::run_level_error(opts) {
+    let level_error = (plan.is_ok() || opts.plan_only)
+        .then(|| brainshift::run_level_error(opts))
+        .flatten();
+    if let Some(msg) = level_error {
         let kept = plan.as_ref().is_ok_and(|p| brainshift_would_skip(p, opts));
         if opts.plan_only || kept {
             sink(&RunEvent::LogLine {
@@ -606,31 +635,7 @@ fn run_pipeline_with_runner<F: FnMut(&RunEvent)>(
                     }
                 };
                 if skip {
-                    let mismatch = match stage {
-                        Stage::Preprocess => {
-                            stage_impl::preprocess_approved_outputs_match(&p.subject, opts).err()
-                        }
-                        Stage::Normalize => {
-                            stage_impl::approved_outputs_match(&p.subject, opts).err()
-                        }
-                        Stage::Coregister => {
-                            stage_impl::coreg_approved_outputs_match(&p.subject, opts).err()
-                        }
-                        Stage::Precoreg => {
-                            precoreg::precoreg_approved_outputs_match(&p.subject, opts).err()
-                        }
-                        Stage::Orientation => {
-                            orientation_stage::approved_outputs_match(&p.subject, opts).err()
-                        }
-                        Stage::Brainshift => {
-                            brainshift::approved_outputs_match(&p.subject, opts).err()
-                        }
-                        Stage::Reconstruct => {
-                            brainshift::reconstruction_matches_switch(&p.subject).err()
-                        }
-                        _ => None,
-                    };
-                    if let Some(why) = mismatch {
+                    if let Some(why) = approved_mismatch(&p.subject, opts, stage) {
                         sink(&RunEvent::LogLine {
                             line: format!(
                                 "dbsloc: note: {}: {why}; the stage runs",
@@ -683,7 +688,11 @@ fn run_pipeline_with_runner<F: FnMut(&RunEvent)>(
             Ok(StageOutcome::Completed(result)) => {
                 ok += 1;
                 let recomputed = (stage == Stage::Brainshift)
-                    .then(|| brainshift::options_for_result(opts, &result))
+                    .then(|| {
+                        plan.as_ref()
+                            .ok()
+                            .and_then(|p| brainshift::options_for_result(&p.subject, opts, &result))
+                    })
                     .flatten();
                 sink(&RunEvent::StageCompleted {
                     stage: stage.label().to_owned(),
@@ -1182,11 +1191,12 @@ mod driver_tests {
 
     #[test]
     fn a_fine_brainshift_run_with_the_program_masks_fails_before_any_stage() {
+        let root = scratch("fine_early");
         let opts = RunOptions {
             brainshift: true,
             brainshift_mask: options::BrainshiftMask::CoarseFine,
             stages: vec![Stage::Preprocess, Stage::Normalize, Stage::Brainshift],
-            ..RunOptions::new("/no/such/dataset", "1")
+            ..RunOptions::new(&root, "1")
         };
         static RAN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let counting = |_: &RunOptions,
@@ -1234,6 +1244,75 @@ mod driver_tests {
         ] {
             assert_eq!(brainshift::run_level_error(&other), None);
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_plan_error_comes_before_the_fine_mask_error() {
+        let opts = RunOptions {
+            brainshift: true,
+            brainshift_mask: options::BrainshiftMask::CoarseFine,
+            stages: vec![Stage::Preprocess, Stage::Brainshift],
+            stop_on_error: false,
+            ..RunOptions::new("/no/such/dataset", "1")
+        };
+        let mut events = Vec::new();
+        run_pipeline_with_runner(&opts, |e| events.push(e.clone()), None, None, &completing);
+        let seen = outcomes(&events);
+        assert!(!seen.is_empty(), "{events:?}");
+        assert!(
+            seen.iter()
+                .all(|(_, r)| r.starts_with("error: ") && !r.contains("E_SCRF_fine")),
+            "{seen:?}"
+        );
+        assert_eq!(seen[0].0, Stage::Preprocess.label());
+    }
+
+    #[test]
+    fn an_earlier_stage_that_reruns_ends_the_kept_fine_result_before_any_stage() {
+        let root = scratch("fine_rerun");
+        let opts = RunOptions {
+            brainshift: true,
+            brainshift_mask: options::BrainshiftMask::CoarseFine,
+            stages: vec![Stage::Coregister, Stage::Brainshift],
+            headless: true,
+            no_scene3d: true,
+            checkreg: false,
+            ..RunOptions::new(&root, "1")
+        };
+        let sub = opts.resolve_subject().unwrap();
+        let log = derivatives::brainshift_method_log(&sub);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, r#"{"approval": 1, "mask": "coarse_fine"}"#).unwrap();
+        let lock = stage_approval_path(&sub.locks_dir(), Stage::Brainshift.cli_name());
+        locks::write_approval(&lock, true, None, &[], None).unwrap();
+        static RAN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let counting = |_: &RunOptions,
+                        _: Stage,
+                        _: Option<&mpsc::Sender<RunEvent>>,
+                        _: Option<&AtomicBool>|
+         -> error::PipelineResult<StageOutcome> {
+            RAN.fetch_add(1, Ordering::SeqCst);
+            Ok(StageOutcome::Completed("ok:fake".into()))
+        };
+        let mut events = Vec::new();
+        let failed =
+            run_pipeline_with_runner(&opts, |e| events.push(e.clone()), None, None, &counting);
+        assert_eq!(failed, 1, "{events:?}");
+        assert_eq!(RAN.load(Ordering::SeqCst), 0);
+        assert!(outcomes(&events)
+            .iter()
+            .any(|(s, r)| s == Stage::Brainshift.label()
+                && r.starts_with("error: brainshift: E_SCRF_fine: ")));
+        let coreg = stage_approval_path(&sub.locks_dir(), Stage::Coregister.cli_name());
+        locks::write_approval(&coreg, true, None, &[], None).unwrap();
+        let mut events = Vec::new();
+        let failed =
+            run_pipeline_with_runner(&opts, |e| events.push(e.clone()), None, None, &counting);
+        assert!(events.iter().any(|e| matches!(e, RunEvent::LogLine { line }
+            if line.starts_with("dbsloc: note: brainshift: E_SCRF_fine: ") && line.contains("is kept"))), "{events:?}");
+        assert_eq!(failed, 0, "{events:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

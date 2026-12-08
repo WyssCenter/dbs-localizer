@@ -263,6 +263,10 @@ pub struct RunOptions {
     #[serde(default)]
     pub brainshift_mask: BrainshiftMask,
     #[serde(default)]
+    pub brainshift_override_ct_check: bool,
+    #[serde(default)]
+    pub brainshift_override_fine_guard: bool,
+    #[serde(default)]
     pub refine_normalization: bool,
     /// Electrode catalogue name or `matfname` (CLI `--el-model`). No default: reconstruct
     /// geometry and its tolerances derive from it, so an unset model fails the stage.
@@ -352,6 +356,8 @@ impl RunOptions {
             recon_bright_metal: false,
             brainshift: false,
             brainshift_mask: BrainshiftMask::Coarse,
+            brainshift_override_ct_check: false,
+            brainshift_override_fine_guard: false,
             refine_normalization: false,
             el_model: None,
             el_model_error: None,
