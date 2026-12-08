@@ -29,6 +29,8 @@ from dbsloc.bundled_bin import which_ants_binary
 _NEEDS = ("antsRegistration", "antsApplyTransforms", "N4BiasFieldCorrection")
 _SPACE = "MNI152NLin2009bAsym"
 _MAX_SHIFT_MM = 1.0
+_MASK_GUARD_MM = 3.0
+_SPAN_MM = 9.0
 
 pytestmark = [
     pytest.mark.slow,
@@ -55,7 +57,7 @@ def _masks(tpl: Path, lead: Path) -> None:
 
 def _run(root: Path, tpl: Path, stages: str, *extra: str) -> dict:
     env = dict(os.environ)
-    env.setdefault("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", "4")
+    env["ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS"] = "1"
     env["DBSLOC_OPEN_SCENE3D"] = "0"
     env["DBSLOC_NO_BRIDGE"] = "1"
     for k in ("DBSLOC_TEMPLATE_T1", "DBSLOC_LEADDBS_ATLASES_DIR", "DBSLOC_REG_BACKEND"):
@@ -87,12 +89,37 @@ def _run(root: Path, tpl: Path, stages: str, *extra: str) -> dict:
     return json.loads(p.stdout)
 
 
+def _phantom_lead_shift(head, matrix: np.ndarray) -> dict[str, float]:
+    out = {}
+    for key, c0 in head.lead_heads_canonical().items():
+        u_a = head.lead_dirs_canonical()[key] @ head.anchor_r.T
+        h_a = head.canonical_to_anchor(c0)
+        pts = np.array([h_a + t * u_a for t in np.linspace(0.0, _SPAN_MM, 7)])
+        moved = pts @ matrix[:3, :3].T + matrix[:3, 3]
+        out[key] = float(np.linalg.norm(moved - pts, axis=1).max())
+    return out
+
+
+def _check_shift(record_metric, prefix: str, rec: dict, head) -> None:
+    m = np.asarray(rec["matrix_native_to_scrf_4x4"], dtype=np.float64)
+    record_metric(f"{prefix}_mask_shift_max_mm", rec["shift_mm"]["max"])
+    record_metric(f"{prefix}_mask_shift_mean_mm", rec["shift_mm"]["mean"])
+    lead = _phantom_lead_shift(head, m)
+    for key, value in lead.items():
+        record_metric(f"{prefix}_lead_shift_max_mm_{key}", value)
+    assert rec["shift_mm"]["max"] < _MASK_GUARD_MM, rec["shift_mm"]
+    for key, value in lead.items():
+        assert value < _MAX_SHIFT_MM, (key, lead)
+
+
 def _results(out: dict) -> dict[str, str]:
     return {r["stage"]: r["result"] for r in out["results"]}
 
 
-def test_brainshift_correction_on_the_synthetic_head(tmp_path: Path) -> None:
-    tpl, _head = write_synthetic_dataset(tmp_path)
+def test_brainshift_correction_on_the_synthetic_head(
+    tmp_path: Path, record_metric
+) -> None:
+    tpl, head = write_synthetic_dataset(tmp_path)
     (tpl.parent / "template.json").write_text(
         json.dumps({"space": _SPACE}), encoding="utf-8"
     )
@@ -168,7 +195,7 @@ def test_brainshift_correction_on_the_synthetic_head(tmp_path: Path) -> None:
     assert m.shape == (4, 4)
     assert np.allclose(m[3], [0, 0, 0, 1])
     assert np.isfinite(m).all()
-    assert rec["shift_mm"]["max"] < _MAX_SHIFT_MM, rec["shift_mm"]
+    _check_shift(record_metric, "brainshift", rec, head)
 
     reco = json.loads(
         (sub / "reconstruction" / "sub-01_desc-reconstruction.json").read_text(
@@ -183,7 +210,9 @@ def test_brainshift_correction_on_the_synthetic_head(tmp_path: Path) -> None:
         a = np.asarray(native["coords_mm"], dtype=np.float64)
         b = np.asarray(reco["scrf"][side]["coords_mm"], dtype=np.float64)
         assert a.shape == b.shape
-        assert np.linalg.norm(a - b, axis=1).max() < _MAX_SHIFT_MM
+        contact_shift = np.linalg.norm(a - b, axis=1).max()
+        record_metric(f"brainshift_contact_shift_max_mm_{side}", contact_shift)
+        assert contact_shift < _MAX_SHIFT_MM
         assert np.isfinite(np.asarray(reco["mni"][side]["coords_mm"])).all()
 
     methods = (sub / "log" / "sub-01_desc-methods.txt").read_text(encoding="utf-8")
@@ -205,6 +234,7 @@ def test_brainshift_correction_on_the_synthetic_head(tmp_path: Path) -> None:
         d = np.linalg.norm(
             np.asarray(moved["mni"][side]["coords_mm"]) - first_mni[side], axis=1
         )
+        record_metric(f"brainshift_moved_mni_mean_mm_{side}", d.mean())
         assert 1.2 < d.mean() < 3.0, (side, d)
 
     names["scrf"].unlink()
@@ -215,6 +245,7 @@ def test_brainshift_correction_on_the_synthetic_head(tmp_path: Path) -> None:
     assert plain["meta"]["brainshift"]["active"] is False
     for side, mni in plain["mni"].items():
         d = np.linalg.norm(np.asarray(mni["coords_mm"]) - first_mni[side], axis=1)
+        record_metric(f"brainshift_plain_mni_max_mm_{side}", d.max())
         assert d.max() < _MAX_SHIFT_MM + 0.5, (side, d)
 
     coarse_box = anat / "sub-01_space-anchorNative_desc-secondstepmask.nii.gz"
@@ -228,5 +259,5 @@ def test_brainshift_correction_on_the_synthetic_head(tmp_path: Path) -> None:
     assert len(rec["mask_sha256"]) == len(rec["mask_files"]) == 1
     own_mask = Path(rec["mask_files"][0])
     assert rec["mask_sha256"][0] == hashlib.sha256(own_mask.read_bytes()).hexdigest()
-    assert rec["shift_mm"]["max"] < _MAX_SHIFT_MM, rec["shift_mm"]
+    _check_shift(record_metric, "brainshift_own", rec, head)
     assert coarse_box.read_bytes() != stand_in

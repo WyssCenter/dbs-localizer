@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import os
 from pathlib import Path
 
@@ -45,6 +47,25 @@ def lead_tutor_root() -> Path:
             "that contains dataset_description.json (e.g. .../LeadTutor/LeadTutor)."
         )
     return root
+
+
+@pytest.fixture
+def record_metric(request: pytest.FixtureRequest, record_property):
+    def record(name: str, value: float) -> None:
+        value = float(value)
+        record_property(name, value)
+        stored = value if math.isfinite(value) else None
+        path = os.environ.get("DBSLOC_E2E_METRICS", "").strip()
+        if path:
+            line = json.dumps(
+                {"test": request.node.nodeid, "name": name, "value": stored},
+                allow_nan=False,
+            )
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+
+    return record
 
 
 def pytest_configure(config: pytest.Config) -> None:
