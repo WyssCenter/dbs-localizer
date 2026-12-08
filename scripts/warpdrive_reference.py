@@ -808,92 +808,88 @@ def plain(value):
 
 
 QUICKSYN_EXPECTED = {
-    "initialization_feature": [1.0],
-    "transform": "SyN",
-    "transform_settings": [0.1, 3.0, 0.0],
-    "metric": "MI",
-    "metric_settings": [32.0],
-    "convergence": [100.0, 100.0, 70.0, 50.0, 0.0],
-    "shrink": [10.0, 6.0, 4.0, 2.0, 1.0],
-    "smoothing": [5.0, 3.0, 2.0, 1.0, 0.0],
+    "stages[-1].transformParameters.transform": "SyN",
+    "stages[-1].transformParameters.settings": [0.1, 3.0, 0.0],
+    "stages[-1].metrics[0].type": "MI",
+    "stages[-1].metrics[0].settings": [1.0, 32.0],
+    "stages[-1].levels.steps[].convergence": [100.0, 100.0, 70.0, 50.0, 0.0],
+    "stages[-1].levels.steps[].smoothingSigmas": [5.0, 3.0, 2.0, 1.0, 0.0],
+    "stages[-1].levels.steps[].shrinkFactors": [10.0, 6.0, 4.0, 2.0, 1.0],
+    "stages[-1].levels.convergenceThreshold": [6.0],
+    "stages[-1].levels.convergenceWindowSize": [10.0],
+    "stages[-1].levels.smoothingSigmasUnit": "vox",
+    "generalSettings.histogramMatching": [0.0],
+    "generalSettings.winsorizeImageIntensities": [0.005, 0.995],
+    "generalSettings.computationPrecision": "float",
+    "initialTransformSettings.initializationFeature": [1.0],
 }
 
+MISSING = object()
 
-def numbers(value) -> list[float]:
+
+def preset_value(value, path: str):
+    parts = path.split(".")
+    for i, part in enumerate(parts):
+        name, _, index = part.partition("[")
+        if name:
+            if not isinstance(value, dict) or name not in value:
+                return MISSING
+            value = value[name]
+        if not index:
+            continue
+        if not isinstance(value, list):
+            return MISSING
+        if index == "]":
+            rest = ".".join(parts[i + 1 :])
+            items = [preset_value(v, rest) for v in value]
+            return [None if v is MISSING else v for v in items]
+        try:
+            at = int(index[:-1])
+        except ValueError:
+            return MISSING
+        if not -len(value) <= at < len(value):
+            return MISSING
+        value = value[at]
+    return value
+
+
+def as_numbers(value) -> list[float] | None:
     if isinstance(value, bool):
-        return []
+        return None
     if isinstance(value, (int, float)):
         return [float(value)]
     if isinstance(value, str):
+        try:
+            return [float(p) for p in re.split(r"[,x\s]+", value.strip("[] ")) if p]
+        except ValueError:
+            return None
+    if isinstance(value, list):
         out = []
-        for part in re.split(r"[x,\[\]\s]+", value):
-            try:
-                out.append(float(part))
-            except ValueError:
-                pass
-        return out
-    return []
-
-
-def collect(value, buckets: dict, texts: dict, key: str = ""):
-    if isinstance(value, dict):
-        for k, v in value.items():
-            collect(v, buckets, texts, str(k).lower())
-    elif isinstance(value, list):
         for v in value:
-            collect(v, buckets, texts, key)
-    else:
-        buckets.setdefault(key, []).extend(numbers(value))
-        if isinstance(value, str):
-            texts.setdefault(key, []).append(value)
+            n = as_numbers(v)
+            if n is None:
+                return None
+            out.extend(n)
+        return out
+    return None
 
 
-def quicksyn_checks(preset, syn) -> dict:
-    whole, syn_n, syn_t = {}, {}, {}
-    collect(preset, whole, {})
-    collect(syn, syn_n, syn_t)
-
-    def found(buckets, test):
-        return [x for k, v in buckets.items() if test(k) for x in v] or None
-
-    def text(test):
-        return " ".join(t for k, v in syn_t.items() if test(k) for t in v)
-
-    def is_conv(k):
-        return "converg" in k and "threshold" not in k and "window" not in k
-
-    got = {
-        "initialization_feature": found(whole, lambda k: "initializationfeature" in k),
-        "transform": "SyN" if "SyN" in text(lambda k: "transform" in k) else None,
-        "transform_settings": found(
-            syn_n, lambda k: "transform" in k or k == "settings"
-        ),
-        "metric": "MI"
-        if "MI" in text(lambda k: "metric" in k or k == "type")
-        else None,
-        "metric_settings": found(syn_n, lambda k: k == "settings"),
-        "convergence": found(syn_n, is_conv),
-        "shrink": found(syn_n, lambda k: "shrink" in k),
-        "smoothing": found(syn_n, lambda k: "smooth" in k and "unit" not in k),
-    }
+def quicksyn_checks(preset) -> dict:
     checks = {}
-    for name, want in QUICKSYN_EXPECTED.items():
-        have = got[name]
+    for path, want in QUICKSYN_EXPECTED.items():
+        have = preset_value(preset, path)
+        if have is MISSING:
+            checks[path] = {"expected": want, "found": None, "ok": False}
+            continue
         if isinstance(want, list):
-            ok = have is not None and contains_run(have, want)
+            got = as_numbers(have)
+            ok = got is not None and len(got) == len(want)
+            ok = ok and all(math.isclose(a, b, abs_tol=1e-9) for a, b in zip(got, want))
         else:
             ok = have == want
-        checks[name] = {"expected": want, "found": have, "ok": ok}
-    checks["all_ok"] = all(c["ok"] for c in checks.values() if isinstance(c, dict))
+        checks[path] = {"expected": want, "found": have, "ok": ok}
+    checks["all_ok"] = all(c["ok"] for c in checks.values())
     return checks
-
-
-def contains_run(have: list[float], want: list[float]) -> bool:
-    n = len(want)
-    return any(
-        all(abs(have[i + j] - want[j]) < 1e-9 for j in range(n))
-        for i in range(len(have) - n + 1)
-    )
 
 
 def case_quicksyn(out: Path):
@@ -914,7 +910,7 @@ def case_quicksyn(out: Path):
         "preset": plain(preset),
         "syn_stage": syn,
         "expected": QUICKSYN_EXPECTED,
-        "checks": quicksyn_checks(plain(preset), syn),
+        "checks": quicksyn_checks(plain(preset)),
         "slicerants_revision": str(meta.get("revision", "")),
         "slicerants_archive": str(meta.get("archivename", "")),
         "module_file": str(Path(antsRegistration.__file__).resolve()),

@@ -205,9 +205,11 @@ the result. *Last correction* registers
 a box around the targets of the last correction (at least 30 mm on each side) and moves only those
 targets; *All corrections* registers the whole image and moves the targets of every correction.
 *Auto apply* runs Snap after each new correction. *Cancel Snap* stops it and keeps the targets;
-*Undo* takes a snap back. Snap runs on the graphics card when the normalization does, else on the
-processor or with ANTs. Its settings are those of WarpDrive's Snap: the SyN stage of the SlicerANTs
-*QuickSyN* preset.
+*Undo* takes a snap back. Snap runs on the graphics card when the normalization does, else with
+ANTs. Its settings follow the SyN stage of the SlicerANTs *QuickSyN* preset, as read from its source
+(SlicerANTs commit 2a55324); a comparison with WarpDrive's Snap in 3D Slicer is still open.
+Excluded corrections are not snapped. If you change a correction while Snap runs, its result is
+dropped; locking or closing the tab cancels it.
 
 On the command line the step applies a saved refinement record,
 `warpdrive/sub-<id>_desc-refinement.json`, with `dbsloc norm refine my-study 01`; `--revert` goes

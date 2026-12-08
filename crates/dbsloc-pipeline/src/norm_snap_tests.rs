@@ -52,6 +52,10 @@ const SUBJECT_BLOB: [f64; 3] = [2.0, -3.0, 1.0];
 const TEMPLATE_BLOB: [f64; 3] = [6.0, -3.0, 1.0];
 
 fn case(tag: &str) -> Case {
+    case_with(tag, [0.0; 3])
+}
+
+fn case_with(tag: &str, inverse_shift_lps: [f64; 3]) -> Case {
     let root = std::env::temp_dir().join(format!("dbsloc_snap_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let g = grid();
@@ -74,10 +78,12 @@ fn case(tag: &str) -> Case {
     )
     .unwrap();
     let fg = Grid::new([8, 8, 8], [10.0; 3], [-35.0; 3], IDENTITY3).unwrap();
-    let id = AffineTransform::new(IDENTITY3, [0.0; 3], [0.0; 3]);
+    let back = inverse_shift_lps.map(|v| -v);
+    let fwd_affine = AffineTransform::new(IDENTITY3, back, [0.0; 3]);
+    let inv_affine = AffineTransform::new(IDENTITY3, inverse_shift_lps, [0.0; 3]);
     let zero = || TransformElem::DisplacementField(DisplacementField::from_fn(fg, |_| [0.0; 3]));
-    let forward = TransformChain::from_queue(vec![TransformElem::Affine(id), zero()]);
-    let inverse = TransformChain::from_queue(vec![zero(), TransformElem::Affine(id)]);
+    let forward = TransformChain::from_queue(vec![TransformElem::Affine(fwd_affine), zero()]);
+    let inverse = TransformChain::from_queue(vec![zero(), TransformElem::Affine(inv_affine)]);
     let fwd = derivatives::norm_forward(&sub, SPACE);
     std::fs::create_dir_all(fwd.parent().unwrap()).unwrap();
     write_transform_file(&fwd, &forward).unwrap();
@@ -264,6 +270,10 @@ fn last_correction_is_the_last_one_with_points_and_all_takes_every_one() {
             corr("a", 15.0, &[[0.0; 3]]),
             corr("b", 15.0, &[[1.0, 0.0, 0.0]]),
             corr("c", 15.0, &[]),
+            Correction {
+                include: false,
+                ..corr("d", 15.0, &[[2.0, 0.0, 0.0]])
+            },
         ],
         0.1,
     );
@@ -276,7 +286,10 @@ fn last_correction_is_the_last_one_with_points_and_all_takes_every_one() {
     let Err(e) = prepare(&r, SnapMode::AllCorrections, &v, &v, &TransformChain::new()) else {
         panic!("Snap without corrections must fail");
     };
-    assert!(e.to_string().contains("Snap needs a correction"), "{e}");
+    assert!(
+        e.to_string().contains("Snap needs an included correction"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -394,6 +407,31 @@ fn snap_in_the_native_frame_moves_the_target_onto_the_subject_structure() {
     .unwrap();
     let before = dist(SUBJECT_BLOB, TEMPLATE_BLOB);
     let after = dist(out.moved[0].target[0], SUBJECT_BLOB);
+    assert!(after < 0.4 * before, "{:?}", out.moved[0].target);
+}
+
+#[test]
+fn snap_in_the_native_frame_reads_the_template_through_the_automatic_inverse() {
+    let shift_ras = [8.0, 0.0, 0.0];
+    let c = case_with("native_shift", ras_to_lps(shift_ras));
+    let seen: [f64; 3] = std::array::from_fn(|a| TEMPLATE_BLOB[a] - shift_ras[a]);
+    let ch = changes(Frame::Native, vec![corr("blob", 15.0, &[seen])]);
+    let out = snap_with(
+        &c.sub,
+        &c.opts,
+        &ch,
+        SnapMode::LastCorrection,
+        SnapImages {
+            subject: &c.subject,
+            template: &c.template,
+        },
+        None,
+        &cpu,
+    )
+    .unwrap();
+    let before = dist(seen, SUBJECT_BLOB);
+    let after = dist(out.moved[0].target[0], SUBJECT_BLOB);
+    assert!(before > 3.9);
     assert!(after < 0.4 * before, "{:?}", out.moved[0].target);
 }
 

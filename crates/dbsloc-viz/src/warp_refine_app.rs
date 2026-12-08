@@ -342,7 +342,7 @@ enum HostDone {
     Checked(RecordEdit, bool, Option<FoldWarning>),
     Saved(RecordEdit, bool, String),
     Reverted(String),
-    Snapped(SnapMode, Result<SnapAnswer, String>, bool),
+    Snapped(Box<RecordEdit>, SnapMode, Result<SnapAnswer, String>, bool),
     Failed(&'static str, String),
 }
 
@@ -362,13 +362,25 @@ fn run_host_job(host: &dyn WarpRefineHost, job: HostJob) -> HostDone {
         },
         HostJob::Snap(request, cancel) => {
             let answer = host.snap(&request, &cancel);
-            HostDone::Snapped(request.mode, answer, cancel.load(Ordering::Relaxed))
+            let cancelled = cancel.load(Ordering::Relaxed);
+            HostDone::Snapped(Box::new(request.record), request.mode, answer, cancelled)
         }
     }
 }
 
-pub fn apply_snap(record: &RecordEdit, mode: SnapMode, moved: &[SnapMoved]) -> (RecordEdit, usize) {
+pub fn apply_snap(
+    record: &RecordEdit,
+    sent: &RecordEdit,
+    mode: SnapMode,
+    moved: &[SnapMoved],
+) -> (RecordEdit, usize) {
     let mut next = record.clone();
+    if record.frame != sent.frame
+        || record.stiffness != sent.stiffness
+        || record.corrections != sent.corrections
+    {
+        return (next, 0);
+    }
     let mut applied = 0;
     for m in moved {
         let Some(c) = next.corrections.get_mut(m.index) else {
@@ -1022,6 +1034,12 @@ pub struct WarpRefinePanel {
     snap_again: bool,
 }
 
+impl Drop for WarpRefinePanel {
+    fn drop(&mut self) {
+        self.cancel_snap();
+    }
+}
+
 impl WarpRefinePanel {
     pub fn new(req: WarpRefineRequest) -> VizResult<Self> {
         Self::load(req, &LoadProgress::default())
@@ -1237,6 +1255,7 @@ impl WarpRefinePanel {
     pub fn set_locked(&mut self, reason: Option<String>) {
         if reason.is_some() && self.locked.is_none() {
             self.cancel_pending();
+            self.cancel_snap();
             self.tool = Tool::Crosshair;
         }
         self.locked = reason;
@@ -1687,9 +1706,9 @@ impl WarpRefinePanel {
             .record()
             .corrections
             .iter()
-            .all(|c| c.target.is_empty())
+            .all(|c| !c.include || c.target.is_empty())
         {
-            "Add a correction first."
+            "Add or include a correction first."
         } else if self.snap_images().is_none() {
             "Snap needs a subject image and a template image."
         } else {
@@ -1720,6 +1739,7 @@ impl WarpRefinePanel {
     }
 
     pub fn cancel_snap(&mut self) {
+        self.snap_again = false;
         if let Some(c) = &self.snap_cancel {
             c.store(true, Ordering::Relaxed);
         }
@@ -1736,20 +1756,24 @@ impl WarpRefinePanel {
         }
     }
 
-    fn snapped(&mut self, mode: SnapMode, answer: SnapAnswer) {
-        let (next, applied) = apply_snap(self.editor.record(), mode, &answer.moved);
-        let skipped = answer.moved.len() - applied;
+    fn snapped(&mut self, sent: &RecordEdit, mode: SnapMode, answer: SnapAnswer) {
+        if self.locked.is_some() {
+            self.host_note =
+                Some("Snap ended while the view was locked; the targets are unchanged.".into());
+            return;
+        }
+        let (next, applied) = apply_snap(self.editor.record(), sent, mode, &answer.moved);
+        if applied < answer.moved.len() {
+            self.host_note = Some(
+                "The corrections changed while Snap ran, so its result was dropped and the targets are unchanged; run Snap again."
+                    .into(),
+            );
+            return;
+        }
         if applied > 0 && self.editor.replace(next) {
             self.after_edit();
         }
-        self.host_note = Some(if skipped == 0 {
-            answer.message
-        } else {
-            format!(
-                "{} {skipped} of the snapped corrections changed while Snap ran and keep their targets; run Snap again for them.",
-                answer.message
-            )
-        });
+        self.host_note = Some(answer.message);
     }
 
     fn spawn_job(&mut self, job: HostJob, label: &'static str) {
@@ -1783,6 +1807,7 @@ impl WarpRefinePanel {
             }
         };
         self.job = None;
+        self.snap_cancel = None;
         match done {
             HostDone::Checked(record, approve, Some(fold)) => {
                 self.fold_ask = Some((fold, record, approve));
@@ -1806,14 +1831,16 @@ impl WarpRefinePanel {
                     "{msg} The view still shows the corrections; Save applies them again."
                 ));
             }
-            HostDone::Snapped(mode, result, cancelled) => {
-                self.snap_cancel = None;
+            HostDone::Snapped(sent, mode, result, cancelled) => {
+                if cancelled {
+                    self.snap_again = false;
+                }
                 match result {
-                    Ok(answer) => self.snapped(mode, answer),
-                    Err(_) if cancelled => {
+                    _ if cancelled => {
                         self.host_note =
                             Some("Snap was cancelled; the targets are unchanged.".into());
                     }
+                    Ok(answer) => self.snapped(&sent, mode, answer),
                     Err(e) => self.host_error = Some(("Snap failed; the targets are unchanged", e)),
                 }
             }
@@ -4046,6 +4073,7 @@ mod tests {
         fail: bool,
         wait_for_cancel: bool,
         calls: Mutex<Vec<SnapRequest>>,
+        saw_cancel: AtomicBool,
     }
 
     impl SnapHost {
@@ -4054,6 +4082,7 @@ mod tests {
                 fail,
                 wait_for_cancel,
                 calls: Mutex::new(Vec::new()),
+                saw_cancel: AtomicBool::new(false),
             })
         }
     }
@@ -4078,6 +4107,8 @@ mod tests {
                 while !cancel.load(Ordering::Relaxed) && Instant::now() < end {
                     std::thread::sleep(Duration::from_millis(2));
                 }
+                self.saw_cancel
+                    .store(cancel.load(Ordering::Relaxed), Ordering::Relaxed);
                 return Err("cancelled by user".into());
             }
             if self.fail {
@@ -4181,8 +4212,84 @@ mod tests {
         assert!(!s.p.request_snap());
     }
 
+    struct PanicHost;
+
+    impl WarpRefineHost for PanicHost {
+        fn check(&self, _record: &RecordEdit) -> Result<Option<FoldWarning>, String> {
+            Ok(None)
+        }
+
+        fn save(&self, _record: &RecordEdit, _approve: bool) -> Result<String, String> {
+            Ok("Saved.".into())
+        }
+
+        fn revert(&self) -> Result<String, String> {
+            Ok("Reverted.".into())
+        }
+
+        fn snap(&self, _request: &SnapRequest, _cancel: &AtomicBool) -> Result<SnapAnswer, String> {
+            panic!("the snap worker stopped");
+        }
+    }
+
     #[test]
-    fn a_snap_result_skips_corrections_that_changed_meanwhile() {
+    fn a_snap_worker_that_stops_ends_the_snap() {
+        let mut s = Session::new();
+        s.p.set_host(Some(Arc::new(PanicHost)));
+        let before = s.p.record().clone();
+        assert!(s.p.request_snap());
+        s.settle();
+        assert!(!s.p.is_snapping());
+        assert_eq!(s.p.record(), &before);
+        assert_eq!(s.p.host_error(), Some("the work stopped unexpectedly"));
+        assert_eq!(s.p.snap_blocked(), None);
+    }
+
+    #[test]
+    fn locking_or_closing_the_view_cancels_a_running_snap() {
+        let mut s = Session::new();
+        let host = SnapHost::new(false, true);
+        s.p.set_host(Some(host.clone()));
+        let before = s.p.record().clone();
+        assert!(s.p.request_snap());
+        s.step(Vec::new());
+        s.p.set_locked(Some("A run is in progress.".into()));
+        s.settle();
+        assert!(!s.p.is_snapping());
+        assert!(host.saw_cancel.load(Ordering::Relaxed));
+        assert_eq!(s.p.record(), &before);
+        s.p.set_locked(None);
+        let host = SnapHost::new(false, true);
+        s.p.set_host(Some(host.clone()));
+        assert!(s.p.request_snap());
+        s.step(Vec::new());
+        drop(s);
+        let end = Instant::now() + Duration::from_secs(10);
+        while !host.saw_cancel.load(Ordering::Relaxed) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(host.saw_cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn cancel_with_auto_apply_does_not_start_another_snap() {
+        let mut s = Session::new();
+        let host = SnapHost::new(false, true);
+        s.p.set_host(Some(host.clone()));
+        s.p.set_snap_auto(true);
+        assert!(s.p.request_snap());
+        s.step(Vec::new());
+        s.p.set_tool(Tool::FixedPoint);
+        s.click(s.at(5.0, -20.0));
+        s.step(Vec::new());
+        s.p.cancel_snap();
+        s.settle();
+        assert!(!s.p.is_snapping());
+        assert_eq!(host.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_snap_result_is_dropped_when_any_correction_changed_meanwhile() {
         let rec = RecordEdit {
             frame: RefineFrame::Template,
             stiffness: 0.1,
@@ -4222,7 +4329,17 @@ mod tests {
                 target: vec![[3.0, 0.0, 0.0]],
             },
         ];
-        let (next, applied) = apply_snap(&rec, SnapMode::AllCorrections, &moved);
+        let mut changed = rec.clone();
+        changed.corrections[1].target = vec![[9.0, 0.0, 0.0]];
+        let (kept, none) = apply_snap(&changed, &rec, SnapMode::AllCorrections, &moved[..1]);
+        assert_eq!((none, &kept), (0, &changed));
+        let mut excluded = rec.clone();
+        excluded.corrections[1].include = false;
+        assert_eq!(
+            apply_snap(&excluded, &rec, SnapMode::AllCorrections, &moved[..1]).1,
+            0
+        );
+        let (next, applied) = apply_snap(&rec, &rec, SnapMode::AllCorrections, &moved);
         assert_eq!(applied, 1);
         assert_eq!(next.corrections[0].target, vec![[1.5, 0.0, 0.0]]);
         assert_eq!(next.corrections[1], rec.corrections[1]);

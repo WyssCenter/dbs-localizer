@@ -132,12 +132,12 @@ pub type Register<'a> = dyn Fn(&StagePlan, &Volume<f64>, &Volume<f64>, Option<&A
 pub fn affected(record: &Record, mode: SnapMode) -> Vec<usize> {
     match mode {
         SnapMode::AllCorrections => (0..record.corrections.len())
-            .filter(|i| !record.corrections[*i].target.is_empty())
+            .filter(|i| record.corrections[*i].include && !record.corrections[*i].target.is_empty())
             .collect(),
         SnapMode::LastCorrection => record
             .corrections
             .iter()
-            .rposition(|c| !c.target.is_empty())
+            .rposition(|c| c.include && !c.target.is_empty())
             .into_iter()
             .collect(),
     }
@@ -253,7 +253,7 @@ pub(crate) fn prepare(
     let affected = affected(record, mode);
     let Some(&last) = affected.last() else {
         return Err(fail(
-            "refine: Snap needs a correction; add one with a tool first",
+            "refine: Snap needs an included correction; add one with a tool or include one first",
         ));
     };
     let full = *fixed.grid();
@@ -459,6 +459,18 @@ pub fn snap_changes(
         let Some(engine) = choice.engine.as_deref() else {
             return register_ants(sub, opts, fixed, moving, cancel);
         };
+        let caps = engine.capacity_caps();
+        match crate::reg_backend::capacity_gate(
+            choice.requested,
+            fixed.grid().size(),
+            1,
+            caps.as_ref(),
+            None,
+        ) {
+            Ok(Some(_)) => return register_ants(sub, opts, fixed, moving, cancel),
+            Ok(None) => {}
+            Err(e) => return Err(fail(format!("refine: E_REG_BACKEND: Snap: {e}"))),
+        }
         let out = crate::reg_backend::with_worker_threads(opts.ants_max_threads, || {
             engine.register_stages_cancellable(
                 plan,
@@ -482,7 +494,11 @@ pub fn snap_changes(
             engine: engine.label(),
         })
     };
-    snap_with(sub, opts, changes, mode, images, cancel, &register)
+    let out = snap_with(sub, opts, changes, mode, images, cancel, &register);
+    if choice.engine.is_some() {
+        crate::reg_backend::release_idle_gpu_memory();
+    }
+    out
 }
 
 #[cfg(test)]
