@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from dbsloc_bin import dbsloc_or_skip
+from dbsloc_bin import dbsloc_or_skip, find_dbsloc
 from synthetic_head import EL_MODEL, write_synthetic_dataset
 
 from dbsloc.bundled_bin import which_ants_binary
@@ -26,21 +26,41 @@ from dbsloc.reconstruction.io import SIDE_LEFT, SIDE_RIGHT
 _NEEDS = ("antsRegistration", "N4BiasFieldCorrection")
 _SPAN_MM = 9.0
 
-pytestmark = [
-    pytest.mark.slow,
-    pytest.mark.skipif(
-        any(which_ants_binary(b) is None for b in _NEEDS),
-        reason="ANTs binaries not bundled or on PATH",
-    ),
-]
+_REQUIRED = os.environ.get("DBSLOC_REQUIRE_GPU") == "1"
+
+pytestmark = [pytest.mark.slow]
+
+
+def _unmet(reason: str) -> None:
+    if _REQUIRED:
+        pytest.fail(reason)
+    pytest.skip(reason)
+
+
+def _dbsloc() -> str:
+    if find_dbsloc() is None:
+        _unmet("dbsloc binary not found: set DBSLOC_BIN")
+    return dbsloc_or_skip()
 
 
 @pytest.fixture(scope="module", autouse=True)
 def _require_gpu() -> None:
-    hr = pytest.importorskip("dbsloc_reconstruct", reason="PyO3 extension not built")
+    if any(which_ants_binary(b) is None for b in _NEEDS):
+        _unmet("ANTs binaries not bundled or on PATH")
+    try:
+        import dbsloc_reconstruct as hr
+    except ImportError:
+        _unmet("PyO3 extension not built")
     probe = getattr(hr, "gpu_probe", None)
-    if probe is None or not bool(probe()["available"]):
-        pytest.skip("no hardware GPU adapter for --reg-backend wgpu")
+    info = probe() if probe is not None else None
+    if info is None or not bool(info["available"]):
+        reason = (
+            "no usable GPU adapter for --reg-backend wgpu"
+            f" (probe: {info['verdict'] if info else 'extension has no gpu_probe'});"
+            " set WGPU_FORCE_FALLBACK_ADAPTER=1 and DBSLOC_GPU_ALLOW_SOFTWARE=1 with a"
+            " Vulkan software driver (Mesa lavapipe) to run on the CPU"
+        )
+        _unmet(reason)
 
 
 def _run(
@@ -61,7 +81,7 @@ def _run(
     env.pop("DBSLOC_TEMPLATE_T1", None)
     env.pop("DBSLOC_REG_BACKEND", None)
     cmd = [
-        dbsloc_or_skip(),
+        _dbsloc(),
         "run",
         str(root),
         "01",
@@ -214,7 +234,7 @@ def test_an_approved_ants_result_is_rerun_for_an_explicit_gpu_request(
     assert json.loads(rec_path.read_text(encoding="utf-8"))["reg_backend"] == "ants"
     approve = subprocess.run(
         [
-            dbsloc_or_skip(),
+            _dbsloc(),
             "lock",
             "approve",
             str(tmp_path),

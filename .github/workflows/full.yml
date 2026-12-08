@@ -146,7 +146,7 @@ jobs:
     name: Pytest with the extension and wgpu end-to-end
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       DBSLOC_SKIP_EXT_BIN_PREREQ: "1"
       WGPU_FORCE_FALLBACK_ADAPTER: "1"
@@ -184,12 +184,13 @@ jobs:
       - name: Pytest
         env:
           DBSLOC_REQUIRE_MASSP: "1"
-        run: uv run pytest --ignore=tests/test_e2e_synthetic.py
+        run: uv run pytest --ignore=tests/test_e2e_synthetic.py --ignore=tests/test_e2e_synthetic_wgpu.py
 
       - name: Pytest GPU end-to-end (lavapipe)
         env:
           DBSLOC_GPU_ALLOW_SOFTWARE: "1"
-        run: uv run pytest tests/test_e2e_synthetic_wgpu.py
+          DBSLOC_REQUIRE_GPU: "1"
+        run: uv run pytest -rs tests/test_e2e_synthetic_wgpu.py
 
       - name: Upload the recorded values
         if: ${{ !cancelled() }}

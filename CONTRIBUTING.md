@@ -121,7 +121,7 @@ uv run pytest -m "not slow"                             # skip the long end-to-e
 Notes:
 
 - [cargo-nextest](https://nexte.st) runs the Rust tests in parallel and is what CI uses: `cargo nextest run --workspace` and `cargo nextest run --manifest-path fastwarp/Cargo.toml --target-dir target --workspace --exclude fastwarp-py --features fastwarp-gpu/dev-tools`. Tests that call the real ANTs programs read the directory from `DBSLOC_ANTS_DIR` (for example `resources/ants/win`) and skip when it is unset.
-- Without a graphics card, the GPU tests skip themselves. To run them on the CPU with a software driver, set `WGPU_FORCE_FALLBACK_ADAPTER=1` and `DBSLOC_GPU_ALLOW_SOFTWARE=1`.
+- Without a graphics card, the GPU tests skip themselves. To run them on the CPU with a software driver (Mesa lavapipe: `sudo apt-get install mesa-vulkan-drivers` on Linux), set `WGPU_FORCE_FALLBACK_ADAPTER=1` and `DBSLOC_GPU_ALLOW_SOFTWARE=1`. The GPU end-to-end tests (`tests/test_e2e_synthetic_wgpu.py`) skip with the probe verdict when no adapter is usable; `full.yml` runs them on lavapipe with `DBSLOC_REQUIRE_GPU=1`, which turns that skip into a failure.
 - Some tests are marked `#[ignore]` (Rust) or `integration` (pytest) because they need the Lead-DBS tutorial dataset or a fast graphics card. They are not needed for a normal contribution.
 - Some Python tests need the optional native module: `uv run maturin develop --release -m crates/dbsloc-pipeline/Cargo.toml`. Tests that need it skip when it is missing.
 
