@@ -39,8 +39,17 @@ pytestmark = [
 def _require_gpu() -> None:
     hr = pytest.importorskip("dbsloc_reconstruct", reason="PyO3 extension not built")
     probe = getattr(hr, "gpu_probe", None)
-    if probe is None or not bool(probe()["available"]):
-        pytest.skip("no hardware GPU adapter for --reg-backend wgpu")
+    info = probe() if probe is not None else None
+    if info is None or not bool(info["available"]):
+        reason = (
+            "no usable GPU adapter for --reg-backend wgpu"
+            f" (probe: {info['verdict'] if info else 'extension has no gpu_probe'});"
+            " set WGPU_FORCE_FALLBACK_ADAPTER=1 and DBSLOC_GPU_ALLOW_SOFTWARE=1 with a"
+            " Vulkan software driver (Mesa lavapipe) to run on the CPU"
+        )
+        if os.environ.get("DBSLOC_REQUIRE_GPU") == "1":
+            pytest.fail(reason)
+        pytest.skip(reason)
 
 
 def _run(
