@@ -116,7 +116,7 @@ fn describe(backend: &WgpuBackend) -> GpuProbe {
         .trim()
         .to_owned();
     let mut probe = GpuProbe {
-        available: verdict != Verdict::NoGo,
+        available: verdict != Verdict::NoGo || software,
         adapter: Some(info.name.clone()),
         backend: Some(info.backend.clone()),
         device_type: Some(info.device_type.clone()),
@@ -126,7 +126,12 @@ fn describe(backend: &WgpuBackend) -> GpuProbe {
         self_test_attempts: Some(attempts),
         software,
     };
-    probe.detail = if verdict == Verdict::NoGo {
+    probe.detail = if verdict == Verdict::NoGo && software {
+        format!(
+            "software adapter {} accepted by the opt-in although its storage bindings of {} bytes are small; volumes beyond that limit fall back or fail the capacity check",
+            info.name, ctx.caps.max_storage_buffer_binding_size
+        )
+    } else if verdict == Verdict::NoGo {
         format!(
             "{} offers storage bindings of only {} bytes, too small for the registration volumes",
             info.name, ctx.caps.max_storage_buffer_binding_size
@@ -1380,7 +1385,7 @@ mod tests {
         let p = probe_gpu();
         if p.available {
             assert!(p.adapter.is_some() && p.backend.is_some());
-            assert_ne!(p.verdict, "NO-GO");
+            assert!(p.software || p.verdict != "NO-GO");
         } else {
             assert!(!p.detail.is_empty());
         }
