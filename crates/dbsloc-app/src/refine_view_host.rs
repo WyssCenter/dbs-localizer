@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use dbsloc_pipeline::bids::Subject;
 use dbsloc_pipeline::norm_refine::{self, Correction, Frame, RecordChanges, RefineReport};
+use dbsloc_pipeline::norm_snap::{self, SnapImages, SnapOutcome};
 use dbsloc_pipeline::options::RunOptions;
 use dbsloc_viz::warp_refine_app::{
-    CorrectionEdit, FoldWarning, RecordEdit, RefineFrame, WarpRefineHost, WarpRefineRequest,
+    CorrectionEdit, FoldWarning, RecordEdit, RefineFrame, SnapAnswer, SnapMode, SnapMoved,
+    SnapRequest, WarpRefineHost, WarpRefineRequest,
 };
 
 pub struct PipelineHost {
@@ -59,6 +62,10 @@ pub fn edit_of(changes: &RecordChanges) -> RecordEdit {
                 include: c.include,
                 source: c.source.clone(),
                 target: c.target.clone(),
+                snap: c
+                    .snap
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value(v.clone()).ok()),
             })
             .collect(),
     }
@@ -79,7 +86,7 @@ pub fn changes(record: &RecordEdit) -> RecordChanges {
                 include: c.include,
                 source: c.source.clone(),
                 target: c.target.clone(),
-                snap: None,
+                snap: c.snap.as_ref().and_then(|m| serde_json::to_value(m).ok()),
                 created: None,
             })
             .collect(),
@@ -160,6 +167,56 @@ impl WarpRefineHost for PipelineHost {
         let report = norm_refine::revert(&sub, &opts, &mut log).map_err(|e| e.to_string())?;
         Ok(summary(&report, false, None))
     }
+
+    fn snap(&self, request: &SnapRequest, cancel: &AtomicBool) -> Result<SnapAnswer, String> {
+        let (sub, opts) = self.subject()?;
+        let mode = match request.mode {
+            SnapMode::LastCorrection => norm_snap::SnapMode::LastCorrection,
+            SnapMode::AllCorrections => norm_snap::SnapMode::AllCorrections,
+        };
+        let images = SnapImages {
+            subject: &request.subject_image,
+            template: &request.template_image,
+        };
+        let out = norm_snap::snap_changes(
+            &sub,
+            &opts,
+            &self.changes(&request.record),
+            mode,
+            images,
+            Some(cancel),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(snap_answer(&out))
+    }
+}
+
+pub fn snap_answer(out: &SnapOutcome) -> SnapAnswer {
+    let n = out.landmarks();
+    let corrections = out.moved.len();
+    SnapAnswer {
+        moved: out
+            .moved
+            .iter()
+            .map(|m| SnapMoved {
+                index: m.index,
+                name: m.name.clone(),
+                previous_target: m.previous_target.clone(),
+                target: m.target.clone(),
+            })
+            .collect(),
+        message: format!(
+            "Snap moved {n} {} of {corrections} {} ({}, {:.1} s).",
+            if n == 1 { "target" } else { "targets" },
+            if corrections == 1 {
+                "correction"
+            } else {
+                "corrections"
+            },
+            out.engine,
+            out.seconds
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -179,6 +236,7 @@ mod tests {
                 include: false,
                 source: vec![[1.0, 2.0, 3.0]],
                 target: vec![[4.0, 5.0, 6.0]],
+                snap: None,
             }],
         };
         let c = changes(&record);
@@ -201,6 +259,55 @@ mod tests {
         assert!(host_converted(&req, None).is_none());
         req.dataset_root = Some(PathBuf::from("data"));
         assert!(host_converted(&req, None).is_some());
+    }
+
+    #[test]
+    fn a_snap_mark_crosses_between_the_view_and_the_record() {
+        let mark = dbsloc_viz::warp_refine_app::SnapMark {
+            mode: SnapMode::AllCorrections,
+            previous_target: vec![[1.0, 2.0, 3.0]],
+        };
+        let record = RecordEdit {
+            frame: RefineFrame::Template,
+            stiffness: 0.1,
+            field_spacing_mm: 2.0,
+            corrections: vec![CorrectionEdit {
+                name: "point_1".into(),
+                kind: "point".into(),
+                radius_mm: 10.0,
+                include: true,
+                source: vec![[0.0; 3]],
+                target: vec![[4.0, 5.0, 6.0]],
+                snap: Some(mark.clone()),
+            }],
+        };
+        let c = changes(&record);
+        assert_eq!(
+            c.corrections[0].snap,
+            Some(norm_snap::snap_mark(
+                norm_snap::SnapMode::AllCorrections,
+                &[[1.0, 2.0, 3.0]]
+            ))
+        );
+        assert_eq!(edit_of(&c), record);
+        let out = SnapOutcome {
+            mode: norm_snap::SnapMode::LastCorrection,
+            moved: vec![norm_snap::SnapMoved {
+                index: 0,
+                name: "point_1".into(),
+                previous_target: vec![[4.0, 5.0, 6.0]],
+                target: vec![[4.5, 5.0, 6.0]],
+            }],
+            engine: "wgpu".into(),
+            grid: [60, 60, 60],
+            seconds: 1.25,
+        };
+        let answer = snap_answer(&out);
+        assert_eq!(
+            answer.message,
+            "Snap moved 1 target of 1 correction (wgpu, 1.2 s)."
+        );
+        assert_eq!(answer.moved[0].target, vec![[4.5, 5.0, 6.0]]);
     }
 
     #[test]

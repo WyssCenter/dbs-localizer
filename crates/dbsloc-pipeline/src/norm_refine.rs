@@ -1494,7 +1494,9 @@ pub fn merge_changes(existing: Option<&Record>, changes: &RecordChanges, space: 
                 source: c.source.clone(),
                 target: c.target.clone(),
                 snap: if same_points {
-                    old.and_then(|o| o.snap.clone())
+                    c.snap.clone().or_else(|| old.and_then(|o| o.snap.clone()))
+                } else if c.snap.is_some() && c.snap != old.and_then(|o| o.snap.clone()) {
+                    c.snap.clone()
                 } else {
                     None
                 },

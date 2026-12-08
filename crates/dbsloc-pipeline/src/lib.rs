@@ -51,6 +51,7 @@ pub mod norm_export;
 pub mod norm_grid;
 pub(crate) mod norm_native;
 pub mod norm_refine;
+pub mod norm_snap;
 pub mod options;
 pub mod orientation_stage;
 pub mod outputs;

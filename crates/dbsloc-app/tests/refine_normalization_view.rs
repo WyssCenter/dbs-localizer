@@ -103,6 +103,7 @@ fn native_frame_view_matches_the_saved_composite() {
         include: true,
         source: vec![source],
         target: vec![target],
+        snap: None,
     }];
     request.frame = RefineFrame::Native;
     request.record = Some(record);

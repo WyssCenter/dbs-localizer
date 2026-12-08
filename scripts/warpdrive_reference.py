@@ -36,6 +36,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 CASES = ("rbf", "rbf_node", "grid", "curve", "session", "bake", "frame")
+OPTIONAL_CASES = ("quicksyn",)
 NEEDS_MAIN_WINDOW = {"bake"}
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = REPO / "tests" / "fixtures" / "warpdrive"
@@ -796,6 +797,38 @@ def case_session(out: Path):
     }
 
 
+def plain(value):
+    if isinstance(value, dict):
+        return {str(k): plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [plain(v) for v in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return repr(value)
+
+
+def case_quicksyn(out: Path):
+    import slicer
+
+    try:
+        import antsRegistration
+    except ImportError as e:
+        raise RuntimeError(
+            "module antsRegistration is missing: install the SlicerANTs extension"
+        ) from e
+    preset = antsRegistration.PresetManager().getPresetParametersByName("QuickSyN")
+    stages = preset.get("stages") or []
+    em = slicer.app.extensionsManagerModel()
+    meta = dict(em.extensionMetadata("SlicerANTs"))
+    return {
+        "preset": plain(preset),
+        "syn_stage": plain(stages[-1]) if stages else None,
+        "slicerants_revision": str(meta.get("revision", "")),
+        "slicerants_archive": str(meta.get("archivename", "")),
+        "module_file": str(Path(antsRegistration.__file__).resolve()),
+    }
+
+
 def versions():
     import slicer
 
@@ -820,7 +853,7 @@ def slicer_main(argv):
     import slicer
 
     p = argparse.ArgumentParser()
-    p.add_argument("--case", required=True, choices=CASES)
+    p.add_argument("--case", required=True, choices=CASES + OPTIONAL_CASES)
     p.add_argument("--out", required=True)
     a, _ = p.parse_known_args(argv)
     out = Path(a.out)
@@ -980,7 +1013,7 @@ def host_main(argv) -> int:
         return 2
     out = a.out or default_out()
     cases = [c for c in a.cases.split(",") if c]
-    unknown = [c for c in cases if c not in CASES]
+    unknown = [c for c in cases if c not in CASES + OPTIONAL_CASES]
     if unknown:
         print(f"warpdrive_reference: unknown cases {unknown}", file=sys.stderr)
         return 2

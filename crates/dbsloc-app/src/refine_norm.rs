@@ -893,6 +893,7 @@ mod tests {
             include: true,
             source: vec![[target[0] - 3.0, target[1], target[2] - 2.0]],
             target: vec![target],
+            snap: None,
         }];
         let switched =
             switch_job(&opts, panel.request().clone(), RefineFrame::Native, &record).unwrap();
