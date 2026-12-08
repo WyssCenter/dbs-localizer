@@ -2473,6 +2473,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "full.yml: slow, about 32 s"]
     fn a_rod_without_roll_information_is_low_signal_and_keeps_its_markers() {
         let fx = rod_fixture("rod_low_signal");
         let ct = fx.sub.postop_ct_raw.clone().unwrap();
@@ -2571,6 +2572,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "full.yml: slow, about 32 s"]
     fn roll_fusion_v2_runs_on_the_rod_and_logs_its_additions() {
         let fx = rod_fixture("rod_v2");
         let opts = with_method(&fx, "roll_fusion_v2");

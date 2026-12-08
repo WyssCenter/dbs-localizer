@@ -19,6 +19,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 #[test]
+#[ignore = "full.yml: slow, about 15 s"]
 fn self_validation_passes_on_the_default_protocol() {
     let t = std::time::Instant::now();
     let r = validate::run(&Protocol::default()).unwrap();
@@ -31,6 +32,7 @@ fn self_validation_passes_on_the_default_protocol() {
 }
 
 #[test]
+#[ignore = "full.yml: slow, about 36 s"]
 fn helical_protocols_pass_water_and_slice_profile() {
     use dbsloc_ctsim::{Helical, HelicalInterpolation};
     for h in [
@@ -50,6 +52,7 @@ fn helical_protocols_pass_water_and_slice_profile() {
 }
 
 #[test]
+#[ignore = "full.yml: slow, about 127 s"]
 fn helical_case_is_deterministic_and_axial_stays_axial() {
     let cases = sets::helical();
     let pick: Vec<CaseSpec> = cases
@@ -77,6 +80,7 @@ fn helical_case_is_deterministic_and_axial_stays_axial() {
 }
 
 #[test]
+#[ignore = "full.yml: slow, about 39 s"]
 fn tilt_azimuth_sets_the_axis_and_default_draw_is_unchanged() {
     let dir = scratch("azimuth");
     let mut spec = sets::quick().remove(0);
@@ -140,6 +144,7 @@ fn simulate_and_check(name: &str, cases: &[CaseSpec]) {
 }
 
 #[test]
+#[ignore = "full.yml: slow, about 77 s"]
 fn quick_set_one_case_per_model() {
     let cases: Vec<CaseSpec> = sets::quick().into_iter().step_by(6).collect();
     let mut models: Vec<&str> = cases.iter().map(|c| c.model.catalogue_name()).collect();
@@ -155,6 +160,7 @@ fn quick_set_simulates_every_case() {
 }
 
 #[test]
+#[ignore = "full.yml: slow, about 24 s"]
 fn marker_direction_in_the_ct_matches_the_true_roll() {
     let dir = scratch("roll-sense");
     let spec = CaseSpec {
