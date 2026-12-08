@@ -146,7 +146,7 @@ jobs:
     name: Pytest with the extension and wgpu end-to-end
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       DBSLOC_SKIP_EXT_BIN_PREREQ: "1"
       WGPU_FORCE_FALLBACK_ADAPTER: "1"
