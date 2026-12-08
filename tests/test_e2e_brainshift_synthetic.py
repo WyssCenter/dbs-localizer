@@ -55,7 +55,6 @@ def _masks(tpl: Path, lead: Path) -> None:
 
 def _run(root: Path, tpl: Path, stages: str, *extra: str) -> dict:
     env = dict(os.environ)
-    env["DBSLOC_ANTS_MAX_THREADS"] = "1"
     env["ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS"] = "1"
     env["DBSLOC_OPEN_SCENE3D"] = "0"
     env["DBSLOC_NO_BRIDGE"] = "1"

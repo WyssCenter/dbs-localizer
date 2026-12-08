@@ -53,7 +53,7 @@ def _run(
     checkreg: bool = False,
 ) -> dict:
     env = dict(os.environ)
-    env.setdefault("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", "4")
+    env["ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS"] = "1"
     env["DBSLOC_OPEN_SCENE3D"] = "0"
     env["DBSLOC_NO_BRIDGE"] = "1"
     env["DBSLOC_HEADLESS"] = "1"
@@ -89,7 +89,7 @@ def _run(
     return json.loads(p.stdout)
 
 
-def test_synthetic_head_end_to_end_on_the_gpu(tmp_path: Path) -> None:
+def test_synthetic_head_end_to_end_on_the_gpu(tmp_path: Path, record_metric) -> None:
     tpl, head = write_synthetic_dataset(tmp_path)
     stages = "preprocess,coreg,normalize,reconstruct"
     checkreg = True
@@ -187,12 +187,19 @@ def test_synthetic_head_end_to_end_on_the_gpu(tmp_path: Path) -> None:
     )
     assert reco["mni"][SIDE_RIGHT]["markers"]["head"][0] > 0
     assert reco["mni"][SIDE_LEFT]["markers"]["head"][0] < 0
+    errs = []
     for key, c0 in head.lead_heads_canonical().items():
         u_c = head.lead_dirs_canonical()[key]
         mni = reco["mni"][key]["markers"]
-        assert np.linalg.norm(np.asarray(mni["head"]) - c0) < 2.0
+        mni_head = np.linalg.norm(np.asarray(mni["head"]) - c0)
         tail_c = c0 + (_SPAN_MM / head.scale) * u_c
-        assert np.linalg.norm(np.asarray(mni["tail"]) - tail_c) < 2.0
+        mni_tail = np.linalg.norm(np.asarray(mni["tail"]) - tail_c)
+        record_metric(f"gpu_mni_head_err_mm_{key}", mni_head)
+        record_metric(f"gpu_mni_tail_err_mm_{key}", mni_tail)
+        errs.append((mni_head, mni_tail))
+    for mni_head, mni_tail in errs:
+        assert mni_head < 2.0
+        assert mni_tail < 2.0
 
 
 def test_an_approved_ants_result_is_rerun_for_an_explicit_gpu_request(

@@ -6,8 +6,8 @@ End-to-end on a synthetic head with bundled ANTs (roadmap 4.4): preprocess, core
 and reconstruct through ``dbsloc run``, each checked against closed-form ground truth.
 
 Tests that reconstruct a CT share one preprocess / coreg / normalize run (module fixture) and
-each reconstructs in its own copy of that tree. Every ANTs process runs on one ITK thread (``DBSLOC_ANTS_MAX_THREADS=1``), the only setting in which ANTs
-is repeatable. Thin measured values go through ``record_metric`` (``DBSLOC_E2E_METRICS``).
+each reconstructs in its own copy of that tree. Every ANTs process runs on one ITK thread (``ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=1``), the only
+setting in which ANTs is repeatable. Thin measured values go through ``record_metric`` (``DBSLOC_E2E_METRICS``).
 Runs the Rust ``dbsloc`` binary (``DBSLOC_BIN``, else ``target/release`` or ``target/debug``).
 Skips without bundled or PATH ANTs or without the binary.
 """
@@ -44,7 +44,6 @@ pytestmark = [
 
 def _run(root: Path, tpl: Path, stages: str, recon: str = "trac_core_native") -> dict:
     env = dict(os.environ)
-    env["DBSLOC_ANTS_MAX_THREADS"] = "1"
     env["ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS"] = "1"
     env["DBSLOC_OPEN_SCENE3D"] = "0"
     env["DBSLOC_NO_BRIDGE"] = "1"
@@ -153,6 +152,7 @@ def test_synthetic_head_end_to_end(prepared_ct, tmp_path: Path, record_metric) -
     assert reco["meta"]["side_keys"] == "1=right,2=left"
     assert reco["mni"][SIDE_RIGHT]["markers"]["head"][0] > 0
     assert reco["mni"][SIDE_LEFT]["markers"]["head"][0] < 0
+    checks = []
     for key, c0 in head.lead_heads_canonical().items():
         u_c = head.lead_dirs_canonical()[key]
         u_a = u_c @ head.anchor_r.T
@@ -168,6 +168,8 @@ def test_synthetic_head_end_to_end(prepared_ct, tmp_path: Path, record_metric) -
         record_metric(f"ct_native_tail_err_mm_{key}", nat_tail)
         record_metric(f"ct_mni_head_err_mm_{key}", mni_head)
         record_metric(f"ct_mni_tail_err_mm_{key}", mni_tail)
+        checks.append((nat_head, nat_tail, mni_head, mni_tail))
+    for nat_head, nat_tail, mni_head, mni_tail in checks:
         assert nat_head < 1.0
         assert nat_tail < 1.0
         assert mni_head < 2.0

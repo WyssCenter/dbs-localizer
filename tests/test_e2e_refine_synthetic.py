@@ -37,7 +37,6 @@ pytestmark = [
 
 def _env() -> dict[str, str]:
     env = dict(os.environ)
-    env["DBSLOC_ANTS_MAX_THREADS"] = "1"
     env["ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS"] = "1"
     env["DBSLOC_OPEN_SCENE3D"] = "0"
     env["DBSLOC_NO_BRIDGE"] = "1"
@@ -85,7 +84,7 @@ def _refine(root: Path, *extra: str) -> dict:
 
 
 def _assert_dense_pair_matches_ants(
-    tmp_path: Path, xf: Path, report: dict, record_metric
+    tmp_path: Path, xf: Path, report: dict, record_metric, frame: str
 ) -> None:
     plain = sorted(
         p
@@ -131,7 +130,7 @@ def _assert_dense_pair_matches_ants(
         assert int(ants_img.header["intent_code"]) == 1007, dense.name
         assert np.allclose(ours_img.affine, ants_img.affine, atol=1e-4), dense.name
         diff = np.abs(ours - ants).max()
-        record_metric(f"refine_dense_vs_ants_max_diff_{dense.name}", diff)
+        record_metric(f"refine_{frame}_dense_vs_ants_max_diff_{dense.name}", diff)
         assert diff < 1e-3, (dense.name, diff)
 
 
@@ -225,7 +224,7 @@ def test_refine_normalization_apply_and_revert(tmp_path: Path, record_metric) ->
     assert log["method"] == "ANTs (Avants 2008)"
     assert log["dbsloc_method"] == "ants_syn"
     assert (sub / "warpdrive" / "source.json").is_file()
-    _assert_dense_pair_matches_ants(tmp_path, xf, report, record_metric)
+    _assert_dense_pair_matches_ants(tmp_path, xf, report, record_metric, "template")
     replay = _call("norm", "refine", str(tmp_path), "01")
     assert replay.returncode == 0, replay.stdout + replay.stderr
     assert "no longer match the normalization" in replay.stderr, replay.stderr
@@ -269,7 +268,9 @@ def test_refine_normalization_apply_and_revert(tmp_path: Path, record_metric) ->
     assert native_report["refined"] is True, native_report
     info = json.loads((sub / "warpdrive" / "info.json").read_text(encoding="utf-8"))
     assert info["inverseApplied"] is True
-    _assert_dense_pair_matches_ants(tmp_path, xf, native_report, record_metric)
+    _assert_dense_pair_matches_ants(
+        tmp_path, xf, native_report, record_metric, "native"
+    )
     reverted = _refine(tmp_path, "--revert")
     assert reverted["state"] == "reverted", reverted
     for name, data in original.items():
