@@ -6,7 +6,8 @@ End-to-end on a synthetic head with bundled ANTs (roadmap 4.4): preprocess, core
 and reconstruct through ``dbsloc run``, each checked against closed-form ground truth.
 
 Tests that reconstruct a CT share one preprocess / coreg / normalize run (module fixture) and
-each reconstructs in its own copy of that tree. About a minute and a half on four ITK threads.
+each reconstructs in its own copy of that tree. Every ANTs process runs on one ITK thread (``DBSLOC_ANTS_MAX_THREADS=1``), the only setting in which ANTs
+is repeatable. Thin measured values go through ``record_metric`` (``DBSLOC_E2E_METRICS``).
 Runs the Rust ``dbsloc`` binary (``DBSLOC_BIN``, else ``target/release`` or ``target/debug``).
 Skips without bundled or PATH ANTs or without the binary.
 """
@@ -43,7 +44,8 @@ pytestmark = [
 
 def _run(root: Path, tpl: Path, stages: str, recon: str = "trac_core_native") -> dict:
     env = dict(os.environ)
-    env.setdefault("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", "4")
+    env["DBSLOC_ANTS_MAX_THREADS"] = "1"
+    env["ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS"] = "1"
     env["DBSLOC_OPEN_SCENE3D"] = "0"
     env["DBSLOC_NO_BRIDGE"] = "1"
     env.pop("DBSLOC_TEMPLATE_T1", None)
@@ -102,7 +104,7 @@ def _reconstruct_in_copy(
     return work, tpl, head, results
 
 
-def test_synthetic_head_end_to_end(prepared_ct, tmp_path: Path) -> None:
+def test_synthetic_head_end_to_end(prepared_ct, tmp_path: Path, record_metric) -> None:
     tmp_path, _tpl, head, results = _reconstruct_in_copy(
         prepared_ct, tmp_path, "trac_core_native"
     )
@@ -156,12 +158,20 @@ def test_synthetic_head_end_to_end(prepared_ct, tmp_path: Path) -> None:
         u_a = u_c @ head.anchor_r.T
         h_a = head.canonical_to_anchor(c0)
         nat = reco["native"][key]["markers"]
-        assert np.linalg.norm(np.asarray(nat["head"]) - h_a) < 1.0
-        assert np.linalg.norm(np.asarray(nat["tail"]) - (h_a + _SPAN_MM * u_a)) < 1.0
+        nat_head = np.linalg.norm(np.asarray(nat["head"]) - h_a)
+        nat_tail = np.linalg.norm(np.asarray(nat["tail"]) - (h_a + _SPAN_MM * u_a))
         mni = reco["mni"][key]["markers"]
-        assert np.linalg.norm(np.asarray(mni["head"]) - c0) < 2.0
+        mni_head = np.linalg.norm(np.asarray(mni["head"]) - c0)
         tail_c = c0 + (_SPAN_MM / head.scale) * u_c
-        assert np.linalg.norm(np.asarray(mni["tail"]) - tail_c) < 2.0
+        mni_tail = np.linalg.norm(np.asarray(mni["tail"]) - tail_c)
+        record_metric(f"ct_native_head_err_mm_{key}", nat_head)
+        record_metric(f"ct_native_tail_err_mm_{key}", nat_tail)
+        record_metric(f"ct_mni_head_err_mm_{key}", mni_head)
+        record_metric(f"ct_mni_tail_err_mm_{key}", mni_tail)
+        assert nat_head < 1.0
+        assert nat_tail < 1.0
+        assert mni_head < 2.0
+        assert mni_tail < 2.0
 
 
 def _trilinear(vol: np.ndarray, ijk: np.ndarray) -> np.ndarray:
@@ -179,7 +189,9 @@ def _trilinear(vol: np.ndarray, ijk: np.ndarray) -> np.ndarray:
     return out
 
 
-def _assert_precoreg_matches_ants_apply(sub: Path, tpl: Path, tmp_path: Path) -> None:
+def _assert_precoreg_matches_ants_apply(
+    sub: Path, tpl: Path, tmp_path: Path, record_metric
+) -> None:
     moving = sub / "preprocessing" / "anat" / "sub-01_ses-preop_desc-preproc_T1w.nii.gz"
     image = (
         sub / "coregistration" / "anat" / "sub-01_ses-preop_desc-precoreg_T1w.nii.gz"
@@ -216,7 +228,7 @@ def _assert_precoreg_matches_ants_apply(sub: Path, tpl: Path, tmp_path: Path) ->
     apply_bin = which_ants_binary("antsApplyTransforms")
     assert apply_bin is not None
     env = dict(os.environ)
-    env.setdefault("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", "4")
+    env["ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS"] = "1"
     subprocess.run(
         [
             str(apply_bin),
@@ -241,10 +253,11 @@ def _assert_precoreg_matches_ants_apply(sub: Path, tpl: Path, tmp_path: Path) ->
     reference = np.asarray(nib.load(str(warped)).dataobj, dtype=np.float64)
     lo, hi = np.percentile(reference, [1, 99])
     rms = float(np.sqrt(np.mean((sampled - reference) ** 2)))
+    record_metric("precoreg_rms_vs_range", rms / (hi - lo))
     assert rms < 0.01 * (hi - lo), (rms, lo, hi)
 
 
-def test_synthetic_head_post_op_mr_end_to_end(tmp_path: Path) -> None:
+def test_synthetic_head_post_op_mr_end_to_end(tmp_path: Path, record_metric) -> None:
     tpl, head = write_synthetic_dataset(tmp_path, postop="mr")
     stages = "preprocess,precoreg,coreg,normalize,reconstruct"
     out = _run(tmp_path, tpl, stages, recon="auto")
@@ -257,7 +270,7 @@ def test_synthetic_head_post_op_mr_end_to_end(tmp_path: Path) -> None:
     )
 
     sub = tmp_path / "derivatives" / "leaddbs" / "sub-01"
-    _assert_precoreg_matches_ants_apply(sub, tpl, tmp_path)
+    _assert_precoreg_matches_ants_apply(sub, tpl, tmp_path, record_metric)
 
     coreg = sub / "coregistration" / "anat"
     assert (
@@ -282,6 +295,7 @@ def test_synthetic_head_post_op_mr_end_to_end(tmp_path: Path) -> None:
     inside = (anchor > 1.0) & (warped > 1.0)
     assert inside.sum() > 1000
     corr = float(np.corrcoef(anchor[inside], warped[inside])[0, 1])
+    record_metric("mr_coreg_corr", corr)
     assert corr > 0.9, corr
 
     norm = sub / "normalization" / "anat"
@@ -298,7 +312,9 @@ def test_synthetic_head_post_op_mr_end_to_end(tmp_path: Path) -> None:
     assert [Path(p).name for p in reco["meta"]["norm_inputs"]] == [mr_norm.name]
     for key, c0 in head.lead_heads_canonical().items():
         mni = reco["mni"][key]["markers"]
-        assert np.linalg.norm(np.asarray(mni["head"]) - c0) < _MR_HEAD_TOL_MM
+        err = np.linalg.norm(np.asarray(mni["head"]) - c0)
+        record_metric(f"mr_mni_head_err_mm_{key}", err)
+        assert err < _MR_HEAD_TOL_MM
 
 
 def _tissue_coverage(
@@ -315,7 +331,7 @@ def _tissue_coverage(
 
 
 def test_synthetic_head_pacer_gets_the_template_brain_mask_on_the_ct_grid(
-    prepared_ct, tmp_path: Path
+    prepared_ct, tmp_path: Path, record_metric
 ) -> None:
     tmp_path, tpl, head, results = _reconstruct_in_copy(prepared_ct, tmp_path, "pacer")
     assert tpl.with_name("brainmask.nii.gz").is_file()
@@ -342,6 +358,8 @@ def test_synthetic_head_pacer_gets_the_template_brain_mask_on_the_ct_grid(
     assert ct_mask.is_file() and anchor_mask.is_file()
     assert not list((sub / "reconstruction").glob(".partial-*"))
     covered, skull = _tissue_coverage(ct_mask, raw_ct, head, head.ct_to_canonical)
+    record_metric("pacer_ct_mask_covered", covered)
+    record_metric("pacer_ct_mask_skull", skull)
     assert covered >= 0.95, covered
     assert skull < 0.08, skull
     anchor = (
@@ -355,6 +373,8 @@ def test_synthetic_head_pacer_gets_the_template_brain_mask_on_the_ct_grid(
     covered, skull = _tissue_coverage(
         anchor_mask, anchor, head, head.anchor_to_canonical
     )
+    record_metric("pacer_anchor_mask_covered", covered)
+    record_metric("pacer_anchor_mask_skull", skull)
     assert covered >= 0.95, covered
     assert skull < 0.08, skull
 

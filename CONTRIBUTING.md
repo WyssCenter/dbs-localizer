@@ -114,6 +114,8 @@ cargo test -p dbsloc-pipeline manual_correction
 cargo build -p dbsloc-cli --release
 DBSLOC_BIN=target/release/dbsloc uv run pytest           # Windows PowerShell: $env:DBSLOC_BIN="target\release\dbsloc.exe"
 uv run pytest -m "not slow"                             # skip the long end-to-end runs
+# the synthetic end-to-end tests run ANTs on one thread (repeatable) and record their thin values:
+# DBSLOC_E2E_METRICS=metrics.jsonl writes one JSON line per value (full.yml uploads it as an artifact)
 ```
 
 Notes:

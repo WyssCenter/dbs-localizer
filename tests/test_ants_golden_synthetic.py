@@ -167,7 +167,7 @@ def _build_fast_ct_anchor_like_argv(
     not _has_ants_registration(),
     reason="antsRegistration not found (bundled or PATH)",
 )
-def test_synthetic_ct_anchor_ants_metrics(tmp_path: Path) -> None:
+def test_synthetic_ct_anchor_ants_metrics(tmp_path: Path, record_metric) -> None:
     """End-to-end: misaligned BLOBs → ANTs → warped ~ fixed in foreground (RMSE, correlation)."""
     shape = (64, 64, 64)
     aff = _eye_mm((2.0, 2.0, 2.0))
@@ -185,7 +185,7 @@ def test_synthetic_ct_anchor_ants_metrics(tmp_path: Path) -> None:
     ants_bin = _ants_registration_bin()
     assert ants_bin is not None
     argv[0] = ants_bin
-    env = {**os.environ, "ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS": "2"}
+    env = {**os.environ, "ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS": "1"}
     r = run_argv(
         argv,
         check=False,
@@ -206,9 +206,12 @@ def test_synthetic_ct_anchor_ants_metrics(tmp_path: Path) -> None:
     mask = _sphere_shell_mask(shape, fix_c, 7.5, 11.0)
     assert int(np.count_nonzero(mask)) > 100
     rmse = float(np.sqrt(np.mean((w[mask] - fixed[mask]) ** 2)))
+    record_metric("golden_shell_rmse", rmse)
     assert rmse < _MAX_RMSE, f"RMSE(shell) {rmse} >= {_MAX_RMSE}"
     pc = _masked_pearson(w, fixed, mask)
     ncc = _masked_ncc(w, fixed, mask)
+    record_metric("golden_masked_pearson", pc)
+    record_metric("golden_masked_ncc", ncc)
     assert pc >= _MIN_MASKED_PEARSON, f"masked Pearson {pc} < {_MIN_MASKED_PEARSON}"
     assert ncc >= _MIN_MASKED_NCC, f"masked NCC {ncc} < {_MIN_MASKED_NCC}"
 

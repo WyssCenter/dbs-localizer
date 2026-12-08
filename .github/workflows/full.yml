@@ -152,6 +152,7 @@ jobs:
       WGPU_FORCE_FALLBACK_ADAPTER: "1"
       ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS: "2"
       DBSLOC_BIN: ${{ github.workspace }}/target/release/dbsloc
+      DBSLOC_E2E_METRICS: ${{ github.workspace }}/e2e-metrics.jsonl
     steps:
       - uses: actions/checkout@v7
 
@@ -190,6 +191,15 @@ jobs:
           DBSLOC_GPU_ALLOW_SOFTWARE: "1"
         run: uv run pytest tests/test_e2e_synthetic_wgpu.py
 
+      - name: Upload the recorded values
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-metrics-pytest
+          path: e2e-metrics.jsonl
+          if-no-files-found: ignore
+          retention-days: 7
+
   pytest-e2e:
     name: Pytest synthetic end-to-end (shard ${{ matrix.shard }})
     needs: build
@@ -203,6 +213,7 @@ jobs:
       DBSLOC_SKIP_EXT_BIN_PREREQ: "1"
       ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS: "4"
       DBSLOC_BIN: ${{ github.workspace }}/target/release/dbsloc
+      DBSLOC_E2E_METRICS: ${{ github.workspace }}/e2e-metrics.jsonl
       SHARDS: 2
     steps:
       - uses: actions/checkout@v7
@@ -233,6 +244,15 @@ jobs:
           fi
           mapfile -t tests < shard.txt
           uv run pytest "${tests[@]}"
+
+      - name: Upload the recorded values
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-metrics-shard-${{ matrix.shard }}
+          path: e2e-metrics.jsonl
+          if-no-files-found: ignore
+          retention-days: 7
 
   clippy-macos:
     name: Rust clippy (macOS)
