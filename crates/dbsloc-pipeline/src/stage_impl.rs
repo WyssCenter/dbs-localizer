@@ -3723,7 +3723,13 @@ fn apply_brainshift(
         }
     }
     let mask = crate::brainshift::subject_mask(sub);
-    crate::brainshift::set_scrf_block(reco, correction.as_ref(), mask.as_deref());
+    let applied = crate::brainshift::subject_applied_mask(sub);
+    crate::brainshift::set_scrf_block(
+        reco,
+        correction.as_ref(),
+        mask.as_deref(),
+        applied.as_ref().map(|m| m.as_str()),
+    );
     Ok(())
 }
 

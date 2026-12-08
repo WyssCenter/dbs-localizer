@@ -96,6 +96,55 @@ pub const BRAINSHIFT_RECOMPUTE_LABEL: &str = "Compute again with this mask";
 pub const BRAINSHIFT_RECOMPUTE_HOVER: &str = "Compute the brain-shift correction again with the chosen mask. The new result replaces the slides and the run waits for your decision again";
 pub const BRAINSHIFT_RECOMPUTE_AFTER_RUN: &str = "Available while a run waits at this review. To compute again now, choose the mask beside the Brain-shift correction step in the Pipeline tab and run that step again";
 pub const BRAINSHIFT_REJECT_HOVER: &str = "What Reject does for the brain-shift correction";
+pub const BRAINSHIFT_KEEP_FINE_LABEL: &str = "Use the fine result";
+pub const BRAINSHIFT_KEEP_FINE_HOVER: &str = "Compute the correction again and keep the fine step's result although the check rejected it. The method log and the methods text record the override; the run waits for your decision again";
+pub const BRAINSHIFT_CHECKS_HOVER: &str = "The fine step is rejected when it moves the fine mask by more than 2.5 mm on average or changes a scale by more than 12 % compared with the coarse result; on a post-op CT the correction stops when more than 5 % of the CT voxels inside the coarse mask hold no signal";
+
+pub fn brainshift_checks_lines(
+    summary: Option<&dbsloc_pipeline::brainshift::ReviewSummary>,
+) -> Vec<String> {
+    let Some(s) = summary else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(g) = s.fine_guard.filter(|g| g.rejected()) {
+        let mut parts = Vec::new();
+        if g.displacement_over() {
+            parts.push(format!(
+                "moved the fine mask by {:.2} mm on average (limit {} mm)",
+                g.mean_displacement_mm,
+                dbsloc_pipeline::brainshift::FINE_DISPLACEMENT_LIMIT_MM
+            ));
+        }
+        if g.scale_over() {
+            parts.push(format!(
+                "changed a scale by {:.1} % (limit {:.0} %)",
+                g.max_scale_change * 100.0,
+                dbsloc_pipeline::brainshift::FINE_SCALE_CHANGE_LIMIT * 100.0
+            ));
+        }
+        let measures = format!("it {}", parts.join(" and "));
+        out.push(if g.overridden {
+            format!("Fine step kept on request although {measures}.")
+        } else {
+            format!("Fine step rejected: {measures}. The slides show the coarse result.")
+        });
+    }
+    if let Some(c) = s.ct_check.filter(|c| c.overridden) {
+        out.push(format!(
+            "CT signal check overridden: {:.1} % of the CT voxels inside the coarse mask hold no signal (limit {:.0} %).",
+            c.zero_fraction * 100.0,
+            dbsloc_pipeline::brainshift::CT_ZERO_FRACTION_LIMIT * 100.0
+        ));
+    }
+    out
+}
+
+fn fine_rejected(summary: Option<&dbsloc_pipeline::brainshift::ReviewSummary>) -> bool {
+    summary
+        .and_then(|s| s.fine_guard)
+        .is_some_and(|g| g.rejected() && !g.overridden)
+}
 
 pub fn brainshift_shift_text(
     summary: Option<&dbsloc_pipeline::brainshift::ReviewSummary>,
@@ -188,6 +237,7 @@ pub struct ReviewOutput {
     pub decided: bool,
     pub refine: Option<ReviewOwner>,
     pub recompute: Option<BrainshiftMaskChoice>,
+    pub keep_fine: bool,
 }
 
 impl ReviewOutput {
@@ -206,6 +256,7 @@ impl ReviewOutput {
         }
         if other.recompute.is_some() {
             self.recompute = other.recompute;
+            self.keep_fine = other.keep_fine;
         }
     }
 }
@@ -666,12 +717,10 @@ impl ReviewPanel {
                 pop = true;
             }
         });
-        let mut recompute = None;
+        let mut action = BrainshiftAction::None;
         if let Some(bs) = session.brainshift.as_mut() {
             let waiting = session.verdict.is_some();
-            if brainshift_controls(ui, bs, waiting, own_masks, &pal) {
-                recompute = Some(bs.mask);
-            }
+            action = brainshift_controls(ui, bs, waiting, own_masks, &pal);
         }
         if let Some(err) = session.error.clone() {
             callout(ui, pal.err, "Decision not recorded", |ui| {
@@ -693,8 +742,10 @@ impl ReviewPanel {
                 }
             }
         }
-        if let Some(mask) = recompute {
-            self.recompute(mask, out);
+        match action {
+            BrainshiftAction::Recompute(mask) => self.recompute(mask, out),
+            BrainshiftAction::KeepFine => self.keep_fine(out),
+            BrainshiftAction::None => {}
         }
         if pop {
             self.popped_out = true;
@@ -706,6 +757,34 @@ impl ReviewPanel {
         let mut out = ReviewOutput::default();
         self.recompute(mask, &mut out);
         out
+    }
+
+    #[cfg(test)]
+    pub fn keep_fine_now(&mut self) -> ReviewOutput {
+        let mut out = ReviewOutput::default();
+        self.keep_fine(&mut out);
+        out
+    }
+
+    fn keep_fine(&mut self, out: &mut ReviewOutput) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let Some(verdict) = &session.verdict else {
+            self.session = Some(session);
+            return;
+        };
+        if verdict.send(ReviewOutcome::KeepFine).is_err() {
+            self.notice_error = Some(REVIEW_RUN_ENDED.to_owned());
+            return;
+        }
+        self.keep_popout = self.popped_out;
+        self.last_result = Some(
+            "brainshift: computing the correction again and keeping the fine step's result."
+                .to_owned(),
+        );
+        out.recompute = Some(BrainshiftMaskChoice::CoarseFine);
+        out.keep_fine = true;
     }
 
     fn recompute(&mut self, mask: BrainshiftMaskChoice, out: &mut ReviewOutput) {
@@ -763,15 +842,23 @@ impl ReviewPanel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrainshiftAction {
+    None,
+    Recompute(BrainshiftMaskChoice),
+    KeepFine,
+}
+
 fn brainshift_controls(
     ui: &mut egui::Ui,
     bs: &mut BrainshiftReview,
     waiting: bool,
     own: bool,
     pal: &crate::app::tokens::Palette,
-) -> bool {
+) -> BrainshiftAction {
     bs.offer_masks(own);
     let mut clicked = false;
+    let mut keep_fine = false;
     ui.horizontal_wrapped(|ui| {
         ui.add(egui::Label::new(brainshift_shift_text(bs.summary.as_ref())).selectable(false))
             .on_hover_text(BRAINSHIFT_SHIFT_HOVER);
@@ -809,6 +896,26 @@ fn brainshift_controls(
         )
         .on_hover_text(BRAINSHIFT_MASKS_SOURCE_HOVER);
     }
+    let checks = brainshift_checks_lines(bs.summary.as_ref());
+    if !checks.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for line in &checks {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(line).color(pal.warn))
+                        .wrap()
+                        .selectable(false),
+                )
+                .on_hover_text(BRAINSHIFT_CHECKS_HOVER);
+            }
+            if fine_rejected(bs.summary.as_ref()) {
+                keep_fine = ui
+                    .add_enabled(waiting, egui::Button::new(BRAINSHIFT_KEEP_FINE_LABEL))
+                    .on_hover_text(BRAINSHIFT_KEEP_FINE_HOVER)
+                    .on_disabled_hover_text(BRAINSHIFT_RECOMPUTE_AFTER_RUN)
+                    .clicked();
+            }
+        });
+    }
     ui.add(
         egui::Label::new(
             egui::RichText::new(format!("Reject: {BRAINSHIFT_REJECT_TEXT}"))
@@ -819,7 +926,13 @@ fn brainshift_controls(
         .selectable(false),
     )
     .on_hover_text(BRAINSHIFT_REJECT_HOVER);
-    clicked
+    if keep_fine {
+        BrainshiftAction::KeepFine
+    } else if clicked {
+        BrainshiftAction::Recompute(bs.mask)
+    } else {
+        BrainshiftAction::None
+    }
 }
 
 #[cfg(test)]
@@ -1328,6 +1441,7 @@ mod tests {
             decided: false,
             refine: None,
             recompute: None,
+            keep_fine: false,
         };
         a.merge(ReviewOutput {
             errors: vec!["two".to_owned()],
@@ -1337,6 +1451,7 @@ mod tests {
             decided: true,
             refine: Some(owner()),
             recompute: Some(BrainshiftMaskChoice::None),
+            keep_fine: false,
         });
         assert_eq!(a.recompute, Some(BrainshiftMaskChoice::None));
         assert_eq!(a.refine, Some(owner()));
@@ -1388,6 +1503,78 @@ mod tests {
     }
 
     #[test]
+    fn the_brainshift_review_reports_the_checks_and_offers_the_fine_result() {
+        use dbsloc_pipeline::brainshift::{CtCheck, FineGuard, ReviewSummary};
+        let guard = FineGuard {
+            mean_displacement_mm: 3.0,
+            max_scale_change: 0.02,
+            overridden: false,
+        };
+        let base = ReviewSummary {
+            mask: Some(dbsloc_pipeline::options::BrainshiftMask::CoarseFine),
+            shift_mean_mm: None,
+            shift_max_mm: None,
+            mask_source: None,
+            mask_dir: None,
+            fine_guard: Some(guard),
+            ct_check: Some(CtCheck {
+                zero_fraction: 0.004,
+                overridden: false,
+            }),
+        };
+        let lines = brainshift_checks_lines(Some(&base));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("Fine step rejected: it moved the fine mask by 3.00 mm"));
+        assert!(fine_rejected(Some(&base)));
+        let kept = ReviewSummary {
+            fine_guard: Some(FineGuard {
+                overridden: true,
+                ..guard
+            }),
+            ct_check: Some(CtCheck {
+                zero_fraction: 0.61,
+                overridden: true,
+            }),
+            ..base.clone()
+        };
+        let lines = brainshift_checks_lines(Some(&kept));
+        assert!(
+            lines[0].starts_with("Fine step kept on request"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].starts_with("CT signal check overridden: 61.0 %"),
+            "{lines:?}"
+        );
+        assert!(!fine_rejected(Some(&kept)));
+        let fine = ReviewSummary {
+            fine_guard: Some(FineGuard {
+                mean_displacement_mm: 0.6,
+                ..guard
+            }),
+            ..base
+        };
+        assert!(brainshift_checks_lines(Some(&fine)).is_empty());
+        assert!(brainshift_checks_lines(None).is_empty());
+    }
+
+    #[test]
+    fn keeping_the_fine_result_answers_the_waiting_run() {
+        let dir = scratch("keep_fine");
+        let log = dir.join("brainshift.json");
+        let (tx, rx) = mpsc::channel();
+        let mut panel = brainshift_panel(&log, Some(tx));
+        let out = panel.keep_fine_now();
+        assert_eq!(rx.try_recv(), Ok(ReviewOutcome::KeepFine));
+        assert!(out.keep_fine);
+        assert_eq!(out.recompute, Some(BrainshiftMaskChoice::CoarseFine));
+        let mut after = brainshift_panel(&log, None);
+        let out = after.keep_fine_now();
+        assert!(!out.keep_fine);
+        assert_eq!(after.session_stage(), Some(Stage::Brainshift));
+    }
+
+    #[test]
     fn the_brainshift_review_names_the_masks_and_offers_the_fine_step_by_the_masks_found_now() {
         use dbsloc_pipeline::brainshift::ReviewSummary;
         use dbsloc_pipeline::options::BrainshiftMask;
@@ -1398,6 +1585,8 @@ mod tests {
             shift_max_mm: None,
             mask_source: Some(MaskSource::Dbsloc),
             mask_dir: Some(PathBuf::from("resources")),
+            fine_guard: None,
+            ct_check: None,
         };
         let line = brainshift_masks_line(Some(&own)).expect("line");
         assert!(line.starts_with("Program's own masks, built from the AHEAD and MASSP 2.0 atlases"));

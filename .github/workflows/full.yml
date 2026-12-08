@@ -232,7 +232,9 @@ jobs:
       - name: Pytest
         env:
           DBSLOC_REQUIRE_MASSP: "1"
-        run: uv run pytest --durations=20 --ignore=tests/test_e2e_synthetic.py --ignore=tests/test_e2e_synthetic_wgpu.py
+        run: >-
+          uv run pytest --durations=20 --ignore=tests/test_e2e_synthetic.py --ignore=tests/test_e2e_synthetic_wgpu.py
+          --ignore=tests/test_e2e_brainshift_synthetic.py --ignore=tests/test_e2e_refine_synthetic.py
 
       - name: Upload the recorded values
         if: ${{ !cancelled() }}
@@ -301,7 +303,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        include:
+          - shard: 1
+            extra: tests/test_e2e_brainshift_synthetic.py
+          - shard: 2
+            extra: tests/test_e2e_refine_synthetic.py
     env:
       DBSLOC_SKIP_EXT_BIN_PREREQ: "1"
       ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS: "4"
@@ -330,6 +336,7 @@ jobs:
         run: |
           uv run pytest tests/test_e2e_synthetic.py --collect-only -q | grep '::' > all.txt
           sed -n "${{ matrix.shard }}~${SHARDS}p" all.txt > shard.txt
+          echo "${{ matrix.extra }}" >> shard.txt
           cat shard.txt
           if [ "$(wc -l < all.txt)" -lt "$SHARDS" ]; then
             echo "::error::fewer synthetic end-to-end tests than shards; lower SHARDS and the matrix"

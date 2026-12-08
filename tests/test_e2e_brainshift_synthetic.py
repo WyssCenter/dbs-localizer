@@ -183,6 +183,8 @@ def test_brainshift_correction_on_the_synthetic_head(
     assert rec["postop_modality"] == "CT"
     assert rec["template_space"] == _SPACE
     assert rec["approval"] == 0
+    assert rec["applied_mask"] == "coarse"
+    record_metric("brainshift_ct_zero_fraction", rec["ct_check"]["zero_fraction"])
     for key in (
         "box",
         "schedule",
@@ -206,6 +208,7 @@ def test_brainshift_correction_on_the_synthetic_head(
     assert keys.index("scrf") == keys.index("native") + 1, keys
     assert reco["meta"]["brainshift"]["active"] is True
     assert reco["meta"]["brainshift"]["mask"] == "coarse"
+    assert reco["meta"]["brainshift"]["applied_mask"] == "coarse"
     for side, native in reco["native"].items():
         a = np.asarray(native["coords_mm"], dtype=np.float64)
         b = np.asarray(reco["scrf"][side]["coords_mm"], dtype=np.float64)
@@ -256,6 +259,7 @@ def test_brainshift_correction_on_the_synthetic_head(
         (bs / "log" / "sub-01_desc-brainshiftmethod.json").read_text(encoding="utf-8")
     )
     assert rec["mask_source"] == "dbsloc"
+    record_metric("brainshift_own_ct_zero_fraction", rec["ct_check"]["zero_fraction"])
     assert len(rec["mask_sha256"]) == len(rec["mask_files"]) == 1
     own_mask = Path(rec["mask_files"][0])
     assert rec["mask_sha256"][0] == hashlib.sha256(own_mask.read_bytes()).hexdigest()

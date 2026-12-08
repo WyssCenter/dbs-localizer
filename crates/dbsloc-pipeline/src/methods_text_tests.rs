@@ -796,6 +796,39 @@ fn brainshift_reports_only_what_the_record_backs() {
     assert!(!p.contains("AHEAD"), "{p}");
 }
 
+#[test]
+fn brainshift_reports_the_checks_and_overrides() {
+    let guard = |overridden: bool| json!({"mean_displacement_mm": 3.21, "max_scale_change": 0.04, "rejected": true, "overridden": overridden});
+    let (p, _) = brainshift(
+        &json!({"mask": "coarse_fine", "applied_mask": "coarse", "fine_guard": guard(false)}),
+    )
+    .unwrap();
+    assert!(
+        p.contains("restricted to a coarse subcortical region of interest"),
+        "{p}"
+    );
+    assert!(p.contains("computed but not used"), "{p}");
+    assert!(p.contains("3.2 mm on average"), "{p}");
+    assert!(!p.contains("changed a scale"), "{p}");
+    let (p, _) = brainshift(
+        &json!({"mask": "coarse_fine", "applied_mask": "coarse_fine", "fine_guard": guard(true)}),
+    )
+    .unwrap();
+    assert!(p.contains("first to a coarse and then to a fine"), "{p}");
+    assert!(p.contains("kept at the user's request"), "{p}");
+    let quiet = json!({"mask": "coarse_fine", "fine_guard": {"rejected": false, "overridden": false}, "ct_check": {"zero_fraction": 0.004, "overridden": false}});
+    let (p, _) = brainshift(&quiet).unwrap();
+    assert!(
+        !p.contains("fine step") && !p.contains("signal check"),
+        "{p}"
+    );
+    let (p, _) = brainshift(
+        &json!({"mask": "coarse", "ct_check": {"zero_fraction": 0.61, "overridden": true}}),
+    )
+    .unwrap();
+    assert!(p.contains("failed the program's signal check (61 %"), "{p}");
+}
+
 fn reco_with_status(method: &str, right: &str, left: &str) -> Value {
     json!({
         "method": method,

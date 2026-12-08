@@ -638,7 +638,10 @@ pub fn brainshift(rec: &Value) -> Option<Paragraph> {
     let mask = text(&rec["mask"])
         .and_then(|m| BrainshiftMask::parse(m).ok())
         .or_else(|| text(&rec["method"]).and_then(BrainshiftMask::from_leaddbs_method))?;
-    let region = match mask {
+    let applied = text(&rec["applied_mask"])
+        .and_then(|m| BrainshiftMask::parse(m).ok())
+        .unwrap_or(mask);
+    let region = match applied {
         BrainshiftMask::Coarse => "restricted to a coarse subcortical region of interest",
         BrainshiftMask::CoarseFine => {
             "restricted first to a coarse and then to a fine subcortical region of interest"
@@ -656,6 +659,48 @@ pub fn brainshift(rec: &Value) -> Option<Paragraph> {
          the {postop} to {anchor} {region}, following Schönecker et al. (2009) as implemented in \
          Lead-DBS (Horn and Kühn 2015)."
     );
+    let guard = &rec["fine_guard"];
+    let num = |v: &Value, k: &str| v[k].as_f64().unwrap_or(f64::NAN);
+    if guard["rejected"].as_bool() == Some(true) {
+        let disp = num(guard, "mean_displacement_mm");
+        let scale = num(guard, "max_scale_change");
+        let mut parts = Vec::new();
+        if crate::brainshift::fine_displacement_over(disp) {
+            parts.push(format!(
+                "moved the fine region by {disp:.1} mm on average, beyond the program's limit of {} mm",
+                crate::brainshift::FINE_DISPLACEMENT_LIMIT_MM
+            ));
+        }
+        if crate::brainshift::fine_scale_over(scale) {
+            parts.push(format!(
+                "changed a scale by {:.0} % relative to the coarse result, beyond the program's \
+                 limit of {:.0} %",
+                scale * 100.0,
+                crate::brainshift::FINE_SCALE_CHANGE_LIMIT * 100.0
+            ));
+        }
+        let measures = parts.join(" and ");
+        if guard["overridden"].as_bool() == Some(true) {
+            paragraph.push_str(&format!(
+                " The fine step {measures}; its result was kept at the user's request."
+            ));
+        } else {
+            paragraph.push_str(&format!(
+                " A further step restricted to a fine subcortical region of interest was computed \
+                 but not used, because it {measures}."
+            ));
+        }
+    }
+    let ct = &rec["ct_check"];
+    if ct["overridden"].as_bool() == Some(true) {
+        paragraph.push_str(&format!(
+            " The post-operative CT failed the program's signal check ({:.0} % of the voxels in the \
+             coarse region of interest held no signal, limit {:.0} %); the correction was computed \
+             at the user's request.",
+            num(ct, "zero_fraction") * 100.0,
+            crate::brainshift::CT_ZERO_FRACTION_LIMIT * 100.0
+        ));
+    }
     let mut refs: Vec<&'static str> = vec![REF_SCHOENECKER_2009, REF_HORN_KUEHN_2015];
     if mask != BrainshiftMask::None {
         match text(&rec["mask_source"]) {

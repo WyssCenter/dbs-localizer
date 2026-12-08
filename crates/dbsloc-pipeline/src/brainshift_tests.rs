@@ -374,7 +374,7 @@ fn the_scrf_block_moves_every_native_point_and_sits_after_native() {
         "meta": {"elmodel": "x"},
     });
     let c = translation([1.0, -2.0, 0.5]);
-    set_scrf_block(&mut reco, Some(&c), Some("coarse"));
+    set_scrf_block(&mut reco, Some(&c), Some("coarse_fine"), Some("coarse"));
     let keys: Vec<&str> = reco
         .as_object()
         .unwrap()
@@ -398,13 +398,13 @@ fn the_scrf_block_moves_every_native_point_and_sits_after_native() {
     );
     assert_eq!(
         reco["meta"]["brainshift"],
-        json!({"active": true, "transform_sha256": "abc", "mask": "coarse"})
+        json!({"active": true, "transform_sha256": "abc", "mask": "coarse_fine", "applied_mask": "coarse"})
     );
-    set_scrf_block(&mut reco, None, Some("coarse"));
+    set_scrf_block(&mut reco, None, Some("coarse"), Some("coarse"));
     assert!(reco.get("scrf").is_none());
     assert_eq!(
         reco["meta"]["brainshift"],
-        json!({"active": false, "transform_sha256": null, "mask": null})
+        json!({"active": false, "transform_sha256": null, "mask": null, "applied_mask": null})
     );
 }
 
@@ -511,6 +511,7 @@ fn the_in_process_registration_recovers_a_shift() {
         masks: vec![("coarse", vec![1.0; g.num_voxels()])],
         mask_source: None,
         mask_paths: Vec::new(),
+        ct_check: None,
     };
     let schedule = Schedule::for_box(g.size());
     let r = register_native(
@@ -565,6 +566,14 @@ fn the_active_correction_comes_from_the_switch_file() {
     std::fs::write(&log, r#"{"approval": 1, "mask": "coarse_fine"}"#).unwrap();
     assert!(unapproved_note(&sub, &c).is_none());
     assert_eq!(subject_mask(&sub).as_deref(), Some("coarse_fine"));
+    assert_eq!(subject_applied_mask(&sub), Some(BrainshiftMask::CoarseFine));
+    std::fs::write(
+        &log,
+        r#"{"approval": 1, "mask": "coarse_fine", "applied_mask": "coarse"}"#,
+    )
+    .unwrap();
+    assert_eq!(subject_mask(&sub).as_deref(), Some("coarse_fine"));
+    assert_eq!(subject_applied_mask(&sub), Some(BrainshiftMask::Coarse));
 
     let mut reco = json!({
         "native": {"1": side([1.0; 3], [1.0, 1.0, 5.0])},
@@ -635,6 +644,36 @@ fn an_approved_result_with_another_mask_does_not_serve_the_run() {
     assert!(e.contains("coarse_fine mask"), "{e}");
     opts.brainshift_mask = BrainshiftMask::CoarseFine;
     assert!(approved_outputs_match(&sub, &opts).is_ok());
+}
+
+#[test]
+fn an_approved_result_with_another_fine_guard_override_does_not_serve_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = subject(dir.path());
+    let mut opts = RunOptions::new(dir.path(), "1");
+    opts.brainshift_mask = BrainshiftMask::CoarseFine;
+    let log = derivatives::brainshift_method_log(&sub);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let write = |guard: Value| {
+        std::fs::write(
+            &log,
+            json!({"approval": 1, "mask": "coarse_fine", "fine_guard": guard}).to_string(),
+        )
+        .unwrap();
+    };
+    write(json!({"rejected": false, "overridden": false}));
+    assert!(approved_outputs_match(&sub, &opts).is_ok());
+    opts.brainshift_override_fine_guard = true;
+    assert!(approved_outputs_match(&sub, &opts).is_ok());
+    write(json!({"rejected": true, "overridden": true}));
+    assert!(approved_outputs_match(&sub, &opts).is_ok());
+    opts.brainshift_override_fine_guard = false;
+    assert!(approved_outputs_match(&sub, &opts).is_ok());
+    write(json!({"rejected": true, "overridden": false}));
+    assert!(approved_outputs_match(&sub, &opts).is_ok());
+    opts.brainshift_override_fine_guard = true;
+    let e = approved_outputs_match(&sub, &opts).unwrap_err();
+    assert!(e.contains("asks to keep the fine step"), "{e}");
 }
 
 #[test]
@@ -784,6 +823,7 @@ fn the_masked_stages_ignore_a_distractor_outside_the_mask() {
         masks: vec![("coarse", mask)],
         mask_source: None,
         mask_paths: Vec::new(),
+        ct_check: None,
     };
     let r = register_native(
         &crate::reg_backend::CpuReferenceEngine,
@@ -885,6 +925,8 @@ fn the_review_finds_the_post_op_images_and_the_recorded_summary() {
             shift_max_mm: Some(0.5),
             mask_source: None,
             mask_dir: None,
+            fine_guard: None,
+            ct_check: None,
         })
     );
     std::fs::write(
@@ -965,10 +1007,417 @@ fn the_fine_step_needs_leaddbs_masks() {
 #[test]
 fn a_result_with_another_mask_gives_the_options_of_that_run() {
     let dir = tempfile::tempdir().unwrap();
+    let sub = subject(dir.path());
     let opts = RunOptions::new(dir.path(), "1");
     assert_eq!(opts.brainshift_mask, BrainshiftMask::Coarse);
-    let again = options_for_result(&opts, "ok:brainshift:none:1.0").unwrap();
+    let log = derivatives::brainshift_method_log(&sub);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, r#"{"mask": "none", "applied_mask": "none"}"#).unwrap();
+    let again = options_for_result(&sub, &opts, "ok:brainshift:none:1.0").unwrap();
     assert_eq!(again.brainshift_mask, BrainshiftMask::None);
-    assert!(options_for_result(&opts, "ok:brainshift:coarse:1.0").is_none());
-    assert!(options_for_result(&opts, "skipped:brainshift").is_none());
+    std::fs::write(&log, r#"{"mask": "coarse_fine", "applied_mask": "coarse"}"#).unwrap();
+    let kept = options_for_result(&sub, &opts, "ok:brainshift:coarse:wgpu").unwrap();
+    assert_eq!(kept.brainshift_mask, BrainshiftMask::CoarseFine);
+    std::fs::write(&log, r#"{"mask": "coarse"}"#).unwrap();
+    assert!(options_for_result(&sub, &opts, "ok:brainshift:coarse:1.0").is_none());
+    assert!(options_for_result(&sub, &opts, "skipped:brainshift").is_none());
+}
+
+#[test]
+fn a_coarse_mask_problem_with_the_mask_none_skips_the_ct_check_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("secondstepmask.nii");
+    let (data, warning) = check_only_mask(&missing, || panic!("not sampled"));
+    assert!(data.is_none());
+    assert!(warning
+        .unwrap()
+        .contains("is missing, so the CT signal check is skipped"));
+    let present = dir.path().join("coarse_mask.nii.gz");
+    std::fs::write(&present, b"x").unwrap();
+    let (data, warning) = check_only_mask(&present, || {
+        Err(fail(
+            "E_SCRF_mask_empty: the coarse mask has no voxel inside the registration box; check the normalization",
+        ))
+    });
+    assert!(data.is_none());
+    let w = warning.unwrap();
+    assert!(
+        w.contains("cannot be used for the CT signal check (E_SCRF_mask_empty")
+            && w.contains("so the check is skipped"),
+        "{w}"
+    );
+    let (data, warning) = check_only_mask(&present, || Ok(vec![1.0, 0.0]));
+    assert_eq!(data, Some(vec![1.0, 0.0]));
+    assert!(warning.is_none());
+}
+
+#[test]
+fn the_ct_check_runs_only_with_a_coarse_mask_and_only_on_a_ct() {
+    let moving = [0.0, 5.0, 5.0, 5.0];
+    let mask = [1.0, 1.0, 1.0, 1.0];
+    assert_eq!(ct_check_for(Postop::Ct, None, &moving, false), Ok(None));
+    assert_eq!(
+        ct_check_for(Postop::Mri, Some(&mask), &moving, false),
+        Ok(None)
+    );
+    let e = ct_check_for(Postop::Ct, Some(&mask), &moving, false).unwrap_err();
+    assert!(e.starts_with("E_SCRF_moving: 25.0 %"), "{e}");
+    let forced = ct_check_for(Postop::Ct, Some(&mask), &moving, true)
+        .unwrap()
+        .unwrap();
+    assert!(forced.overridden && !forced.passed());
+}
+
+#[test]
+fn the_fine_guard_rejects_a_non_finite_step_and_names_only_the_measures_over_their_limit() {
+    let (g, mask) = guard_grid();
+    let coarse = translation_ras([0.5, -0.3, 0.2]);
+    let mut broken = coarse;
+    broken[0][0] = f64::NAN;
+    let n = fine_guard(&coarse, &broken, &g, &mask, false);
+    assert!(n.rejected() && !n.keeps_fine(), "{n:?}");
+    let disp_only = FineGuard {
+        mean_displacement_mm: 3.0,
+        max_scale_change: 0.04,
+        overridden: false,
+    };
+    let r = disp_only.reason();
+    assert!(
+        r.contains("3.00 mm on average") && !r.contains("scale"),
+        "{r}"
+    );
+    let scale_only = FineGuard {
+        mean_displacement_mm: 1.0,
+        max_scale_change: 0.2,
+        overridden: false,
+    };
+    let r = scale_only.reason();
+    assert!(r.contains("20.0 %") && !r.contains("mm on average"), "{r}");
+    let both = FineGuard {
+        mean_displacement_mm: 3.0,
+        max_scale_change: 0.2,
+        overridden: false,
+    };
+    assert!(both.reason().contains(" and "), "{}", both.reason());
+    let nan_scale = FineGuard {
+        mean_displacement_mm: 0.5,
+        max_scale_change: f64::NAN,
+        overridden: false,
+    };
+    assert!(nan_scale.rejected());
+}
+
+fn translation_ras(t: [f64; 3]) -> Mat4 {
+    [
+        [1.0, 0.0, 0.0, t[0]],
+        [0.0, 1.0, 0.0, t[1]],
+        [0.0, 0.0, 1.0, t[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn scale_about_ras(s: f64, c: [f64; 3]) -> Mat4 {
+    [
+        [s, 0.0, 0.0, c[0] - s * c[0]],
+        [0.0, s, 0.0, c[1] - s * c[1]],
+        [0.0, 0.0, s, c[2] - s * c[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+#[test]
+fn the_ct_check_counts_zero_voxels_inside_the_coarse_mask_only() {
+    let values = [0.0, 0.5, 0.0, 0.2, 0.0, 0.0];
+    let mask = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0];
+    assert!(close(zero_fraction(&values, &mask), 0.5, 1e-12));
+    assert_eq!(zero_fraction(&values, &[0.0; 6]), 0.0);
+    let ok = ct_check(0.05, false).unwrap();
+    assert!(ok.passed() && !ok.overridden);
+    let e = ct_check(0.0501, false).unwrap_err();
+    assert!(
+        e.starts_with("E_SCRF_moving: 5.0 % of the tone-mapped CT voxels"),
+        "{e}"
+    );
+    assert!(e.contains("brainshift_override_ct_check"), "{e}");
+    let forced = ct_check(0.61, true).unwrap();
+    assert!(!forced.passed() && forced.overridden);
+    assert!(!ct_check(0.01, true).unwrap().overridden);
+}
+
+#[test]
+fn singular_values_come_out_largest_first() {
+    let id = singular_values(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    assert!(id.iter().all(|v| close(*v, 1.0, 1e-12)), "{id:?}");
+    let (c, s) = (0.6_f64, 0.8_f64);
+    let rot = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+    let d = [1.1, 0.9, 1.0];
+    let a: [[f64; 3]; 3] = [0, 1, 2].map(|r| [0, 1, 2].map(|k| rot[r][k] * d[k]));
+    let sv = singular_values(&a);
+    for (got, want) in sv.iter().zip([1.1, 1.0, 0.9]) {
+        assert!(close(*got, want, 1e-9), "{sv:?}");
+    }
+    let shear = singular_values(&[[1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    let golden = (1.0 + 5.0_f64.sqrt()) / 2.0;
+    assert!(
+        close(shear[0], golden, 1e-9)
+            && close(shear[1], 1.0, 1e-9)
+            && close(shear[2], 1.0 / golden, 1e-9),
+        "{shear:?}"
+    );
+}
+
+fn guard_grid() -> (Grid, Vec<f64>) {
+    let g = grid([10, 10, 10], 1.0, [-5.0; 3]);
+    let mask = (0..g.num_voxels())
+        .map(|lin| {
+            let [i, j, k] = g.ijk(lin);
+            f64::from(u8::from(
+                (2..8).contains(&i) && (2..8).contains(&j) && (2..8).contains(&k),
+            ))
+        })
+        .collect();
+    (g, mask)
+}
+
+#[test]
+fn the_fine_guard_keeps_a_normal_step_and_rejects_scale_and_translation_divergence() {
+    let (g, mask) = guard_grid();
+    let coarse = translation_ras([0.5, -0.3, 0.2]);
+    let normal = mul4(
+        &translation_ras([0.6, 0.0, 0.0]),
+        &scale_about_ras(1.03, [0.0; 3]),
+    );
+    let normal = mul4(&normal, &coarse);
+    let ok = fine_guard(&coarse, &normal, &g, &mask, false);
+    assert!(
+        !ok.rejected() && ok.keeps_fine() && !ok.overridden,
+        "{ok:?}"
+    );
+    assert!(close(ok.max_scale_change, 0.03, 1e-9), "{ok:?}");
+    assert!(
+        ok.mean_displacement_mm > 0.5 && ok.mean_displacement_mm < 1.0,
+        "{ok:?}"
+    );
+
+    let shifted = mul4(&translation_ras([0.0, 3.0, 0.0]), &coarse);
+    let t = fine_guard(&coarse, &shifted, &g, &mask, false);
+    assert!(close(t.mean_displacement_mm, 3.0, 1e-9), "{t:?}");
+    assert!(close(t.max_scale_change, 0.0, 1e-9), "{t:?}");
+    assert!(t.rejected() && !t.keeps_fine(), "{t:?}");
+
+    let centre = [0.0, 0.0, 0.0];
+    let scaled = mul4(&scale_about_ras(0.87, centre), &coarse);
+    let s = fine_guard(&coarse, &scaled, &g, &mask, false);
+    assert!(close(s.max_scale_change, 0.13, 1e-9), "{s:?}");
+    assert!(s.mean_displacement_mm < FINE_DISPLACEMENT_LIMIT_MM, "{s:?}");
+    assert!(s.rejected() && !s.keeps_fine(), "{s:?}");
+
+    let forced = fine_guard(&coarse, &scaled, &g, &mask, true);
+    assert!(forced.rejected() && forced.overridden && forced.keeps_fine());
+    assert!(!fine_guard(&coarse, &normal, &g, &mask, true).overridden);
+    let j = forced.json();
+    assert_eq!(j["rejected"], true);
+    assert_eq!(j["overridden"], true);
+    assert_eq!(j["applied"], "fine");
+    assert_eq!(s.json()["applied"], "coarse");
+}
+
+#[test]
+fn the_coarse_result_limits_catch_a_large_shift_or_scale() {
+    let (g, mask) = guard_grid();
+    let ok = CoarseLimits::of(&translation_ras([1.0, 2.0, 0.0]), &g, &mask);
+    assert!(ok.error().is_none(), "{ok:?}");
+    assert!(close(ok.max_shift_mm, 5.0_f64.sqrt(), 1e-9));
+    let far = CoarseLimits::of(&translation_ras([0.0, 0.0, 10.5]), &g, &mask);
+    let e = far.error().unwrap();
+    assert!(
+        e.starts_with(
+            "E_SCRF_limits: the coarse-mask result moves the coarse mask by up to 10.5 mm"
+        ),
+        "{e}"
+    );
+    let scaled = CoarseLimits::of(&scale_about_ras(1.12, [0.0; 3]), &g, &mask);
+    assert!(scaled.max_shift_mm < COARSE_SHIFT_LIMIT_MM);
+    assert!(scaled.error().unwrap().starts_with("E_SCRF_limits: "));
+    assert!(
+        CoarseLimits::of(&scale_about_ras(0.91, [0.0; 3]), &g, &mask)
+            .error()
+            .is_none()
+    );
+    assert!(
+        CoarseLimits::of(&scale_about_ras(0.89, [0.0; 3]), &g, &mask)
+            .error()
+            .is_some()
+    );
+}
+
+fn checked_case(masks: usize) -> Prepared {
+    let (g, mask) = guard_grid();
+    let n = g.num_voxels();
+    let names = ["coarse", "fine"];
+    Prepared {
+        box_grid: BoxGrid {
+            size: g.size(),
+            voxel_mm: 1.0,
+            origin_ras: [5.0, 5.0, -5.0],
+        },
+        grid: g,
+        fixed: Volume::from_vec(g, vec![0.0; n]).unwrap(),
+        moving: Volume::from_vec(g, vec![0.0; n]).unwrap(),
+        masks: names[..masks].iter().map(|m| (*m, mask.clone())).collect(),
+        mask_source: None,
+        mask_paths: Vec::new(),
+        ct_check: None,
+    }
+}
+
+#[test]
+fn the_result_check_keeps_the_coarse_result_unless_the_override_asks() {
+    let coarse = AffineTransform::from_translation([0.4, 0.0, 0.0]);
+    let fine = AffineTransform::from_translation([0.4, 4.0, 0.0]);
+    let registered = Registered {
+        total: fine,
+        coarse: Some(coarse),
+        extra: Map::new(),
+    };
+    let prepared = checked_case(2);
+    let kept = check_result(&registered, &prepared, BrainshiftMask::CoarseFine, false).unwrap();
+    assert_eq!(kept.applied, coarse);
+    let g = kept.guard.unwrap();
+    assert!(g.rejected() && !g.overridden);
+    assert!(close(g.mean_displacement_mm, 4.0, 1e-9));
+    assert!(kept.limits.unwrap().error().is_none());
+    assert!(guard_warning(&g)
+        .unwrap()
+        .contains("the coarse-mask result is kept"));
+    let forced = check_result(&registered, &prepared, BrainshiftMask::CoarseFine, true).unwrap();
+    assert_eq!(forced.applied, fine);
+    assert!(forced.guard.unwrap().overridden);
+    assert!(guard_warning(&forced.guard.unwrap())
+        .unwrap()
+        .contains("as the override asks"));
+
+    let near = Registered {
+        total: AffineTransform::from_translation([0.4, 0.5, 0.0]),
+        coarse: Some(coarse),
+        extra: Map::new(),
+    };
+    let passed = check_result(&near, &prepared, BrainshiftMask::CoarseFine, false).unwrap();
+    assert_eq!(passed.applied, near.total);
+    assert!(guard_warning(&passed.guard.unwrap()).is_none());
+
+    let failed = Registered {
+        total: fine,
+        coarse: Some(AffineTransform::from_translation([0.0, 0.0, 12.0])),
+        extra: Map::new(),
+    };
+    for allow in [false, true] {
+        let e = check_result(&failed, &prepared, BrainshiftMask::CoarseFine, allow)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.starts_with("brainshift: E_SCRF_limits: "), "{e}");
+    }
+    let one = checked_case(1);
+    let coarse_only = Registered {
+        total: coarse,
+        coarse: Some(coarse),
+        extra: Map::new(),
+    };
+    let c = check_result(&coarse_only, &one, BrainshiftMask::Coarse, false).unwrap();
+    assert!(c.guard.is_none() && c.limits.is_some());
+    let none = Registered {
+        total: AffineTransform::from_translation([0.0, 0.0, 30.0]),
+        coarse: None,
+        extra: Map::new(),
+    };
+    let n = check_result(&none, &checked_case(0), BrainshiftMask::None, false).unwrap();
+    assert!(n.limits.is_none() && n.guard.is_none());
+}
+
+#[test]
+fn the_ants_coarse_fine_runs_as_the_coarse_call_then_the_fine_stage() {
+    let s = Schedule::for_box([100, 100, 100]);
+    let exe = Path::new("antsRegistration");
+    let (f, m, work) = (
+        Path::new("f.nii.gz"),
+        Path::new("m.nii.gz"),
+        Path::new("work"),
+    );
+    let c = PathBuf::from("c.nii.gz");
+    let fine = PathBuf::from("f2.nii.gz");
+    let count = |a: &[String], s: &str| a.iter().filter(|x| x.as_str() == s).count();
+
+    let none = ants_calls(exe, f, m, work, &[], &s);
+    assert_eq!(none.len(), 1);
+    assert_eq!(
+        none[0].argv,
+        ants_argv(exe, f, m, &work.join("bs_"), &[], &s)
+    );
+
+    let coarse = ants_calls(exe, f, m, work, std::slice::from_ref(&c), &s);
+    assert_eq!(coarse.len(), 1);
+
+    let both = ants_calls(exe, f, m, work, &[c.clone(), fine.clone()], &s);
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0], coarse[0]);
+    assert_eq!(
+        both[0].result,
+        derivatives::suffixed(&work.join("bs_"), derivatives::ANTS_AFFINE_SUFFIX)
+    );
+    let second = &both[1].argv;
+    assert_eq!(count(second, "--initial-moving-transform"), 1);
+    let init = second
+        .iter()
+        .position(|x| x == "--initial-moving-transform")
+        .unwrap();
+    assert_eq!(second[init + 1], both[0].result.to_string_lossy());
+    assert_eq!(count(second, "--transform"), 1);
+    assert!(
+        second.iter().any(|x| x.starts_with("Affine[")),
+        "{second:?}"
+    );
+    assert_eq!(count(second, "--masks"), 1);
+    assert_eq!(count(second, "[f2.nii.gz,f2.nii.gz]"), 1);
+    assert_eq!(count(second, "[c.nii.gz,c.nii.gz]"), 0);
+    assert!(!second.iter().any(|x| x == "[f.nii.gz,m.nii.gz,1]"));
+    let out = second.iter().position(|x| x == "--output").unwrap();
+    assert_eq!(second[out + 1], work.join("bs_fine_").to_string_lossy());
+    for flag in ["--float", "--use-histogram-matching"] {
+        let i = second.iter().position(|x| x == flag).unwrap();
+        assert_eq!(second[i + 1], "1");
+    }
+    assert!(second.iter().any(|x| x == "--random-seed"));
+    assert!(second.iter().any(|x| x.contains("8x4x2x2x1")), "{second:?}");
+    assert_eq!(
+        both[1].result,
+        derivatives::suffixed(&work.join("bs_fine_"), derivatives::ANTS_AFFINE_SUFFIX)
+    );
+}
+
+#[test]
+fn the_review_reads_the_recorded_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log.json");
+    let guard = FineGuard {
+        mean_displacement_mm: 3.2,
+        max_scale_change: 0.04,
+        overridden: false,
+    };
+    let ct = CtCheck {
+        zero_fraction: 0.08,
+        overridden: true,
+    };
+    let rec = json!({
+        "mask": "coarse_fine",
+        "applied_mask": "coarse",
+        "fine_guard": guard.json(),
+        "ct_check": ct.json(),
+    });
+    std::fs::write(&log, rec.to_string()).unwrap();
+    let s = review_summary(&log).unwrap();
+    assert_eq!(s.mask, Some(BrainshiftMask::CoarseFine));
+    assert_eq!(s.fine_guard, Some(guard));
+    assert_eq!(s.ct_check, Some(ct));
+    assert!(s.fine_guard.unwrap().rejected());
 }
