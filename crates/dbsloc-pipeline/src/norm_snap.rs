@@ -14,8 +14,9 @@ use fastwarp_reg::pyramid::SigmaUnits;
 use fastwarp_reg::recipe::{SynMetric, SynRecipe, COHORT_CC_RADIUS};
 use fastwarp_reg::stages::{InitialTransform, StagePlan};
 use fastwarp_reg::transform::ants_io::{with_suffix, COMPOSITE_SUFFIX, INVERSE_COMPOSITE_SUFFIX};
-use fastwarp_reg::transform::{CompositePair, TransformChain, TransformElem};
+use fastwarp_reg::transform::{CompositePair, DisplacementField, TransformChain, TransformElem};
 use fastwarp_reg::{lps_to_ras, ras_to_lps, Grid, Volume};
+use rayon::prelude::*;
 
 use crate::bids::Subject;
 use crate::derivatives;
@@ -28,6 +29,10 @@ use crate::options::RunOptions;
 use crate::stages::Stage;
 
 pub const SNAP_MARGIN_MIN_MM: f64 = 30.0;
+const CROP_EPS: f64 = 1e-6;
+const ZERO_CORRECTION_MM: f64 = 1e-6;
+const SPACING_TOL: f64 = 1e-6;
+const CORRECTION_CHUNK: usize = 1 << 18;
 pub const SNAP_WINSORIZE: (f32, f32) = (0.005, 0.995);
 pub const SNAP_RANDOM_SEED: u32 = fastwarp_reg::linear::COHORT_RANDOM_SEED;
 
@@ -180,8 +185,8 @@ pub fn crop_box(
     let mut start = [0usize; 3];
     let mut count = [0usize; 3];
     for a in 0..3 {
-        let s = ilo[a].floor().max(0.0);
-        let e = ihi[a].ceil().min(size[a] as f64 - 1.0);
+        let s = (ilo[a] + 0.5 - CROP_EPS).ceil().max(0.0);
+        let e = (ihi[a] - 0.5 + CROP_EPS).floor().min(size[a] as f64 - 1.0);
         if !(s.is_finite() && e.is_finite()) || e < s {
             return None;
         }
@@ -189,6 +194,118 @@ pub fn crop_box(
         count[a] = (e - s) as usize + 1;
     }
     Some((start, count))
+}
+
+fn is_affine(chain: &TransformChain) -> bool {
+    chain
+        .queue()
+        .iter()
+        .all(|e| matches!(e, TransformElem::Affine(_)))
+}
+
+fn correction_is_zero(record: &Record) -> PipelineResult<bool> {
+    Ok(landmarks(record)?
+        .iter()
+        .all(|l| (0..3).all(|a| (l.source[a] - l.target[a]).abs() < ZERO_CORRECTION_MM)))
+}
+
+pub fn hardened_spacing(moving: &Grid, fixed: &Grid) -> [f64; 3] {
+    let floor = fixed
+        .spacing()
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    moving.spacing().map(|s| {
+        if s < floor * (1.0 - SPACING_TOL) {
+            floor
+        } else {
+            s
+        }
+    })
+}
+
+pub fn folded_grid(subject: &Grid, to_world: &TransformChain) -> Option<Grid> {
+    if !is_affine(to_world) {
+        return None;
+    }
+    let origin = to_world.apply(subject.origin());
+    let mut spacing = [0.0; 3];
+    let mut direction = [[0.0; 3]; 3];
+    for a in 0..3 {
+        let mut idx = [0.0; 3];
+        idx[a] = 1.0;
+        let p = to_world.apply(subject.index_to_point(idx));
+        let col: [f64; 3] = std::array::from_fn(|r| p[r] - origin[r]);
+        let n = col.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !(n.is_finite() && n > 0.0) {
+            return None;
+        }
+        spacing[a] = n;
+        for r in 0..3 {
+            direction[r][a] = col[r] / n;
+        }
+    }
+    for a in 0..3 {
+        for b in (a + 1)..3 {
+            let dot: f64 = (0..3).map(|r| direction[r][a] * direction[r][b]).sum();
+            if dot.abs() > 1e-6 {
+                return None;
+            }
+        }
+    }
+    Grid::new(subject.size(), spacing, origin, direction).ok()
+}
+
+pub fn resampled_grid(
+    subject: &Grid,
+    to_world: &TransformChain,
+    spacing: [f64; 3],
+) -> PipelineResult<Grid> {
+    let size = subject.size();
+    let frame = Grid::new(size, spacing, subject.origin(), subject.direction())
+        .map_err(|e| fail(format!("refine: the Snap image grid: {e}")))?;
+    let positions = |a: usize| -> Vec<f64> {
+        let n = size[a];
+        std::iter::once(-0.5)
+            .chain((0..n).map(|v| v as f64))
+            .chain(std::iter::once(n as f64 - 0.5))
+            .collect()
+    };
+    let axes: [Vec<f64>; 3] = std::array::from_fn(positions);
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for face in 0..3 {
+        let (b, c) = ((face + 1) % 3, (face + 2) % 3);
+        for side in [-0.5, size[face] as f64 - 0.5] {
+            for &u in &axes[b] {
+                for &v in &axes[c] {
+                    let mut idx = [0.0; 3];
+                    idx[face] = side;
+                    idx[b] = u;
+                    idx[c] = v;
+                    let w = to_world.apply(subject.index_to_point(idx));
+                    if !w.iter().all(|x| x.is_finite()) {
+                        continue;
+                    }
+                    let q = frame.point_to_index(w);
+                    for a in 0..3 {
+                        lo[a] = lo[a].min(q[a]);
+                        hi[a] = hi[a].max(q[a]);
+                    }
+                }
+            }
+        }
+    }
+    if !lo.iter().chain(hi.iter()).all(|v| v.is_finite()) {
+        return Err(fail(
+            "refine: Snap: the automatic transform maps the image to no finite point",
+        ));
+    }
+    let count: [usize; 3] =
+        std::array::from_fn(|a| ((hi[a] - lo[a] - CROP_EPS).ceil().max(1.0)) as usize);
+    let origin = frame.index_to_point(lo.map(|v| v + 0.5));
+    Grid::new(count, spacing, origin, subject.direction())
+        .map_err(|e| fail(format!("refine: the Snap image grid: {e}")))
 }
 
 fn sub_grid(grid: &Grid, start: [usize; 3], count: [usize; 3]) -> PipelineResult<Grid> {
@@ -223,12 +340,34 @@ pub(crate) fn moving_chain(
             "refine: E_REFINE_solve: the landmark system has no finite solution ({e})"
         ))
     })?;
-    let u = field
-        .evaluate_grid(grid)
-        .and_then(|u| u.to_displacement_field())
-        .map_err(|e| fail(format!("refine: evaluating the correction: {e}")))?;
-    chain.push(TransformElem::DisplacementField(u));
+    chain.push(TransformElem::DisplacementField(correction_on(
+        &field, grid,
+    )?));
     Ok(chain)
+}
+
+fn correction_on(field: &LandmarkField, grid: &Grid) -> PipelineResult<DisplacementField> {
+    let [nx, ny, nz] = grid.size();
+    let plane = nx * ny;
+    let slabs = (CORRECTION_CHUNK / plane.max(1)).clamp(1, nz.max(1));
+    let mut data = vec![0.0f32; grid.num_voxels() * 3];
+    data.par_chunks_mut(3 * plane * slabs)
+        .enumerate()
+        .try_for_each(|(chunk, out)| {
+            let k0 = chunk * slabs;
+            let nk = out.len() / (3 * plane);
+            let origin = grid.index_to_point([0.0, 0.0, k0 as f64]);
+            let part = Grid::new([nx, ny, nk], grid.spacing(), origin, grid.direction())
+                .map_err(|e| e.to_string())?;
+            let values = field.evaluate_grid(&part).map_err(|e| e.to_string())?;
+            for (o, u) in out.as_chunks_mut::<3>().0.iter_mut().zip(values.data()) {
+                *o = u.map(|v| v as f32);
+            }
+            Ok::<(), String>(())
+        })
+        .map_err(|e| fail(format!("refine: evaluating the correction: {e}")))?;
+    DisplacementField::new(*grid, data)
+        .map_err(|e| fail(format!("refine: evaluating the correction: {e}")))
 }
 
 fn load(path: &Path) -> PipelineResult<Volume<f64>> {
@@ -249,6 +388,7 @@ pub(crate) fn prepare(
     fixed: &Volume<f64>,
     moving_source: &Volume<f64>,
     automatic: &TransformChain,
+    to_world: &TransformChain,
 ) -> PipelineResult<Prepared> {
     let affected = affected(record, mode);
     let Some(&last) = affected.last() else {
@@ -257,24 +397,45 @@ pub(crate) fn prepare(
         ));
     };
     let full = *fixed.grid();
-    let (fixed, grid) = match mode {
-        SnapMode::AllCorrections => (fixed.clone(), full),
+    let spacing = hardened_spacing(moving_source.grid(), &full);
+    let keeps_spacing = spacing == moving_source.grid().spacing();
+    let folded = if keeps_spacing && is_affine(automatic) && correction_is_zero(record)? {
+        folded_grid(moving_source.grid(), to_world)
+    } else {
+        None
+    };
+    let hardened = match folded {
+        Some(g) => g,
+        None => resampled_grid(moving_source.grid(), to_world, spacing)?,
+    };
+    let (fixed, grid, start) = match mode {
+        SnapMode::AllCorrections => (fixed.clone(), hardened, [0; 3]),
         SnapMode::LastCorrection => {
             let c = &record.corrections[last];
             let margin = c.radius_mm.max(SNAP_MARGIN_MIN_MM);
-            let (start, count) = crop_box(&full, &c.target, margin).ok_or_else(|| {
+            let outside = || {
                 fail(format!(
                     "refine: Snap: the correction {} lies outside the image",
                     c.name
                 ))
-            })?;
-            let grid = sub_grid(&full, start, count)?;
-            (crop_volume(fixed, start, grid)?, grid)
+            };
+            let (fs, fc) = crop_box(&full, &c.target, margin).ok_or_else(outside)?;
+            let (ms, mc) = crop_box(&hardened, &c.target, margin).ok_or_else(outside)?;
+            let fgrid = sub_grid(&full, fs, fc)?;
+            (
+                crop_volume(fixed, fs, fgrid)?,
+                sub_grid(&hardened, ms, mc)?,
+                ms,
+            )
         }
     };
-    let chain = moving_chain(record, automatic, &grid)?;
-    let moving = apply_chain(moving_source, &grid, &chain, Interpolation::Linear, 0.0)
-        .map_err(|e| fail(format!("refine: resampling the Snap image: {e}")))?;
+    let moving = if folded.is_some() {
+        crop_volume(moving_source, start, grid)?
+    } else {
+        let chain = moving_chain(record, automatic, &grid)?;
+        apply_chain(moving_source, &grid, &chain, Interpolation::Linear, 0.0)
+            .map_err(|e| fail(format!("refine: resampling the Snap image: {e}")))?
+    };
     Ok(Prepared {
         fixed,
         moving,
@@ -335,14 +496,24 @@ pub(crate) fn snap_with(
     } else {
         (&files.forward, &files.inverse)
     };
-    let (fixed_path, moving_path, automatic) = match record.frame {
-        Frame::Template => (images.template, images.subject, read_chain(fwd)?),
-        Frame::Native => (images.subject, images.template, read_chain(inv)?),
+    let (fixed_path, moving_path, automatic, to_world) = match record.frame {
+        Frame::Template => (
+            images.template,
+            images.subject,
+            read_chain(fwd)?,
+            read_chain(inv)?,
+        ),
+        Frame::Native => (
+            images.subject,
+            images.template,
+            read_chain(inv)?,
+            read_chain(fwd)?,
+        ),
     };
     let fixed = load(fixed_path)?;
     let moving_source = load(moving_path)?;
-    let prepared = prepare(&record, mode, &fixed, &moving_source, &automatic)?;
-    drop((fixed, moving_source));
+    let prepared = prepare(&record, mode, &fixed, &moving_source, &automatic, &to_world)?;
+    drop((fixed, moving_source, automatic, to_world));
     let grid = prepared.fixed.grid().size();
     let out = register(&snap_plan(), &prepared.fixed, &prepared.moving, cancel)?;
     let moved = moved_targets(&record, &prepared.affected, &out.pair.inverse)?;
@@ -441,6 +612,26 @@ fn register_ants(
     out
 }
 
+pub(crate) fn snap_capacity_gate(
+    requested: crate::reg_backend::RegBackend,
+    fixed_dims: [usize; 3],
+    moving_dims: [usize; 3],
+    caps: Option<&fastwarp_gpu::CapacityCaps>,
+) -> Result<bool, String> {
+    let Some(caps) = caps else {
+        return Ok(false);
+    };
+    match fastwarp_gpu::plan_capacity_pair(fixed_dims, moving_dims, 1, caps) {
+        Ok(_) => Ok(false),
+        Err(_) if requested == crate::reg_backend::RegBackend::Auto => Ok(true),
+        Err(e) => Err(format!(
+            "the GPU cannot hold the Snap images (fixed {fixed_dims:?}, moving {moving_dims:?} voxels): {e}; \
+             use the mode Last correction, which registers a region around the last correction, \
+             or set the normalization backend to auto or ants so that Snap runs on antsRegistration"
+        )),
+    }
+}
+
 pub fn snap_changes(
     sub: &Subject,
     opts: &RunOptions,
@@ -460,15 +651,14 @@ pub fn snap_changes(
             return register_ants(sub, opts, fixed, moving, cancel);
         };
         let caps = engine.capacity_caps();
-        match crate::reg_backend::capacity_gate(
+        match snap_capacity_gate(
             choice.requested,
             fixed.grid().size(),
-            1,
+            moving.grid().size(),
             caps.as_ref(),
-            None,
         ) {
-            Ok(Some(_)) => return register_ants(sub, opts, fixed, moving, cancel),
-            Ok(None) => {}
+            Ok(true) => return register_ants(sub, opts, fixed, moving, cancel),
+            Ok(false) => {}
             Err(e) => return Err(fail(format!("refine: E_REG_BACKEND: Snap: {e}"))),
         }
         let out = crate::reg_backend::with_worker_threads(opts.ants_max_threads, || {

@@ -245,11 +245,11 @@ fn the_crop_box_holds_the_points_and_the_margin_inside_the_image() {
     let g = Grid::new([10, 10, 10], [1.0; 3], [0.0; 3], IDENTITY3).unwrap();
     assert_eq!(
         crop_box(&g, &[[-2.0, -3.0, 4.0]], 1.0),
-        Some(([1, 2, 3], [3, 3, 3]))
+        Some(([2, 3, 4], [1, 1, 1]))
     );
     assert_eq!(
         crop_box(&g, &[[-2.0, -3.0, 4.0], [-4.0, -3.5, 4.0]], 1.0),
-        Some(([1, 2, 3], [5, 4, 3]))
+        Some(([2, 3, 4], [3, 2, 1]))
     );
     assert_eq!(
         crop_box(&g, &[[-1.0, -1.0, 1.0]], 30.0),
@@ -257,10 +257,198 @@ fn the_crop_box_holds_the_points_and_the_margin_inside_the_image() {
     );
     assert_eq!(
         crop_box(&g, &[[-2.3, -3.0, 4.0]], 1.0),
-        Some(([1, 2, 3], [4, 3, 3]))
+        Some(([2, 3, 4], [1, 1, 1]))
     );
+    assert_eq!(crop_box(&g, &[[-2.0, -3.0, 4.0]], 0.2), None);
     assert_eq!(crop_box(&g, &[[50.0, 50.0, 50.0]], 1.0), None);
     assert_eq!(crop_box(&g, &[], 1.0), None);
+}
+
+fn rot_z(deg: f64) -> [[f64; 3]; 3] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+}
+
+fn rot_x(deg: f64) -> [[f64; 3]; 3] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+}
+
+const FLIP: [f64; 3] = [-1.0, -1.0, 1.0];
+
+fn slicer_grid(size: [usize; 3], spacing: f64, origin_ras: [f64; 3], rot: [[f64; 3]; 3]) -> Grid {
+    let direction = std::array::from_fn(|r| std::array::from_fn(|c| FLIP[r] * rot[r][c]));
+    Grid::new(size, [spacing; 3], ras_to_lps(origin_ras), direction).unwrap()
+}
+
+fn ras_affine(m: [[f64; 3]; 3], t: [f64; 3]) -> TransformChain {
+    let matrix = std::array::from_fn(|r| std::array::from_fn(|c| FLIP[r] * m[r][c] * FLIP[c]));
+    let a = AffineTransform::new(matrix, ras_to_lps(t), [0.0; 3]);
+    TransformChain::from_queue(vec![TransformElem::Affine(a)])
+}
+
+fn ras_affine_inverse(m: [[f64; 3]; 3], t: [f64; 3]) -> TransformChain {
+    let mt: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| m[c][r]));
+    let back: [f64; 3] = std::array::from_fn(|r| -(0..3).map(|c| mt[r][c] * t[c]).sum::<f64>());
+    ras_affine(mt, back)
+}
+
+#[test]
+fn the_crop_keeps_the_voxels_that_lie_wholly_inside_the_region_as_slicer_does() {
+    let flat = slicer_grid([40; 3], 1.0, [0.0; 3], IDENTITY3);
+    let rotated = slicer_grid([40; 3], 1.5, [3.0, -2.0, 1.0], rot_z(10.0));
+    let cases = [
+        (&flat, 9.9, 25.9, [11; 3], [15; 3]),
+        (&flat, 10.5, 26.5, [11; 3], [16; 3]),
+        (&flat, 10.6, 26.4, [12; 3], [14; 3]),
+        (&rotated, 9.9, 25.9, [7, 6, 7], [11, 12, 10]),
+        (&rotated, 10.1, 26.4, [7, 6, 7], [12, 12, 10]),
+        (&rotated, 10.5, 25.9, [7, 7, 7], [11, 10, 10]),
+        (&rotated, 10.6, 26.6, [7, 7, 7], [12, 11, 10]),
+    ];
+    for (g, lo, hi, start, count) in cases {
+        let centre = [(lo + hi) / 2.0; 3];
+        assert_eq!(
+            crop_box(g, &[centre], (hi - lo) / 2.0),
+            Some((start, count)),
+            "region {lo}..{hi}"
+        );
+    }
+}
+
+#[test]
+fn a_warped_automatic_resamples_on_the_subject_lattice_over_its_mapped_bounds_as_slicer_does() {
+    let subject = slicer_grid([30, 32, 34], 1.5, [3.0, -2.0, 1.0], rot_z(10.0));
+    let turned = resampled_grid(
+        &subject,
+        &ras_affine(rot_x(20.0), [4.0, -3.0, 2.0]),
+        subject.spacing(),
+    )
+    .unwrap();
+    assert_eq!(turned.size(), [33, 42, 45]);
+    assert_eq!(turned.direction(), subject.direction());
+    assert_eq!(turned.spacing(), subject.spacing());
+    let want = [6.593077363722426, -22.89852343853118, 2.0037214209596277];
+    assert!(
+        dist(lps_to_ras(turned.origin()), want) < 1e-6,
+        "{:?}",
+        turned.origin()
+    );
+    let squeeze = [
+        [1.0 / 1.1, 0.0, 0.0],
+        [0.0, 1.0 / 1.05, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let shrunk =
+        resampled_grid(&subject, &ras_affine(squeeze, [0.0; 3]), subject.spacing()).unwrap();
+    assert_eq!(shrunk.size(), [28, 31, 34]);
+    let want = [2.782579454834073, -1.8633911119180442, 1.0];
+    assert!(
+        dist(lps_to_ras(shrunk.origin()), want) < 1e-4,
+        "{:?}",
+        shrunk.origin()
+    );
+}
+
+fn index_coded(g: Grid) -> Volume<f64> {
+    let data = (0..g.num_voxels())
+        .map(|i| {
+            let [a, b, c] = g.ijk(i);
+            (a + 100 * b + 10000 * c) as f64
+        })
+        .collect();
+    Volume::from_vec(g, data).unwrap()
+}
+
+#[test]
+fn a_rigid_automatic_folds_into_the_subject_grid_and_keeps_its_voxels() {
+    let subject = slicer_grid([70, 72, 74], 1.5, [3.0, -2.0, 1.0], rot_z(10.0));
+    let (m, t) = (rot_x(20.0), [4.0, -3.0, 2.0]);
+    let to_world = ras_affine(m, t);
+    let automatic = ras_affine_inverse(m, t);
+    let folded = folded_grid(&subject, &to_world).unwrap();
+    assert_eq!(folded.size(), subject.size());
+    for idx in [[0.0; 3], [3.0, 7.0, 11.0], [69.0, 71.0, 73.0]] {
+        let a = folded.index_to_point(idx);
+        let b = to_world.apply(subject.index_to_point(idx));
+        assert!(dist(a, b) < 1e-9, "{idx:?}: {a:?} vs {b:?}");
+    }
+    let shear = [[1.0, 0.3, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    assert!(folded_grid(&subject, &ras_affine(shear, [0.0; 3])).is_none());
+    let source = index_coded(subject);
+    let fixed = Volume::zeros(Grid::new([140; 3], [1.0; 3], [-70.0; 3], IDENTITY3).unwrap());
+    let centre = lps_to_ras(to_world.apply(subject.index_to_point([35.0, 36.0, 37.0])));
+    let r = record(vec![corr("p", 4.0, &[centre])], 0.1);
+    let p = prepare(
+        &r,
+        SnapMode::LastCorrection,
+        &fixed,
+        &source,
+        &automatic,
+        &to_world,
+    )
+    .unwrap();
+    let (_, count) = crop_box(fixed.grid(), &[centre], SNAP_MARGIN_MIN_MM).unwrap();
+    assert_eq!(p.fixed.grid().size(), count);
+    let mg = *p.moving.grid();
+    assert_eq!(mg.spacing(), folded.spacing());
+    assert!(mg.size().iter().zip(subject.size()).all(|(a, b)| *a < b));
+    for i in [0, mg.num_voxels() / 3, mg.num_voxels() - 1] {
+        let w = mg.index_to_point(mg.ijk(i).map(|v| v as f64));
+        let q = subject.point_to_index(automatic.apply(w));
+        let k = q.map(|v| v.round());
+        assert!((0..3).all(|a| (q[a] - k[a]).abs() < 1e-6), "{q:?}");
+        let want = source.data()[subject.linear_index(k[0] as usize, k[1] as usize, k[2] as usize)];
+        assert_eq!(p.moving.data()[i], want);
+    }
+}
+
+#[test]
+fn a_warped_automatic_crops_the_resampled_subject_in_its_own_lattice() {
+    let subject = slicer_grid([20, 22, 24], 1.5, [3.0, -2.0, 1.0], rot_z(10.0));
+    let fg = Grid::new([12; 3], [10.0; 3], [-60.0; 3], IDENTITY3).unwrap();
+    let field = |d: f64| {
+        TransformChain::from_queue(vec![TransformElem::DisplacementField(
+            DisplacementField::from_fn(fg, move |_| [d, 0.0, 0.0]),
+        )])
+    };
+    let (automatic, to_world) = (field(0.75), field(-0.75));
+    let source = index_coded(subject);
+    let fixed = Volume::zeros(Grid::new([80; 3], [1.0; 3], [-40.0; 3], IDENTITY3).unwrap());
+    let centre = lps_to_ras(to_world.apply(subject.index_to_point([10.0, 11.0, 12.0])));
+    let r = record(vec![corr("p", 4.0, &[centre])], 0.1);
+    let p = prepare(
+        &r,
+        SnapMode::LastCorrection,
+        &fixed,
+        &source,
+        &automatic,
+        &to_world,
+    )
+    .unwrap();
+    let hardened = resampled_grid(&subject, &to_world, subject.spacing()).unwrap();
+    let (start, count) = crop_box(&hardened, &[centre], SNAP_MARGIN_MIN_MM).unwrap();
+    let mg = *p.moving.grid();
+    assert_eq!(mg.size(), count);
+    assert_eq!(mg.direction(), subject.direction());
+    assert_eq!(mg.spacing(), subject.spacing());
+    assert!(
+        dist(
+            mg.origin(),
+            hardened.index_to_point(start.map(|v| v as f64))
+        ) < 1e-9
+    );
+    let all = prepare(
+        &r,
+        SnapMode::AllCorrections,
+        &fixed,
+        &source,
+        &automatic,
+        &to_world,
+    )
+    .unwrap();
+    assert_eq!(all.moving.grid().size(), hardened.size());
+    assert_eq!(all.fixed.grid().size(), [80; 3]);
 }
 
 #[test]
@@ -283,7 +471,8 @@ fn last_correction_is_the_last_one_with_points_and_all_takes_every_one() {
     assert!(affected(&r, SnapMode::LastCorrection).is_empty());
     let g = grid();
     let v = Volume::zeros(g);
-    let Err(e) = prepare(&r, SnapMode::AllCorrections, &v, &v, &TransformChain::new()) else {
+    let none = TransformChain::new();
+    let Err(e) = prepare(&r, SnapMode::AllCorrections, &v, &v, &none, &none) else {
         panic!("Snap without corrections must fail");
     };
     assert!(
@@ -307,17 +496,37 @@ fn the_moving_image_shows_the_subject_through_the_correction() {
     let mut c = corr("p", 15.0, &[t]);
     c.source = vec![s];
     let r = record(vec![c], 0.0);
-    let shift = AffineTransform::new(IDENTITY3, [0.5, 0.0, 0.0], [0.0; 3]);
+    let shift = AffineTransform::new(IDENTITY3, [1.0, 0.0, 0.0], [0.0; 3]);
+    let back = AffineTransform::new(IDENTITY3, [-1.0, 0.0, 0.0], [0.0; 3]);
     let auto = TransformChain::from_queue(vec![TransformElem::Affine(shift)]);
-    let p = prepare(&r, SnapMode::AllCorrections, &source, &source, &auto).unwrap();
+    let to_world = TransformChain::from_queue(vec![TransformElem::Affine(back)]);
+    let p = prepare(
+        &r,
+        SnapMode::AllCorrections,
+        &source,
+        &source,
+        &auto,
+        &to_world,
+    )
+    .unwrap();
     assert_eq!(p.affected, vec![0]);
+    let mg = *p.moving.grid();
+    assert_eq!(mg.size(), [12, 12, 12]);
     let q = ras_to_lps(t);
-    let idx = g.point_to_index(q).map(|v| v.round() as usize);
-    let got = p.moving.data()[g.linear_index(idx[0], idx[1], idx[2])];
+    let idx = mg.point_to_index(q).map(|v| v.round() as usize);
+    let got = p.moving.data()[mg.linear_index(idx[0], idx[1], idx[2])];
     let ls = ras_to_lps(s);
-    let want = 3.0 * (ls[0] + 0.5) - 2.0 * ls[1] + 0.5 * ls[2];
+    let want = 3.0 * (ls[0] + 1.0) - 2.0 * ls[1] + 0.5 * ls[2];
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
-    let last = prepare(&r, SnapMode::LastCorrection, &source, &source, &auto).unwrap();
+    let last = prepare(
+        &r,
+        SnapMode::LastCorrection,
+        &source,
+        &source,
+        &auto,
+        &to_world,
+    )
+    .unwrap();
     assert_eq!(last.fixed.grid().size(), [12, 12, 12]);
 }
 
@@ -561,4 +770,157 @@ fn a_snap_mark_from_the_view_is_kept_and_an_old_one_follows_its_points() {
     assert_eq!(from_view.corrections[0].snap, fresh.snap);
     assert_eq!(from_view.version, RECORD_VERSION);
     assert_eq!(from_view.snapped(), 1);
+}
+
+#[test]
+fn a_moving_image_finer_than_the_fixed_one_is_resampled_at_the_fixed_spacing() {
+    let fine = slicer_grid([60, 64, 68], 0.5, [3.0, -2.0, 1.0], rot_z(10.0));
+    let fixed_grid = Grid::new([80; 3], [1.0; 3], [-40.0; 3], IDENTITY3).unwrap();
+    assert_eq!(hardened_spacing(&fine, &fixed_grid), [1.0; 3]);
+    let coarse = slicer_grid([20, 22, 24], 1.5, [3.0, -2.0, 1.0], rot_z(10.0));
+    assert_eq!(hardened_spacing(&coarse, &fixed_grid), [1.5; 3]);
+    let (m, t) = (rot_x(20.0), [4.0, -3.0, 2.0]);
+    let to_world = ras_affine(m, t);
+    let automatic = ras_affine_inverse(m, t);
+    let g = resampled_grid(&fine, &to_world, [1.0; 3]).unwrap();
+    let same = resampled_grid(&fine, &to_world, fine.spacing()).unwrap();
+    assert_eq!(g.direction(), fine.direction());
+    for a in 0..3 {
+        let span = g.size()[a] as f64;
+        let fine_span = same.size()[a] as f64 * 0.5;
+        assert!(
+            (span - fine_span).abs() <= 1.0,
+            "{a}: {span} vs {fine_span}"
+        );
+    }
+    let source = index_coded(fine);
+    let fixed = Volume::zeros(fixed_grid);
+    let centre = lps_to_ras(to_world.apply(fine.index_to_point([30.0, 32.0, 34.0])));
+    let r = record(vec![corr("p", 4.0, &[centre])], 0.1);
+    let all = prepare(
+        &r,
+        SnapMode::AllCorrections,
+        &fixed,
+        &source,
+        &automatic,
+        &to_world,
+    )
+    .unwrap();
+    assert_eq!(all.moving.grid().spacing(), [1.0; 3]);
+    assert_eq!(all.moving.grid().direction(), fine.direction());
+    assert_eq!(all.moving.grid().size(), g.size());
+    assert!(all.moving.grid().num_voxels() * 4 < source.grid().num_voxels());
+}
+
+#[test]
+fn a_correction_below_a_micrometre_counts_as_none_and_keeps_the_fold() {
+    let subject = slicer_grid([70, 72, 74], 1.5, [3.0, -2.0, 1.0], rot_z(10.0));
+    let (m, t) = (rot_x(20.0), [4.0, -3.0, 2.0]);
+    let to_world = ras_affine(m, t);
+    let automatic = ras_affine_inverse(m, t);
+    let source = index_coded(subject);
+    let fixed = Volume::zeros(Grid::new([140; 3], [1.0; 3], [-70.0; 3], IDENTITY3).unwrap());
+    let centre = lps_to_ras(to_world.apply(subject.index_to_point([35.0, 36.0, 37.0])));
+    let mut c = corr("p", 4.0, &[centre]);
+    c.source = vec![[centre[0] + 1e-9, centre[1], centre[2]]];
+    let r = record(vec![c.clone()], 0.1);
+    assert!(correction_is_zero(&r).unwrap());
+    let p = prepare(
+        &r,
+        SnapMode::AllCorrections,
+        &fixed,
+        &source,
+        &automatic,
+        &to_world,
+    )
+    .unwrap();
+    assert_eq!(p.moving.data(), source.data());
+    c.source = vec![[centre[0] + 0.01, centre[1], centre[2]]];
+    assert!(!correction_is_zero(&record(vec![c], 0.1)).unwrap());
+}
+
+#[test]
+fn the_snap_memory_check_plans_both_images_and_names_the_snap_remedy() {
+    use crate::reg_backend::RegBackend;
+    assert_eq!(
+        snap_capacity_gate(RegBackend::Wgpu, [8; 3], [8; 3], None),
+        Ok(false)
+    );
+    let roomy = fastwarp_gpu::CapacityCaps {
+        max_storage_buffer_binding_size: u64::MAX,
+        memory_budget: u64::MAX,
+    };
+    let need = fastwarp_gpu::plan_capacity_pair([16; 3], [16; 3], 1, &roomy)
+        .unwrap()
+        .level_total_bytes;
+    let just = fastwarp_gpu::CapacityCaps {
+        memory_budget: need,
+        ..roomy
+    };
+    assert_eq!(
+        snap_capacity_gate(RegBackend::Wgpu, [16; 3], [16; 3], Some(&just)),
+        Ok(false)
+    );
+    assert_eq!(
+        snap_capacity_gate(RegBackend::Auto, [16; 3], [40; 3], Some(&just)),
+        Ok(true)
+    );
+    let e = snap_capacity_gate(RegBackend::Wgpu, [16; 3], [40; 3], Some(&just)).unwrap_err();
+    assert!(
+        e.contains("moving [40, 40, 40]") && e.contains("Last correction"),
+        "{e}"
+    );
+    assert!(!e.contains("--norm-isotropic-mm"), "{e}");
+}
+
+#[test]
+fn the_correction_field_equals_the_grid_evaluation_slab_by_slab() {
+    use fastwarp_reg::landmark::{FitOptions, Landmark, LandmarkField};
+    let landmarks: Vec<Landmark> = (0..60)
+        .map(|n| {
+            let f = n as f64;
+            let target = [
+                -30.0 + 1.1 * f,
+                25.0 * (0.3 * f).sin(),
+                18.0 * (0.17 * f).cos(),
+            ];
+            Landmark {
+                target,
+                source: [
+                    target[0] + 0.8 * (0.5 * f).sin(),
+                    target[1] - 0.6,
+                    target[2] + 0.4 * (0.2 * f).cos(),
+                ],
+                radius: 3.0 + (n % 7) as f64,
+            }
+        })
+        .collect();
+    let (field, _) = LandmarkField::fit(&landmarks, &FitOptions::new(0.1)).unwrap();
+    for grid in [
+        slicer_grid([70, 72, 74], 1.5, [3.0, -2.0, 1.0], rot_z(10.0)),
+        Grid::new(
+            [700, 400, 3],
+            [0.2, 0.3, 4.0],
+            [-70.0, -60.0, -4.0],
+            IDENTITY3,
+        )
+        .unwrap(),
+    ] {
+        let ours = correction_on(&field, &grid).unwrap();
+        let whole = field.evaluate_grid(&grid).unwrap();
+        assert_eq!(ours.grid(), &grid);
+        let mut worst = 0.0f64;
+        for (o, w) in ours.data().as_chunks::<3>().0.iter().zip(whole.data()) {
+            for a in 0..3 {
+                worst = worst.max((o[a] as f64 - w[a]).abs());
+            }
+        }
+        let peak = whole
+            .data()
+            .iter()
+            .flatten()
+            .fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(peak > 0.1, "{peak}");
+        assert!(worst <= 1e-6 * peak.max(1.0), "{worst}");
+    }
 }
