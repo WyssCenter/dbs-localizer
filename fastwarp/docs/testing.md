@@ -219,16 +219,18 @@ this documentation were run on an Intel Arc 140V laptop GPU.
 | Linux x86_64, manylinux 2.28 | `ubuntu-latest` | yes |
 | Linux aarch64, manylinux 2.28 | `ubuntu-24.04-arm` | yes |
 | macOS arm64 | `macos-latest` | yes |
-| macOS x86_64 | `macos-latest`, cross-built | no |
+| macOS x86_64 | `macos-latest`, cross-built | import and namespace tests, on `macos-15-intel` |
 | Windows x86_64 | `windows-latest` | yes |
 
-Each tested wheel is installed on its runner with Python 3.11, the oldest supported version, and
-the Python tests run twice: with the locked NumPy and with NumPy 2.0.2 (`ci/numpy-floor.txt`),
-the oldest supported NumPy. Python 3.12 is not tested separately. The workflow sets up no
-software GPU, so the GPU tests run only where the runner offers a hardware adapter and skip
-otherwise. Whether GitHub's `windows-latest`, `macos-latest` and Linux runners offer a hardware
-GPU adapter to Vulkan or Metal is not documented in this repository; `pytest -rs` in the workflow
-log lists the GPU tests that were skipped on each run.
+Each tested wheel is installed on its runner with Python 3.11, the oldest supported version, and the
+Python tests run twice: with the locked NumPy and with NumPy 1.26.4 (`ci/numpy-floor.txt`), the
+oldest supported NumPy. The macOS x86_64 wheel is installed on an Intel runner with Python 3.11; it
+is imported and the namespace tests run with the locked NumPy and with NumPy 1.26.4. Python 3.12 is
+not tested separately. The workflow sets up no software GPU, so the GPU tests run only where the
+runner offers a hardware adapter and skip otherwise. Whether GitHub's `windows-latest`,
+`macos-latest` and Linux runners offer a hardware GPU adapter to Vulkan or Metal is not documented
+in this repository; `pytest -rs` in the workflow log lists the GPU tests that were skipped on each
+run.
 
 ## Building the documentation
 

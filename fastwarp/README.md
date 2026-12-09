@@ -41,7 +41,7 @@ The first line is for pip, the second for a uv project (`uv pip install fastwarp
 an existing environment). Wheels are published on PyPI and attached to each
 [GitHub release](https://github.com/WyssCenter/fastwarp/releases) for Linux (x86_64, aarch64),
 macOS (Apple silicon, Intel) and Windows (x86_64), for Python 3.11 and later. FastWarp needs
-NumPy 2.0 or later and a GPU; [ANTsPy](https://github.com/ANTsX/ANTsPy) (`pip install antspyx` or
+NumPy 1.26 or later and a GPU; [ANTsPy](https://github.com/ANTsX/ANTsPy) (`pip install antspyx` or
 `uv add antspyx`; wheels for Python 3.11 to 3.13 on Linux x86_64, macOS and Windows) is optional.
 
 The command line `fastwarp` comes with the Python package. `uv tool install fastwarp` installs

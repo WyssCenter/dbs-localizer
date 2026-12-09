@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-dependencies = ["numpy>=2.0"]
+dependencies = ["numpy>=1.26"]
 authors = [
     { name = "Richard M. Köhler" },
     { name = "Jan Philipp Payonk" },

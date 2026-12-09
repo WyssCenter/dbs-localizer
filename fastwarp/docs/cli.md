@@ -99,7 +99,7 @@ then run it. The check needs the [GitHub CLI](https://cli.github.com/), signed i
 :sync: unix
 
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSfO https://github.com/WyssCenter/fastwarp/releases/download/v0.2.0/fastwarp-installer.sh
+curl --proto '=https' --tlsv1.2 -LsSfO https://github.com/WyssCenter/fastwarp/releases/download/v0.3.0/fastwarp-installer.sh
 gh attestation verify fastwarp-installer.sh --repo WyssCenter/fastwarp \
     --signer-workflow WyssCenter/fastwarp/.github/workflows/wheels.yml
 less fastwarp-installer.sh
@@ -111,7 +111,7 @@ sh fastwarp-installer.sh
 :sync: windows
 
 ```powershell
-Invoke-WebRequest -UseBasicParsing https://github.com/WyssCenter/fastwarp/releases/download/v0.2.0/fastwarp-installer.ps1 -OutFile fastwarp-installer.ps1
+Invoke-WebRequest -UseBasicParsing https://github.com/WyssCenter/fastwarp/releases/download/v0.3.0/fastwarp-installer.ps1 -OutFile fastwarp-installer.ps1
 gh attestation verify fastwarp-installer.ps1 --repo WyssCenter/fastwarp `
     --signer-workflow WyssCenter/fastwarp/.github/workflows/wheels.yml
 notepad fastwarp-installer.ps1
@@ -137,7 +137,7 @@ The one-line form trusts the download without reading or checking it first. Pref
 :sync: unix
 
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/WyssCenter/fastwarp/releases/download/v0.2.0/fastwarp-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/WyssCenter/fastwarp/releases/download/v0.3.0/fastwarp-installer.sh | sh
 ```
 :::
 
@@ -145,7 +145,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/WyssCenter/fastwarp/rel
 :sync: windows
 
 ```powershell
-powershell -ExecutionPolicy ByPass -c "irm https://github.com/WyssCenter/fastwarp/releases/download/v0.2.0/fastwarp-installer.ps1 | iex"
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/WyssCenter/fastwarp/releases/download/v0.3.0/fastwarp-installer.ps1 | iex"
 ```
 :::
 
@@ -252,7 +252,7 @@ or the folder `%LOCALAPPDATA%\Programs\fastwarp` and its user PATH entry (Window
 #### By hand
 
 ```bash
-gh release download v0.2.0 -R WyssCenter/fastwarp -p "fastwarp-x86_64-unknown-linux-gnu.tar.gz*"
+gh release download v0.3.0 -R WyssCenter/fastwarp -p "fastwarp-x86_64-unknown-linux-gnu.tar.gz*"
 sha256sum -c fastwarp-x86_64-unknown-linux-gnu.tar.gz.sha256
 gh attestation verify fastwarp-x86_64-unknown-linux-gnu.tar.gz --repo WyssCenter/fastwarp \
     --signer-workflow WyssCenter/fastwarp/.github/workflows/wheels.yml
