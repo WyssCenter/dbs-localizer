@@ -36,7 +36,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 CASES = ("rbf", "rbf_node", "grid", "curve", "session", "bake", "frame")
-OPTIONAL_CASES = ("quicksyn",)
+OPTIONAL_CASES = ("quicksyn", "snap")
 NEEDS_MAIN_WINDOW = {"bake"}
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = REPO / "tests" / "fixtures" / "warpdrive"
@@ -917,6 +917,314 @@ def case_quicksyn(out: Path):
     }
 
 
+TEMPLATE_REL = "resources/templates/space/MNI152NLin2009bAsym/res-1mm/t1.nii.gz"
+SNAP_RUNS = 3
+SNAP_MODES = ("Last correction", "All corrections")
+SNAP_OBSERVER_GRACE = 15.0
+CASE_SETTINGS = {"timeout": 600.0, "started": 0.0}
+
+
+def snap_definition():
+    import numpy as np
+
+    def rot(axis, deg):
+        a = math.radians(deg)
+        c, s = math.cos(a), math.sin(a)
+        i, j = [k for k in range(3) if k != axis]
+        m = np.eye(3)
+        m[i, i], m[i, j], m[j, i], m[j, j] = c, -s, s, c
+        return m
+
+    a = rot(2, 3.0) @ rot(0, 2.0)
+    return {
+        "template": TEMPLATE_REL,
+        "automatic_forward_lps": {
+            "matrix": a.tolist(),
+            "offset": [2.5, -1.5, 2.0],
+            "rule": "subject point = matrix @ template point + offset, LPS mm",
+        },
+        "stiffness": 0.1,
+        "corrections": [
+            {
+                "name": "point_1",
+                "radius_text": "10.0",
+                "targets_ras": [[12.0, -13.0, -7.0]],
+            },
+            {
+                "name": "point_2",
+                "radius_text": "15.0",
+                "targets_ras": [[-14.0, 4.0, 2.0], [-18.0, -2.0, 6.0]],
+            },
+            {
+                "name": "point_3",
+                "radius_text": "40.0",
+                "targets_ras": [[10.0, 14.0, 6.0]],
+            },
+        ],
+    }
+
+
+def snap_warp_definition():
+    return {
+        "grid": {
+            "origin_ras": [-104.0, -140.0, -80.0],
+            "spacing": 2.0,
+            "size": [105, 141, 101],
+        },
+        "terms": [
+            {
+                "component": 0,
+                "axis": 1,
+                "amplitude": 1.5,
+                "wavelength": 90.0,
+                "phase": 0.0,
+            },
+            {
+                "component": 1,
+                "axis": 2,
+                "amplitude": 1.2,
+                "wavelength": 80.0,
+                "phase": 0.5,
+            },
+            {
+                "component": 2,
+                "axis": 0,
+                "amplitude": 1.0,
+                "wavelength": 70.0,
+                "phase": 1.0,
+            },
+        ],
+        "rule": (
+            "d(p)[component] += amplitude * sin(2 pi p[axis] / wavelength + phase), RAS mm, "
+            "sampled on the grid nodes; the subject is read at the affine of p + d(p)"
+        ),
+    }
+
+
+def snap_warp_node(w):
+    import numpy as np
+    import slicer
+    import vtk
+    from WarpDriveLib.Helpers import GridNodeHelper
+
+    g = w["grid"]
+    size = np.array(g["size"], dtype=int)
+    origin = np.array(g["origin_ras"], dtype=float)
+    spacing = np.array([g["spacing"]] * 3, dtype=float)
+    node = GridNodeHelper.emptyGridTransform(size, origin, spacing, vtk.vtkMatrix4x4())
+    arr = slicer.util.arrayFromGridTransform(node)
+    kk, jj, ii = np.meshgrid(
+        np.arange(size[2]), np.arange(size[1]), np.arange(size[0]), indexing="ij"
+    )
+    p = [
+        origin[0] + spacing[0] * ii,
+        origin[1] + spacing[1] * jj,
+        origin[2] + spacing[2] * kk,
+    ]
+    arr[:] = 0.0
+    for t in w["terms"]:
+        phase = 2.0 * math.pi * p[t["axis"]] / t["wavelength"] + t["phase"]
+        arr[..., t["component"]] += t["amplitude"] * np.sin(phase)
+    slicer.util.arrayFromGridTransformModified(node)
+    return node
+
+
+def automatic_to_parent_ras(d):
+    import numpy as np
+    import vtk
+
+    f = np.diag(FLIP)
+    a = np.asarray(d["automatic_forward_lps"]["matrix"])
+    b = np.asarray(d["automatic_forward_lps"]["offset"])
+    m = np.eye(4)
+    m[:3, :3] = f @ a @ f
+    m[:3, 3] = f @ b
+    inv = np.linalg.inv(m)
+    out = vtk.vtkMatrix4x4()
+    for r in range(4):
+        for c in range(4):
+            out.SetElement(r, c, float(inv[r, c]))
+    return out
+
+
+def snap_targets(d):
+    pts, labels, radii = [], [], []
+    for c in d["corrections"]:
+        for p in c["targets_ras"]:
+            pts.append(p)
+            labels.append(c["name"])
+            radii.append(c["radius_text"])
+    return pts, labels, radii
+
+
+def cli_node_ids():
+    import slicer
+
+    nodes = slicer.util.getNodesByClass("vtkMRMLCommandLineModuleNode")
+    return {n.GetID() for n in nodes}
+
+
+def wait_snap(param, before):
+    import slicer
+
+    timeout = CASE_SETTINGS["timeout"]
+    deadline = CASE_SETTINGS["started"] + timeout - 10.0
+    completed_at = None
+    while time.time() < deadline:
+        slicer.app.processEvents()
+        if json.loads(param.GetParameter("SnapOptions")).get("SnapRun"):
+            return
+        for n in slicer.util.getNodesByClass("vtkMRMLCommandLineModuleNode"):
+            if n.GetID() in before:
+                continue
+            if n.GetStatus() in (n.CompletedWithErrors, n.Cancelled):
+                raise RuntimeError(f"Snap registration ended: {n.GetStatusString()}")
+            if n.GetStatus() == n.Completed and completed_at is None:
+                completed_at = time.time()
+        if (
+            completed_at is not None
+            and time.time() - completed_at > SNAP_OBSERVER_GRACE
+        ):
+            raise RuntimeError(
+                "WarpDrive's Snap observer did not record the result: the registration "
+                f"completed {SNAP_OBSERVER_GRACE:.0f} s ago and SnapRun is still false"
+            )
+        time.sleep(0.05)
+    raise RuntimeError(
+        f"Snap did not finish within the host --timeout of {timeout:.0f} s "
+        "(raise --timeout for this case)"
+    )
+
+
+def slicerants_version():
+    import importlib.util
+
+    spec = importlib.util.find_spec("antsRegistration")
+    root = Path(spec.origin).resolve().parents[3] / "bin"
+    exe = root / (
+        "antsRegistration.exe" if sys.platform == "win32" else "antsRegistration"
+    )
+    try:
+        done = subprocess.run(
+            [str(exe), "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except OSError as e:
+        return f"unavailable: {e}"
+    text = (done.stdout or done.stderr).strip()
+    first = text.splitlines()[0] if text else ""
+    return first.removeprefix("ANTs Version:").strip() or f"exit {done.returncode}"
+
+
+def harness_revision():
+    import hashlib
+
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(REPO), "rev-parse", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+    except OSError:
+        head = ""
+    return {
+        "git_head": head or None,
+        "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+    }
+
+
+def pump(seconds):
+    import slicer
+
+    end = time.perf_counter() + seconds
+    while time.perf_counter() < end:
+        slicer.app.processEvents()
+        time.sleep(0.05)
+
+
+def case_snap(out: Path):
+    import hashlib
+    import importlib.util
+
+    import slicer
+    import WarpDrive
+
+    if importlib.util.find_spec("antsRegistration") is None:
+        raise RuntimeError(
+            "module antsRegistration is missing: install the SlicerANTs extension"
+        )
+    d = snap_definition()
+    path = REPO / TEMPLATE_REL
+    template = slicer.util.loadVolume(str(path), {"name": "template", "show": False})
+    subject = slicer.util.loadVolume(str(path), {"name": "subject", "show": False})
+    to_parent = automatic_to_parent_ras(d)
+    tnode = slicer.mrmlScene.AddNewNodeByClass(
+        "vtkMRMLLinearTransformNode", "automatic"
+    )
+    tnode.SetMatrixTransformToParent(to_parent)
+    subject.SetAndObserveTransformNodeID(tnode.GetID())
+    pts, labels, radii = snap_targets(d)
+    targets = fiducial(pts, "TargetFiducial")
+    for i, (label, radius) in enumerate(zip(labels, radii)):
+        targets.SetNthControlPointLabel(i, label)
+        targets.SetNthControlPointDescription(i, radius)
+    logic = WarpDrive.WarpDriveLogic()
+    param = logic.getParameterNode()
+    logic.setDefaultParameters(param)
+
+    def run_modes():
+        runs = []
+        for mode in SNAP_MODES:
+            for k in range(SNAP_RUNS):
+                for i, p in enumerate(pts):
+                    targets.SetNthControlPointPosition(i, *p)
+                opts = json.loads(param.GetParameter("SnapOptions"))
+                opts["SnapRun"] = False
+                param.SetParameter("SnapOptions", json.dumps(opts))
+                before = cli_node_ids()
+                t0 = time.perf_counter()
+                logic.runSnap(mode, subject.GetID(), template.GetID(), targets.GetID())
+                wait_snap(param, before)
+                seconds = round(time.perf_counter() - t0, 3)
+                runs.append(
+                    {
+                        "mode": mode,
+                        "run": k,
+                        "seconds": seconds,
+                        "labels": [
+                            targets.GetNthControlPointLabel(i) for i in range(len(pts))
+                        ],
+                        "targets_ras": positions(targets),
+                    }
+                )
+                pump(2.0)
+        return runs
+
+    runs = run_modes()
+    warp = snap_warp_definition()
+    tnode.SetAndObserveTransformNodeID(snap_warp_node(warp).GetID())
+    warped_runs = run_modes()
+    em = slicer.app.extensionsManagerModel()
+    meta = dict(em.extensionMetadata("SlicerANTs"))
+    return {
+        "definition": d,
+        "template_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "itk_threads": os.environ.get("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS"),
+        "initial_targets_ras": pts,
+        "runs": runs,
+        "warped": {"automatic_warp_ras": warp, "runs": warped_runs},
+        "slicerants_revision": str(meta.get("revision", "")),
+        "slicerants_archive": str(meta.get("archivename", "")),
+        "slicerants_ants_version": slicerants_version(),
+        "harness": harness_revision(),
+    }
+
+
 def versions():
     import slicer
 
@@ -943,7 +1251,11 @@ def slicer_main(argv):
     p = argparse.ArgumentParser()
     p.add_argument("--case", required=True, choices=CASES + OPTIONAL_CASES)
     p.add_argument("--out", required=True)
+    p.add_argument("--timeout", type=float, default=600.0)
+    p.add_argument("--started", type=float, default=None)
     a, _ = p.parse_known_args(argv)
+    CASE_SETTINGS["timeout"] = a.timeout
+    CASE_SETTINGS["started"] = a.started if a.started is not None else time.time()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -1023,6 +1335,7 @@ def run_case(slicer: Path, case: str, out: Path, timeout: float) -> dict:
         argv.append("--no-main-window")
     script = str(Path(__file__).resolve())
     argv += ["--python-script", script, "--case", case, "--out", str(out)]
+    argv += ["--timeout", str(timeout), "--started", repr(time.time())]
     env = dict(os.environ)
     threads = str(max(1, (os.cpu_count() or 2) // 2))
     env.setdefault("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", threads)

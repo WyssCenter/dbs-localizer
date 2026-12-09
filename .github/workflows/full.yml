@@ -38,6 +38,7 @@ jobs:
       run: ${{ steps.check.outputs.run }}
       gpu: ${{ steps.check.outputs.gpu }}
       ctsim: ${{ steps.check.outputs.ctsim }}
+      snap: ${{ steps.check.outputs.snap }}
     steps:
       - id: check
         env:
@@ -48,6 +49,7 @@ jobs:
           run=true
           gpu=true
           ctsim=true
+          snap=true
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
             last=$(gh run list -R "$GITHUB_REPOSITORY" -w "$GITHUB_WORKFLOW" -b main -s success -L 1 --json headSha -q '.[0].headSha') || last=
             [ "$last" = "$GITHUB_SHA" ] && run=false
@@ -59,12 +61,15 @@ jobs:
               pipeline_skip_re='^crates/dbsloc-pipeline/(tests/|src/(vat|group|connectome[^/]*|atlas[^/]*|backdrop[^/]*|leaddbs_data[^/]*|reports[^/]*|tutor|batch|display|md5|sha1|sha256|legacy_env|system_proxy)(/|\.rs$)|src/.*_tests\.rs$)'
               ctsim_re='^crates/dbsloc-ctsim/|^(Cargo\.(toml|lock)|rust-toolchain\.toml)$|^\.(cargo|config)/|^\.github/workflows/full\.yml$'
               if ! grep -Eq "$gpu_re" <<<"$files" && ! grep -E '^crates/dbsloc-pipeline/' <<<"$files" | grep -Evq "$pipeline_skip_re"; then gpu=false; fi
+              snap_re='^crates/dbsloc-pipeline/src/(norm_snap|norm_refine|point_warp)[^/]*\.rs$|^crates/dbsloc-pipeline/src/(reg_backend|stage_impl)\.rs$|^crates/dbsloc-pipeline/Cargo\.toml$|^crates/dbsloc-pipeline/tests/warpdrive_snap_parity\.rs$|^tests/fixtures/warpdrive/|^scripts/warpdrive_reference\.py$|^resources/(ants|templates)/|^fastwarp/|^(Cargo\.(toml|lock)|rust-toolchain\.toml)$|^\.(cargo|config)/|^\.github/workflows/full\.yml$'
               grep -Eq "$ctsim_re" <<<"$files" || ctsim=false
+              grep -Eq "$snap_re" <<<"$files" || snap=false
             fi
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "gpu=$gpu" >> "$GITHUB_OUTPUT"
           echo "ctsim=$ctsim" >> "$GITHUB_OUTPUT"
+          echo "snap=$snap" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build dbsloc and the extension
@@ -161,6 +166,51 @@ jobs:
           | test(orientation_stage::tests::a_rod_without_roll_information_is_low_signal_and_keeps_its_markers)
           | test(orientation_stage::tests::roll_fusion_v2_runs_on_the_rod_and_logs_its_additions)
           | test(the_gpu_capacity_plan_bounds_the_pool_peak_of_the_leaddbs_preset)'
+
+  snap-parity:
+    name: Snap parity tests
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && needs.gate.outputs.snap == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DBSLOC_SKIP_EXT_BIN_PREREQ: "1"
+      WGPU_FORCE_FALLBACK_ADAPTER: "1"
+      DBSLOC_GPU_REQUIRE_ADAPTER: "1"
+      FASTWARP_GPU_REQUIRE_ADAPTER: "1"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+    steps:
+      - name: Free disk space
+        run: sudo nohup rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL >/dev/null 2>&1 &
+
+      - uses: actions/checkout@v7
+
+      - run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: dev-test-full
+          workspaces: |
+            . -> target
+            fastwarp -> ../target
+          save-if: false
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest
+
+      - name: Install Mesa Vulkan software driver (lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers
+
+      - name: Cargo test Snap against WarpDrive (wgpu on the software adapter, bundled ANTs)
+        env:
+          DBSLOC_GPU_ALLOW_SOFTWARE: "1"
+          DBSLOC_ANTS_DIR: ${{ github.workspace }}/resources/ants/linux
+        run: >-
+          cargo nextest run --locked -p dbsloc-pipeline --test warpdrive_snap_parity --profile ci --run-ignored all --test-threads 1
 
   ctsim:
     name: CT simulator tests
