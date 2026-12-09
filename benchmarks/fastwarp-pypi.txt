@@ -1,0 +1,6 @@
+fastwarp==0.3.0 \
+    --hash=sha256:3bd9bc09403252f04234a65a4965b6fcd3631285fe7cc65c4cb0feb27e573ec8 \
+    --hash=sha256:4d0da7ccbb599587c5de6d43af601b7217024431869fbe8cf557be77140d4216 \
+    --hash=sha256:23f3e147ed87972f6a8af7a0a3d5a0a6bd3a68f660c93566d4c4806d3df898fd \
+    --hash=sha256:2adb79d502b8dbb091f9e853505c6cc6decf5d6ec7edeaed9779881a4cf6a2be \
+    --hash=sha256:a1c6e05f38b8d5b9ded4a363aaa8c62db448ef0efcb4d0005fd7a9ba4c2c95c8
