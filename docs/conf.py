@@ -39,6 +39,7 @@ exclude_patterns = [
     "ATLAS_DISTAL.md",
     "gpu_*_report.md",
     "rotation_*report.md",
+    "warpdrive_parity_report.md",
     "agent-rules",
 ]
 myst_heading_anchors = 4
