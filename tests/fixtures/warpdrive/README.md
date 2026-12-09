@@ -20,7 +20,7 @@ uv run python scripts/warpdrive_reference.py --cases rbf,curve  # some cases
 uv run python scripts/warpdrive_reference.py --fixtures         # also refresh this folder
 ```
 
-The script finds Slicer through `DBSLOC_SLICER_BIN` (the `Slicer` launcher), else the newest per-user install with SlicerNetstim. `DBSLOC_WARPDRIVE_REF` changes the output folder. Each case starts its own Slicer (`--no-splash --ignore-slicerrc`, `--no-main-window` except for *bake*, which needs WarpDrive's main window) with half the logical cores, and takes one to three minutes.
+The script finds Slicer through `DBSLOC_SLICER_BIN` (the `Slicer` launcher), else the newest per-user install with SlicerNetstim. `DBSLOC_WARPDRIVE_REF` changes the output folder. Each case starts its own Slicer (`--no-splash --ignore-slicerrc`, `--no-main-window` except for *bake* and *tools*, which need WarpDrive's main window; it stays hidden) with half the logical cores, and takes one to three minutes.
 
 ## Cases
 
@@ -31,6 +31,7 @@ The script finds Slicer through `DBSLOC_SLICER_BIN` (the `Slicer` launcher), els
 | `grid` | a smudge-like grid transform read by VTK, its inverse, `createSphere` | `crates/dbsloc-viz/src/warpdrive_parity_tests.rs` |
 | `curve` | smudge path and drawn line resampling, draw to following line | `warpdrive_parity_tests.rs` |
 | `session` | point, shrink, modifiable point and smudge corrections through `applyCorrection` | `warpdrive_parity_tests.rs` (R7) |
+| `tools` | harness case (c): the WarpDrive tools driven by synthetic mouse events in the slice views of a hidden main window (0.25 mm per pixel, auto update on, field spacing 2 mm, stiffness 0.1, 20³ input grid at 2 mm): point to point, shrink, a modifiable point in the sagittal view, expand in the coronal view, draw to following line, draw to nearest and from nearest model (two ellipsoid models; the cut mesh WarpDrive snaps to is saved with the step), a fixed point from the corrections table and a smudge; per step the events with their RAS positions, source and target as WarpDrive holds them and the correction field after the step | `warpdrive_parity_tests.rs` `tools_match_warpdrive_effects` (R7) |
 | `bake` | `LeadDBSCall.applyChanges` (`CompositeToGridTransform`) on a synthetic base pair | `warpdrive_parity.rs` (R3, R4) |
 | `frame` | `invertSourceTargetNodes` to the native frame and back (reads the base pair of `bake`) | `warpdrive_parity.rs` (R6) |
 
@@ -39,6 +40,16 @@ Optional cases, not in the default run (they need the SlicerANTs extension). `qu
 ```bash
 cargo test --release -p dbsloc-pipeline --test warpdrive_snap_parity -- --include-ignored --nocapture   # the wgpu test needs an adapter; the ANTs test finds antsRegistration as the pipeline does
 ```
+
+Case `tools` (2026-12-09, about 31 s): each step is replayed alone from WarpDrive's record and field before it. Landmarks within 0.01 mm for every tool (largest 7.2e-3 mm, the targets of the modifiable point; draw to structure snaps on WarpDrive's own cut mesh, rule of `specs/19` §4.3); the fields after each step within the R7 bound, except the smudge (condition number 1.9e13), which is reported under R2's rule (ours 1.43 mm from WarpDrive on a 7.7 mm field; landmark residual ours 3.95 mm, WarpDrive 4.80 mm). The shrink ring runs the other way round in Slicer's left-handed axial frame, so the test compares landmark sets.
+
+The Lead-Tutor replay (R9, not a case and not a fixture) runs with `replay`; it reads a finished cohort run and writes only under `--out`, never into this repository:
+
+```bash
+uv run python scripts/warpdrive_reference.py replay --run-root <cohort run> --experts <experts file> --out <folder>
+```
+
+Per subject, one at a time, in a copy of the run under `--out` (files of 1 MB and more hard-linked, the others copied): `dbsloc norm export-leaddbs` writes the automatic dense pair; six scripted point corrections (STN, GPi and thalamus on both sides, shifts of 1–4 mm, radius 10–20 mm, seeded) go to WarpDrive (`computeWarp`, its own `saveSourceTarget`, then `LeadDBSCall.applyChanges` in a hidden main window), and `dbsloc norm refine` imports the `source.json` / `target.json` WarpDrive saved; the native contacts are mapped through WarpDrive's baked inverse and compared with our refined template contacts, then both sides are scored with `scripts/leadtutor_cohort.py` and compared with the D9 rule. It stops before a subject when less than 6 GB is free (a subject needs about 1 GB while it runs).
 
 ```bash
 cargo test -p dbsloc-pipeline --test warpdrive_parity -- --nocapture

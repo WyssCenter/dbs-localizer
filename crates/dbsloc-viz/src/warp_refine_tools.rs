@@ -929,7 +929,18 @@ pub(crate) fn snap_to_structure(
             link(t[2], t[0]);
         }
     }
-    if verts.is_empty() {
+    Some(StructureSnap {
+        structure: *structure,
+        points: snap_on_graph(line, &verts, &adj)?,
+    })
+}
+
+pub(crate) fn snap_on_graph(
+    line: &[P3],
+    verts: &[P3],
+    adj: &[Vec<(usize, f64)>],
+) -> Option<Vec<P3>> {
+    if verts.is_empty() || line.is_empty() {
         return None;
     }
     let nearest = |p: P3| {
@@ -943,14 +954,11 @@ pub(crate) fn snap_to_structure(
     let snapped: Vec<usize> = line.iter().map(|p| nearest(*p)).collect();
     let mut path: Vec<usize> = vec![snapped[0]];
     for w in snapped.windows(2) {
-        let leg = shortest_path(&adj, w[0], w[1]).unwrap_or_else(|| vec![w[0], w[1]]);
+        let leg = shortest_path(adj, w[0], w[1]).unwrap_or_else(|| vec![w[0], w[1]]);
         path.extend(leg.into_iter().skip(1));
     }
     let poly: Vec<P3> = path.iter().map(|&i| verts[i]).collect();
-    Some(StructureSnap {
-        structure: *structure,
-        points: resample_count(&poly, line.len()),
-    })
+    Some(resample_count(&poly, line.len()))
 }
 
 #[cfg(test)]
