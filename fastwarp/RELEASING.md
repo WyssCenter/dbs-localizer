@@ -80,7 +80,11 @@ upload above.
 `.github/workflows/wheels.yml` runs on the tag `v*`:
 
 1. `build`: one abi3 wheel for each of Linux x86_64, Linux aarch64, macOS arm64, macOS x86_64 and
-   Windows x86_64, with a smoke test and the Python tests where the runner allows.
+   Windows x86_64, with a smoke test and the Python tests where the runner allows. The macOS
+   x86_64 wheel is cross-built on Apple silicon; `smoke-macos-x86_64` installs it on an Intel
+   runner (`macos-15-intel`), imports it and runs the namespace tests with the locked NumPy and
+   with the oldest supported one. `attest` and `publish-testpypi`, and with them every publishing
+   job, wait for it.
 2. `sdist`: `maturin sdist`.
 3. `cli`: the standalone program (`cargo build --release --locked -p fastwarp-cli --target
    <triple>`) for the same five platforms, packed as `fastwarp-<triple>.tar.gz` (`.zip` on

@@ -75,6 +75,36 @@ jobs:
           name: wheel-${{ matrix.name }}
           path: dist/*.whl
 
+  smoke-macos-x86_64:
+    needs: build
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-macos-x86_64
+          path: dist
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+      - name: Import the cross-built wheel on Intel macOS with the locked and the oldest supported NumPy
+        shell: bash
+        env:
+          UV_PYTHON: "3.11"
+          UV_PYTHON_PREFERENCE: only-managed
+        run: |
+          uv sync --locked --no-install-project
+          uv pip install --no-deps dist/*.whl
+          uv run --no-sync python -VV
+          uv run --no-sync python -c "import platform, numpy, fastwarp as g; print(platform.machine(), 'numpy', numpy.__version__, 'fastwarp', g.__version__, g.ENGINE_SOURCE)"
+          uv run --no-sync pytest tests/test_namespace.py -q -rs
+          uv pip install --no-config --require-hashes --no-deps -r ci/numpy-floor.txt
+          uv run --no-sync python -c "import platform, numpy, fastwarp as g; print(platform.machine(), 'numpy', numpy.__version__, 'fastwarp', g.__version__)"
+          uv run --no-sync pytest tests/test_namespace.py -q -rs
+
   sdist:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -303,7 +333,7 @@ jobs:
 
   attest:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, sdist, cli, installers]
+    needs: [build, smoke-macos-x86_64, sdist, cli, installers]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -394,7 +424,7 @@ jobs:
 
   publish-testpypi:
     if: github.event_name == 'workflow_dispatch' && inputs.testpypi && github.ref == 'refs/heads/main'
-    needs: [build, sdist]
+    needs: [build, smoke-macos-x86_64, sdist]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:

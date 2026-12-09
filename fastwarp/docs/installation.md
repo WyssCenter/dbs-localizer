@@ -5,7 +5,7 @@
 | Item | Requirement |
 | --- | --- |
 | Python | 3.11 or later. One `abi3` wheel per platform serves every Python version from 3.11 on. |
-| NumPy | 2.0 or later. It is the only runtime dependency. |
+| NumPy | 1.26 or later. It is the only runtime dependency. |
 | GPU | A hardware GPU with a Vulkan, Metal or DirectX 12 driver. See [GPU and memory](guide/gpu.md). |
 | ANTsPy (optional) | To read and write images in Python and to pass them as `ANTsImage`. The Python functions read no images from disk; the [command line](cli.md) reads NIfTI files itself. |
 
@@ -23,7 +23,7 @@ FastWarp tries by default.
 | Linux x86_64 | `manylinux_2_28_x86_64` | glibc 2.28 | Vulkan |
 | Linux aarch64 | `manylinux_2_28_aarch64` | glibc 2.28 | Vulkan |
 | macOS on Apple silicon | `macosx_11_0_arm64` | macOS 11 | Metal |
-| macOS on Intel | `macosx_11_0_x86_64` | macOS 11 | Metal (wheel cross-built on an Apple silicon runner and not tested) |
+| macOS on Intel | `macosx_11_0_x86_64` | macOS 11 | Metal (wheel cross-built on an Apple silicon runner; the release workflow imports it on an Intel runner) |
 | Windows x86_64 | `win_amd64` | | Vulkan, then DirectX 12 |
 
 On other platforms, `pip` builds FastWarp from the source distribution, which needs a Rust

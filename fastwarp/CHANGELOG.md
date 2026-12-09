@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.3.0 (2026-12-07)
+
+- Changed: FastWarp needs NumPy 1.26 or later instead of 2.0, so it installs next to packages
+  that keep NumPy below 2, such as TensorFlow 2.16 on Intel Macs. The release workflow now also
+  tests the macOS x86_64 wheel on an Intel Mac runner, with NumPy 1.26.4 among others.
+
+- Changed: the SyN stage of the recipe that `fastwarp.cohort_recipe` returns and that
+  `register_syn` reports under `"recipe"` holds `channel_metrics` and `mi_bins`, also at their
+  defaults (`"cc"` for every channel, 32 bins). Code that compares it with a recipe written for
+  0.2.0 must add the two keys.
+
+- Removed: `fastwarp._core.check_linear_stage`, an undocumented function of the private
+  extension module.
+
 - New: for Rust callers, `fastwarp_gpu::GpuLandmarkEval` evaluates a landmark field on a grid on the
   GPU. The tests require it to stay within 1e-5 mm of `LandmarkField::evaluate_grid`; it stayed
   within 2.2e-6 mm, also for fields whose terms cancel to one part in 49 000. It works in double-single arithmetic
