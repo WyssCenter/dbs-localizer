@@ -29,7 +29,8 @@ Brain-shift correction
   A correction for the movement of the brain between the pre-operative and post-operative scans
   (step `brainshift`), as Lead-DBS's *subcortical refine*: an affine registration of the post-op
   image to the anchor inside the subcortical region. Off by default; `--brainshift` turns it on.
-  The file `…_desc-scrf.mat` switches the correction on.
+  The file `…_desc-scrf.mat` switches the correction on. See
+  [Brain-shift correction](guide/steps.md#brain-shift-correction).
 
 Coregistration
   Aligning the scans of one subject with each other, here every scan with the {term}`anchor`, with
@@ -106,7 +107,7 @@ Refine normalization
   Correcting the automatic {term}`normalization` by hand with landmark pairs, as Lead-DBS's
   *WarpDrive* does (step `refine`), in the *Refine normalization* tab of the application or by
   applying a saved refinement record with `dbsloc norm refine`; the automatic warp is kept as
-  `…_desc-automatic…` for `--revert`.
+  `…_desc-automatic…` for `--revert`. See [Correcting the normalization](guide/refine-normalization.md).
 
 Roll
   The rotation of a directional lead about its own axis, estimated by the orientation step or set
@@ -115,6 +116,16 @@ Roll
 Scene
   The file `reconstruction/viz/scene_manifest.json` that the 3D viewer opens: template, leads,
   atlases and backdrops of a subject.
+
+Snap
+  In *Refine normalization*, a short automatic registration that moves the targets of the
+  corrections onto the matching anatomy, as in Lead-DBS's *WarpDrive*.
+
+Subcortical mask
+  A mask of the deep brain structures in template space, carried to the subject through the
+  normalization, that limits the {term}`brain-shift correction` (and the optional subcortical refine
+  of the normalization) to that region. The program ships its own masks, which offer the coarse step
+  only; Lead-DBS's are used when the Lead-DBS installation that is set has them.
 
 Subject
   One patient of a dataset, stored as `sub-<id>`.
@@ -138,4 +149,9 @@ TRAC/CORE
 VTA
   Volume of activated tissue: the region around the active contacts in which a stimulation setting
   is expected to activate axons. See [Stimulation](guide/stimulation.md).
+
+WarpDrive
+  The tool of Lead-DBS for correcting a normalization by hand (Oxenford et al. 2024), which
+  {term}`refine normalization` follows. `dbsloc norm export-leaddbs` and `dbsloc norm refine`
+  exchange corrections with it.
 ```

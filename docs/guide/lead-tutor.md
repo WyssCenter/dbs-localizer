@@ -47,7 +47,9 @@ accuracy reported for Wyss DBS Localizer yourself:
    contact level (tail; the top level of the 4-level leads in the Lead-Tutor cohort). The accuracy
    above is, for each lead, the average of these two distances, averaged over all 20 leads.
 
-The team's own upload of the version described above scored 1.15 mm on this measure. Small
+The team's own offline evaluation of the current default settings on the 10 Lead-Tutor subjects,
+with the same measure and reported as one average over all of them, gives 1.04 mm; an earlier
+version, uploaded to the service, scored 1.15 mm. Small
 differences between computers and graphics cards are expected.
 
 `dbsloc tutor --help` lists the other upload commands (`submit-recon` for one subject,

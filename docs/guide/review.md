@@ -22,6 +22,11 @@ The brain-shift review adds the computed shift, the mask and *Compute again with
 because it failed its check, it says so and offers *Use the fine result*. There, rejecting means
 that the correction is not applied.
 
+When the normalization is close but misses a deep brain structure, *Refine…* in the review of the
+normalization (after a run) opens *Refine normalization* to correct it by hand
+([Correcting the normalization](refine-normalization.md)). While a correction of the normalization
+is applied, each normalization image says under its name that it includes the corrections.
+
 You can review a finished registration later with *Review registration* on its card. The cards
 show *Reviewed ✔*, *Rejected* or *Not reviewed*. Later steps warn when they use a registration
 that is rejected or not reviewed, but they still run.

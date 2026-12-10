@@ -60,6 +60,14 @@ Moving a lead, setting the roll of a directional lead, and accepting a lead in *
 localization*.
 :::
 
+:::{grid-item-card} Correcting the normalization
+:link: guide/refine-normalization
+:link-type: doc
+
+Correcting the normalization by hand in *Refine normalization*: tools, Snap, saving and Lead-DBS
+*WarpDrive*.
+:::
+
 :::{grid-item-card} The 3D viewer
 :link: guide/viewer
 :link-type: doc
@@ -141,6 +149,7 @@ guide/pipeline
 guide/steps
 guide/review
 guide/correction
+guide/refine-normalization
 guide/viewer
 guide/stimulation
 guide/session-reports

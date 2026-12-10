@@ -41,6 +41,41 @@ catalogue"; the list in the application shows the exact spelling of every model.
 in a run with `--headless`). Approve it in the *Registration review* tab or from the step's card,
 then run the remaining steps.
 
+**Brain-shift correction stops with `E_SCRF_…`.** The step names the cause:
+
+- `E_SCRF_norm`: the subject has no normalization for the run's template; run *Normalize* first.
+- `E_SCRF_fine`: the mask *Coarse, then fine subcortical mask* needs Lead-DBS's subcortical masks. Set your Lead-DBS
+  folder as the *Lead-DBS atlases directory* (or `--leaddbs-atlases-dir`), or use the coarse mask.
+- `E_SCRF_moving`: the post-op CT holds almost no signal near the deep brain structures (more than
+  5 % of its voxels there are empty), or the post-op MRI has none in the box. Check the post-op
+  image and its coregistration. To compute the correction anyway, tick *Run even if the CT signal
+  check fails* on the card.
+- `E_SCRF_limits`: the result moved the deep brain region by more than 10 mm or scaled it by more
+  than 10 %, so the registration failed. Check the post-op image, its coregistration and the
+  normalization; there is no override.
+- `E_SCRF_dropped`: the masked registration had nothing to compare and was dropped, so no
+  correction was computed. Check the same images.
+- `E_SCRF_mask`, `E_SCRF_mask_empty`, `E_SCRF_box`: a mask file is missing (reinstall, or set the
+  Lead-DBS folder), the mask or box lies outside the image, or the template has no link to the
+  space of the masks; check the normalization and the template.
+- `E_SCRF_singular`: the registration gave no usable result. Check the post-op image and its
+  coregistration.
+
+A warning that *the fine step was rejected* is not an error: the coarse result is applied, and the
+review offers *Use the fine result* ([Brain-shift correction](guide/steps.md#brain-shift-correction)).
+
+**Refine normalization stops with `E_REFINE_…`.** `E_REFINE_norm`: the subject has no
+normalization (or one for another template), or its anchor image is missing; run *Normalize* first. `E_REFINE_record` or
+`E_REFINE_landmarks`: the refinement record `warpdrive/sub-<id>_desc-refinement.json` is
+unreadable or holds a value outside its range (radius 1 to 50 mm, stiffness 0 to 20, field spacing
+0.5 to 10 mm), or the corrections are in another frame than the record (switch the *Frame*
+first). `E_REFINE_solve`: the corrections cannot be fitted (the landmark system has no finite
+solution); undo the last correction, or raise the *Stiffness* under *Advanced*. `E_REFINE_method`: the normalization has no deformable part to correct.
+`E_REFINE_import`: the Lead-DBS *WarpDrive* files in `warpdrive/` do not match each other.
+`E_REFINE_export`: `dbsloc norm export-leaddbs` refuses to replace files it did not write, such as
+Lead-DBS's own normalization or an unimported *WarpDrive* session; move them away first
+([Correcting the normalization](guide/refine-normalization.md)).
+
 **DICOM import fails (`E_DCM2NIIX`).** The converter could not read the folder. Make sure the
 folder contains the DICOM files themselves (not a ZIP archive), and try one series folder at a
 time.
