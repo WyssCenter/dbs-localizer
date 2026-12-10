@@ -32,6 +32,9 @@ use dbsloc_pipeline::backdrops::{BackdropKind, BackdropOption};
 
 use crate::app::{tokens, DbslocAppState, RunProgress, StageRunStatus};
 
+use crate::review::{
+    BRAINSHIFT_STABLE_FINE_HOVER, BRAINSHIFT_STABLE_FINE_LABEL, BRAINSHIFT_STABLE_FINE_UNAVAILABLE,
+};
 pub use dbsloc_ui::{
     ants_programs_needed, brainshift_leaddbs_masks_text, finer_disabled_hover,
     finer_selection_warning, finer_than_voxel, grid_size_text, norm_custom_range, precoreg_needed,
@@ -2230,7 +2233,49 @@ fn brainshift_options(
         )
         .on_hover_text(BRAINSHIFT_CT_OVERRIDE_HOVER);
     }
+    stable_fine_row(ui, state);
     atlases_dir_row(ui, state);
+}
+
+pub(crate) fn stable_fine_available(state: &DbslocAppState) -> bool {
+    state.stage.brainshift_mask == BrainshiftMaskChoice::CoarseFine
+}
+
+pub(crate) fn stable_fine_sync(state: &mut DbslocAppState) {
+    if !stable_fine_available(state) {
+        state.stage.brainshift_stable_fine = false;
+        state.confirm_stable_fine = false;
+    }
+}
+
+pub(crate) fn stable_fine_toggled(state: &mut DbslocAppState, wants_on: bool) {
+    if wants_on && stable_fine_available(state) {
+        state.confirm_stable_fine = true;
+    } else {
+        state.stage.brainshift_stable_fine = false;
+        state.confirm_stable_fine = false;
+    }
+}
+
+pub(crate) fn stable_fine_confirmed(state: &mut DbslocAppState, accepted: bool) {
+    state.confirm_stable_fine = false;
+    state.stage.brainshift_stable_fine = accepted && stable_fine_available(state);
+}
+
+fn stable_fine_row(ui: &mut egui::Ui, state: &mut DbslocAppState) {
+    stable_fine_sync(state);
+    let available = stable_fine_available(state);
+    let mut on = state.stage.brainshift_stable_fine;
+    let response = ui
+        .add_enabled(
+            available,
+            egui::Checkbox::new(&mut on, BRAINSHIFT_STABLE_FINE_LABEL),
+        )
+        .on_hover_text(BRAINSHIFT_STABLE_FINE_HOVER)
+        .on_disabled_hover_text(BRAINSHIFT_STABLE_FINE_UNAVAILABLE);
+    if response.changed() {
+        stable_fine_toggled(state, on);
+    }
 }
 
 pub(crate) const POSTOP_MODALITY_HOVER: &str = "Used only when the subject has both a post-op      CT and a post-op MRI: which of them localizes the leads. A subject with only one of them      always uses that one. Automatic takes the CT unless the subject's Lead-DBS settings choose      the MRI.";
@@ -6656,5 +6701,44 @@ mod brainshift_card_tests {
         assert!(!back.brainshift_override_ct_check);
         let req = s.run_request(&[Stage::Brainshift], None).unwrap();
         assert!(req.brainshift_override_ct_check);
+    }
+
+    #[test]
+    fn the_stable_fine_step_is_off_by_default_confirmed_to_turn_on_and_never_saved() {
+        let mut state = DbslocAppState::default();
+        assert!(!state.stage.brainshift_stable_fine);
+        state.stage.brainshift_mask = BrainshiftMaskChoice::Coarse;
+        assert!(!stable_fine_available(&state));
+        stable_fine_toggled(&mut state, true);
+        assert!(!state.confirm_stable_fine);
+        assert!(!state.stage.brainshift_stable_fine);
+        state.stage.brainshift_mask = BrainshiftMaskChoice::CoarseFine;
+        stable_fine_toggled(&mut state, true);
+        assert!(state.confirm_stable_fine);
+        assert!(!state.stage.brainshift_stable_fine);
+        stable_fine_confirmed(&mut state, false);
+        assert!(!state.confirm_stable_fine);
+        assert!(!state.stage.brainshift_stable_fine);
+        stable_fine_toggled(&mut state, true);
+        stable_fine_confirmed(&mut state, true);
+        assert!(state.stage.brainshift_stable_fine);
+        let req = state.stage.run_request(&[Stage::Brainshift], None).unwrap();
+        assert!(req.brainshift_stable_fine);
+        let text = serde_json::to_string(&state.stage).unwrap();
+        assert!(!text.contains("stable_fine"), "{text}");
+        state.stage.brainshift_mask = BrainshiftMaskChoice::Coarse;
+        let req = state.stage.run_request(&[Stage::Brainshift], None).unwrap();
+        assert!(!req.brainshift_stable_fine);
+        state.stage.brainshift_mask = BrainshiftMaskChoice::CoarseFine;
+        stable_fine_toggled(&mut state, false);
+        assert!(!state.stage.brainshift_stable_fine);
+        stable_fine_toggled(&mut state, true);
+        stable_fine_confirmed(&mut state, true);
+        state.stage.brainshift_mask = BrainshiftMaskChoice::Coarse;
+        stable_fine_sync(&mut state);
+        assert!(!state.stage.brainshift_stable_fine);
+        state.stage.brainshift_mask = BrainshiftMaskChoice::CoarseFine;
+        stable_fine_sync(&mut state);
+        assert!(!state.stage.brainshift_stable_fine);
     }
 }

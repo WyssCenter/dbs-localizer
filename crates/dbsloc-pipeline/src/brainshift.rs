@@ -75,9 +75,31 @@ pub struct Schedule {
     pub iterations: Vec<u32>,
     pub shrink_factors: Vec<u32>,
     pub smoothing_sigmas: Vec<f64>,
+    pub stable_fine: bool,
+}
+
+pub const FINE_SCHEDULE_LEADDBS: &str = "lead_dbs";
+pub const FINE_SCHEDULE_STABLE: &str = "stable";
+const STABLE_FINE_ITERATIONS: [u32; 3] = [250, 100, 0];
+const STABLE_FINE_SHRINK: [u32; 3] = [4, 2, 1];
+const STABLE_FINE_SMOOTHING: [f64; 3] = [2.0, 1.0, 1.0];
+
+pub fn stable_fine_applies(opts: &RunOptions) -> bool {
+    opts.brainshift_stable_fine && opts.brainshift_mask == BrainshiftMask::CoarseFine
+}
+
+pub fn recorded_stable_fine(rec: &Value) -> bool {
+    rec["schedule"]["fine_schedule"].as_str() == Some(FINE_SCHEDULE_STABLE)
 }
 
 impl Schedule {
+    pub fn for_options(size: [usize; 3], opts: &RunOptions) -> Schedule {
+        Schedule {
+            stable_fine: stable_fine_applies(opts),
+            ..Schedule::for_box(size)
+        }
+    }
+
     pub fn for_box(size: [usize; 3]) -> Schedule {
         let large = size.iter().any(|&n| n > LARGE_BOX_VOXELS);
         let (shrink_factors, smoothing_sigmas) = if large {
@@ -89,6 +111,7 @@ impl Schedule {
             iterations: vec![1000, 500, 250, 100, 0],
             shrink_factors,
             smoothing_sigmas,
+            stable_fine: false,
         }
     }
 
@@ -101,11 +124,34 @@ impl Schedule {
     }
 
     fn json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "convergence": format!("[{},1e-6,10]", Self::join(&self.iterations)),
             "shrink_factors": Self::join(&self.shrink_factors),
             "smoothing_sigmas": format!("{}vox", Self::join(&self.smoothing_sigmas)),
-        })
+            "fine_schedule": if self.stable_fine { FINE_SCHEDULE_STABLE } else { FINE_SCHEDULE_LEADDBS },
+        });
+        if self.stable_fine {
+            v["fine_step"] = json!({
+                "convergence": format!("[{},1e-6,10]", Self::join(&STABLE_FINE_ITERATIONS)),
+                "shrink_factors": Self::join(&STABLE_FINE_SHRINK),
+                "smoothing_sigmas": format!("{}vox", Self::join(&STABLE_FINE_SMOOTHING)),
+            });
+        }
+        v
+    }
+
+    fn fine_recipe(&self) -> LinearRecipe {
+        let base = self.recipe(LinearKind::Affine);
+        if self.stable_fine {
+            LinearRecipe {
+                iterations: STABLE_FINE_ITERATIONS.to_vec(),
+                shrink_factors: STABLE_FINE_SHRINK.to_vec(),
+                smoothing_sigmas: STABLE_FINE_SMOOTHING.to_vec(),
+                ..base
+            }
+        } else {
+            base
+        }
     }
 
     fn recipe(&self, kind: LinearKind) -> LinearRecipe {
@@ -716,6 +762,12 @@ pub fn approved_outputs_match(sub: &Subject, opts: &RunOptions) -> Result<(), St
     {
         return Err(
             "the approved correction kept the coarse result after the fine step was rejected, this run asks to keep the fine step"
+                .to_owned(),
+        );
+    }
+    if stable_fine_applies(opts) && !recorded_stable_fine(&rec) {
+        return Err(
+            "the approved correction used the Lead-DBS fine schedule, this run asks for the more stable fine step"
                 .to_owned(),
         );
     }
@@ -1425,10 +1477,13 @@ pub(crate) fn stage_plan(
     ];
     for m in masks {
         linear.push(
-            schedule
-                .recipe(LinearKind::Affine)
-                .with_mask(m.clone())
-                .with_moving_mask(m.clone()),
+            if linear.len() >= 3 {
+                schedule.fine_recipe()
+            } else {
+                schedule.recipe(LinearKind::Affine)
+            }
+            .with_mask(m.clone())
+            .with_moving_mask(m.clone()),
         );
     }
     let initial = if masks.is_empty() {
@@ -1495,7 +1550,12 @@ pub(crate) fn ants_argv(
         if i == 0 {
             a.extend(["--initial-moving-transform".to_owned(), init.clone()]);
         }
-        a.extend(schedule.recipe(LinearKind::Affine).to_ants_args(&f, &m));
+        let recipe = if i >= 1 {
+            schedule.fine_recipe()
+        } else {
+            schedule.recipe(LinearKind::Affine)
+        };
+        a.extend(recipe.to_ants_args(&f, &m));
         let p = mask.to_string_lossy();
         a.extend(["--masks".to_owned(), format!("[{p},{p}]")]);
     }
@@ -1518,7 +1578,7 @@ pub(crate) fn ants_fine_argv(
         "--initial-moving-transform".to_owned(),
         coarse.to_string_lossy().into_owned(),
     ]);
-    a.extend(schedule.recipe(LinearKind::Affine).to_ants_args(&f, &m));
+    a.extend(schedule.fine_recipe().to_ants_args(&f, &m));
     let p = fine_mask.to_string_lossy();
     a.extend(["--masks".to_owned(), format!("[{p},{p}]")]);
     a
@@ -1909,16 +1969,14 @@ fn run_with(
                         mask.as_str()
                     ),
                 );
-                current.brainshift_mask = mask;
-                current.brainshift_override_fine_guard = opts.brainshift_override_fine_guard;
+                current = redo_options(opts, &Redo::Mask(mask));
             }
             Redo::KeepFine => {
                 log(
                     tx,
                     "dbsloc: note: brainshift: computing the correction again and keeping the fine step's result, as asked in the review".to_owned(),
                 );
-                current.brainshift_mask = BrainshiftMask::CoarseFine;
-                current.brainshift_override_fine_guard = true;
+                current = redo_options(opts, &Redo::KeepFine);
             }
         }
     }
@@ -1934,6 +1992,18 @@ fn run_with(
 enum Redo {
     Mask(BrainshiftMask),
     KeepFine,
+}
+
+fn redo_options(opts: &RunOptions, redo: &Redo) -> RunOptions {
+    let mut next = opts.clone();
+    match redo {
+        Redo::Mask(mask) => next.brainshift_mask = *mask,
+        Redo::KeepFine => {
+            next.brainshift_mask = BrainshiftMask::CoarseFine;
+            next.brainshift_override_fine_guard = true;
+        }
+    }
+    next
 }
 
 struct Checked {
@@ -2060,7 +2130,7 @@ fn compute_once(
         Some(_) => None,
     };
     let prepared = prepare(inputs, opts, config.voxel_mm, cancel, tx)?;
-    let schedule = Schedule::for_box(prepared.box_grid.size);
+    let schedule = Schedule::for_options(prepared.box_grid.size, opts);
     let registered = match (reg.engine.as_deref(), ants.as_deref()) {
         (Some(engine), _) => {
             match register_native(
@@ -2173,6 +2243,7 @@ pub struct ReviewSummary {
     pub fine_guard: Option<FineGuard>,
     pub fine_dropped: Option<String>,
     pub ct_check: Option<CtCheck>,
+    pub stable_fine: bool,
 }
 
 fn recorded_guard(v: &Value) -> Option<FineGuard> {
@@ -2222,6 +2293,7 @@ pub fn review_summary(method_log: &Path) -> Option<ReviewSummary> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         ct_check: rec.get("ct_check").and_then(recorded_ct_check),
+        stable_fine: recorded_stable_fine(&rec),
     })
 }
 

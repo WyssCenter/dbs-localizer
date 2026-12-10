@@ -170,6 +170,7 @@ impl RunPlan {
             "brainshift_mask": opts.brainshift_mask.as_str(),
             "brainshift_override_ct_check": opts.brainshift_override_ct_check,
             "brainshift_override_fine_guard": opts.brainshift_override_fine_guard,
+            "brainshift_stable_fine": opts.brainshift_stable_fine,
             "refine_normalization": opts.refine_normalization,
             "scrf_mask": self.scrf_mask.as_ref().and_then(|r| r.as_ref().ok()).map(|p| p.to_string_lossy().into_owned()),
             "scrf_mask_error": self.scrf_mask.as_ref().and_then(|r| r.as_ref().err()),

@@ -62,7 +62,7 @@ then run the remaining steps.
   coregistration.
 
 A warning that *the fine step was rejected* is not an error: the coarse result is applied, and the
-review offers *Use the fine result* ([Brain-shift correction](guide/steps.md#brain-shift-correction)).
+review offers *Use the fine result* ([Brain-shift correction](guide/steps.md#brain-shift-correction)). If the fine step gives results that differ from run to run, the option *More stable fine step* on the same page may help.
 
 **Refine normalization stops with `E_REFINE_…`.** `E_REFINE_norm`: the subject has no
 normalization (or one for another template), or its anchor image is missing; run *Normalize* first. `E_REFINE_record` or

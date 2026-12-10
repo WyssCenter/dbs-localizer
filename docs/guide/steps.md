@@ -156,6 +156,20 @@ The step checks its input and its result:
   `brainshift_override_fine_guard` does the same without the review. On a post-op CT the fine step is
   unstable (ANTs itself gives results up to about 2 mm apart from one run to the next), so the card
   warns when it is chosen for a CT; the coarse mask is recommended.
+- **More stable fine step (differs from Lead-DBS).** An option under the *Coarse, then fine*
+  choice, off by default and greyed out for the other masks. Turned on, the fine step runs a
+  shorter schedule (250, 100 and 0 iterations at shrink factors 4, 2 and 1, instead of Lead-DBS's
+  1000, 500, 250, 100 and 0), because the fine mask holds only a few hundred sample points at the
+  coarse levels Lead-DBS uses and the optimizer can jump to a wrong result. In 11 open post-op
+  CTs the spread between repeated runs fell from 1.6 mm to 0.6 mm and no run diverged any more.
+  The result is no longer identical to Lead-DBS's and has not been compared with expert
+  localizations, so turning it on opens a window that says so and asks for confirmation. The
+  setting is not saved with the application settings. The review, the method log
+  (`schedule.fine_schedule`) and the methods text record that it was used; turning it on runs an
+  approved step again that was made with Lead-DBS's schedule, while an approved result made with
+  the stable step is kept when the option is off. The option is cleared whenever the mask leaves
+  *Coarse, then fine*. The run option is `brainshift_stable_fine`, also set by the environment variable
+  `DBSLOC_BRAINSHIFT_STABLE_FINE=1`; there is no command-line flag.
 
 With ANTs, *Coarse, then fine* runs as two `antsRegistration` calls, the coarse one and then the
 fine step starting from its result, so that the fine step can be checked.

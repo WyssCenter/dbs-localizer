@@ -631,6 +631,8 @@ pub struct DbslocAppState {
     pub atlas_dir_pick: crate::panels::FolderPick,
     #[serde(skip)]
     pub guided_stimulation: Option<String>,
+    #[serde(skip)]
+    pub confirm_stable_fine: bool,
 }
 
 impl Default for DbslocAppState {
@@ -666,6 +668,7 @@ impl Default for DbslocAppState {
             norm_grid: crate::panels::TemplateGridCache::default(),
             atlas_dir_pick: crate::panels::FolderPick::default(),
             guided_stimulation: None,
+            confirm_stable_fine: false,
         }
     }
 }
@@ -1365,6 +1368,7 @@ fn pipeline_run_options(
         )
         .unwrap_or_default(),
         brainshift_override_ct_check: req.brainshift_override_ct_check,
+        brainshift_stable_fine: req.brainshift_stable_fine,
         ..dbsloc_pipeline::options::RunOptions::new(bids_dir, subject)
     }
 }
@@ -4902,6 +4906,7 @@ impl DbslocApp {
         if let Some(mask) = out.recompute {
             self.progress.on_review_answered(Stage::Brainshift);
             self.state.stage.brainshift_mask = mask;
+            crate::panels::stable_fine_sync(&mut self.state);
             self.log_panel.push(if out.keep_fine {
                 "↻ brainshift: computing the correction again and keeping the fine step's result"
                     .to_owned()
@@ -5463,6 +5468,7 @@ impl DbslocApp {
 
         let dialog_open = self.confirm_quit
             || self.confirm_overwrite.is_some()
+            || self.state.confirm_stable_fine
             || !self.errors.is_empty()
             || self.show_shortcuts
             || self.methods_window.open;
@@ -5473,6 +5479,8 @@ impl DbslocApp {
                 self.show_shortcuts = false;
             } else if self.confirm_overwrite.is_some() {
                 self.confirm_overwrite = None;
+            } else if self.state.confirm_stable_fine {
+                self.state.confirm_stable_fine = false;
             } else if !self.errors.is_empty() {
                 self.errors.clear();
             } else {
@@ -6034,6 +6042,45 @@ impl DbslocApp {
                 }
             } else if keep || !self.stage_panel.running {
                 self.confirm_batch_stop = false;
+            }
+        }
+
+        crate::panels::stable_fine_sync(&mut self.state);
+        if self.state.confirm_stable_fine {
+            let mut accepted = false;
+            let mut cancelled = false;
+            egui::Window::new(crate::review::BRAINSHIFT_STABLE_FINE_TITLE)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .max_width(460.0)
+                .show(ctx, |ui| {
+                    for paragraph in crate::review::BRAINSHIFT_STABLE_FINE_TEXT {
+                        ui.add(egui::Label::new(paragraph).wrap());
+                        ui.add_space(4.0);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(
+                                egui::RichText::new(crate::review::BRAINSHIFT_STABLE_FINE_ON)
+                                    .strong(),
+                            )
+                            .on_hover_text("Use the shorter fine step for the next brain-shift run")
+                            .clicked()
+                        {
+                            accepted = true;
+                        }
+                        if ui
+                            .button("Cancel")
+                            .on_hover_text("Keep the Lead-DBS schedule")
+                            .clicked()
+                        {
+                            cancelled = true;
+                        }
+                    });
+                });
+            if accepted || cancelled {
+                crate::panels::stable_fine_confirmed(&mut self.state, accepted);
             }
         }
 

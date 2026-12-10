@@ -98,6 +98,20 @@ pub const BRAINSHIFT_RECOMPUTE_AFTER_RUN: &str = "Available while a run waits at
 pub const BRAINSHIFT_REJECT_HOVER: &str = "What Reject does for the brain-shift correction";
 pub const BRAINSHIFT_KEEP_FINE_LABEL: &str = "Use the fine result";
 pub const BRAINSHIFT_KEEP_FINE_HOVER: &str = "Compute the correction again and keep the fine step's result although the check rejected it. The method log and the methods text record the override; the run waits for your decision again";
+pub const BRAINSHIFT_STABLE_FINE_USED: &str =
+    "Fine step computed with the more stable schedule, which differs from Lead-DBS's.";
+pub const BRAINSHIFT_STABLE_FINE_LABEL: &str = "More stable fine step (differs from Lead-DBS)";
+pub const BRAINSHIFT_STABLE_FINE_HOVER: &str = "Runs the fine step with a shorter schedule that gave more repeatable results in our tests. The result differs from Lead-DBS's and has not been compared with expert localizations. Off by default";
+pub const BRAINSHIFT_STABLE_FINE_UNAVAILABLE: &str =
+    "Available only with the mask Coarse, then fine subcortical masks";
+pub const BRAINSHIFT_STABLE_FINE_TITLE: &str = "Turn on the more stable fine step?";
+pub const BRAINSHIFT_STABLE_FINE_TEXT: [&str; 4] = [
+    "What changes: the last registration step of the brain-shift correction, the one inside the fine subcortical mask, runs a shorter schedule than Lead-DBS uses. It skips the coarsest image levels that Lead-DBS starts with and runs fewer iterations. The earlier steps stay as they are.",
+    "Why: at those coarsest levels the fine mask holds only a few hundred sample points, so the optimizer can jump to a wrong result. We tested on 11 post-op CT scans from the publicly available open-DBS dataset. The differences between repeated runs (95th percentile) fell from 1.6 mm to 0.6 mm with ANTs and from 1.4 mm to 0.7 mm with the GPU engine, and runs that went far off fell from 12 of 154 to none of 66.",
+    "What you give up: the result is no longer identical to Lead-DBS's, and it has not been checked against expert localizations. The default copies Lead-DBS exactly.",
+    "The method log and the methods text record that this schedule was used.",
+];
+pub const BRAINSHIFT_STABLE_FINE_ON: &str = "Turn on";
 pub const BRAINSHIFT_CHECKS_HOVER: &str = "The fine step is rejected when it moves the fine mask by more than 2.5 mm on average or changes a scale by more than 12 % compared with the coarse result; on a post-op CT the correction stops when more than 5 % of the CT voxels inside the coarse mask hold no signal";
 
 pub fn brainshift_checks_lines(
@@ -129,6 +143,9 @@ pub fn brainshift_checks_lines(
         } else {
             format!("Fine step rejected: {measures}. The slides show the coarse result.")
         });
+    }
+    if s.stable_fine {
+        out.push(BRAINSHIFT_STABLE_FINE_USED.to_owned());
     }
     if let Some(why) = &s.fine_dropped {
         out.push(format!(
@@ -1527,6 +1544,7 @@ mod tests {
                 zero_fraction: 0.004,
                 overridden: false,
             }),
+            stable_fine: false,
         };
         let lines = brainshift_checks_lines(Some(&base));
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -1592,6 +1610,31 @@ mod tests {
     }
 
     #[test]
+    fn the_brainshift_review_says_when_the_stable_fine_step_was_used() {
+        use dbsloc_pipeline::brainshift::ReviewSummary;
+        let s = ReviewSummary {
+            mask: Some(dbsloc_pipeline::options::BrainshiftMask::CoarseFine),
+            shift_mean_mm: None,
+            shift_max_mm: None,
+            mask_source: None,
+            mask_dir: None,
+            fine_guard: None,
+            fine_dropped: None,
+            ct_check: None,
+            stable_fine: true,
+        };
+        assert_eq!(
+            brainshift_checks_lines(Some(&s)),
+            vec![BRAINSHIFT_STABLE_FINE_USED.to_owned()]
+        );
+        let off = ReviewSummary {
+            stable_fine: false,
+            ..s
+        };
+        assert!(brainshift_checks_lines(Some(&off)).is_empty());
+    }
+
+    #[test]
     fn the_brainshift_review_names_the_masks_and_offers_the_fine_step_by_the_masks_found_now() {
         use dbsloc_pipeline::brainshift::ReviewSummary;
         use dbsloc_pipeline::options::BrainshiftMask;
@@ -1605,6 +1648,7 @@ mod tests {
             fine_guard: None,
             fine_dropped: None,
             ct_check: None,
+            stable_fine: false,
         };
         let line = brainshift_masks_line(Some(&own)).expect("line");
         assert!(line.starts_with("Program's own masks, built from the AHEAD and MASSP 2.0 atlases"));
