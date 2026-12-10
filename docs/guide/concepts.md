@@ -18,7 +18,8 @@ standard brain, the MNI152NLin2009bAsym template ("MNI space"). The bundled temp
 voxels; others can be [downloaded](atlases-templates.md#templates).
 
 **Steps.** The pipeline runs a fixed sequence of steps: preprocessing, alignment of the scans,
-normalization to the template, electrode reconstruction, orientation of directional leads, the
+normalization to the template, the optional brain-shift correction and correction of the
+normalization by hand, electrode reconstruction, orientation of directional leads, the
 volume of activated tissue, and the 3D scene. You choose which steps run. Each step uses the
 results of the steps before it. [The processing steps](steps.md) describes each one.
 

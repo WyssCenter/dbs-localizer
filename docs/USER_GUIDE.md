@@ -12,7 +12,7 @@ The user guide is part of the documentation site in this folder (build it with
 | 3. The main window | [guide/application.md](guide/application.md) |
 | 4. Running the pipeline | [guide/pipeline.md](guide/pipeline.md); what each step does: [guide/steps.md](guide/steps.md) |
 | 5. Checking registrations | [guide/review.md](guide/review.md) |
-| 6. Checking and correcting the electrodes | [guide/correction.md](guide/correction.md) |
+| 6. Checking and correcting the electrodes | [guide/correction.md](guide/correction.md); the normalization: [guide/refine-normalization.md](guide/refine-normalization.md) |
 | 7. The 3D viewer | [guide/viewer.md](guide/viewer.md) |
 | 8. Stimulation and the volume of activated tissue | [guide/stimulation.md](guide/stimulation.md) |
 | 9. Importing Medtronic Percept session reports | [guide/session-reports.md](guide/session-reports.md) |

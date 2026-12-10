@@ -5,8 +5,9 @@ Every step that completes adds a dated paragraph, with references, to the subjec
 section of a paper.
 
 - **What adds an entry.** Each completed step (`preprocess`, `precoreg`, `coreg`, `normalize`,
-  `reconstruct`, `orientation`, `vat`), each VTA calculation of a group, and each saved manual
-  correction that moved a marker or set a roll. Skipped steps, plan-only runs and failed steps add
+  `brainshift`, `reconstruct`, `orientation`, `vat`), each saved or reverted refinement of the
+  normalization, each VTA calculation of a group, and each saved manual correction that moved a
+  marker or set a roll. Skipped steps, plan-only runs and failed steps add
   nothing, with one exception: when the `vat` step fails or is cancelled, the stimulation labels it
   had already computed are described.
 - **Nothing is overwritten.** New paragraphs are added at the end; earlier ones, also those of

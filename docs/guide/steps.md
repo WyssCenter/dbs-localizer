@@ -201,44 +201,10 @@ can be taken back. A record can also be made in the subject's own space (`"frame
 as *WarpDrive*'s *Inverse* view): its landmarks are points of the anchor image, and the correction
 is applied there, before the warp to the template.
 
-In the application the corrections are drawn in the *Refine normalization* tab. Open it with
-*Refine normalization* on the *Normalize* step card (shown once the normalization exists) or with
-*Refine…* in the registration review of the normalization after a run. To correct every subject
-during a run, tick *Refine by hand after Normalize* in the options of the *Normalize* step: the run
-then pauses after the normalization (and the brain-shift correction, when it is on) and opens the
-tab. Saving the corrections lets the run go on; *Close without changes* leaves the normalization
-as it is and lets the run go on (it asks first when there are unsaved corrections); *Stop the run*
-ends the run there. With the review set to *After all subjects* the run does not pause; open the
-tab from the step card when the run has finished. The pause also happens with the review *Off*,
-because it was asked for explicitly.
-
-The tab shows the template (or, in the native frame, the anchor image) in three panes with the
-subject image through the corrected normalization, the template as an overlay and the outlines of
-the chosen atlas set (DISTAL Minimal by default). The tools are *Smudge*, *Draw* (to or from the
-nearest structure, or to a line you draw), *Point to point*, *Shrink / Expand* and *Fixed point*;
-the corrections table edits each correction's name, radius (1 to 50 mm) and whether it is included, and
-*Undo* / *Redo* step through every change. *Frame* switches between *Template space* and *Native
-space* and carries the corrections to the other frame; the result counts as unsaved until it is
-saved. *Save*, *Save and approve* and *Revert to automatic normalization* do the same as the
-command below. The tab follows the subject selection like *Refine localization*: with unsaved
-corrections it asks first, and while a run waits for it or a save runs it stays on its subject.
-While a run goes on, the tab only shows the normalization (except when the run waits for this
-subject); correct and save when the run has finished. A run that computes the normalization (or a
-step before it) again closes the tab. *Open Refine
-normalization in separate window* (or `F11`) shows it in its own window.
-
-*Snap* fine-tunes the targets of the corrections with a short registration: one SyN stage
-registers the image, as the current refined normalization shows it, to the template (in *Native
-space*, the template to the image), after lining up their centres of mass, and moves the targets by
-the result. *Last correction* registers
-a box around the targets of the last correction (at least 30 mm on each side) and moves only those
-targets; *All corrections* registers the whole image and moves the targets of every correction.
-*Auto apply* runs Snap after each new correction. *Cancel Snap* stops it and keeps the targets;
-*Undo* takes a snap back. Snap runs on the graphics card when the normalization does, else with
-ANTs. Its settings follow the SyN stage of the SlicerANTs *QuickSyN* preset, as read from its source
-(SlicerANTs commit 2a55324); a comparison with WarpDrive's Snap in 3D Slicer is still open.
-Excluded corrections are not snapped. If you change a correction while Snap runs, its result is
-dropped; locking or closing the tab cancels it.
+In the application the corrections are drawn in the *Refine normalization* tab, which also
+offers *Snap*, a short registration that fine-tunes the targets of the corrections; open it from the
+*Normalize to template* step card, from the registration review, or let a run pause for it after the
+normalization. [Correcting the normalization](refine-normalization.md) explains the tab step by step.
 
 On the command line the step applies a saved refinement record,
 `warpdrive/sub-<id>_desc-refinement.json`, with `dbsloc norm refine my-study 01`; `--revert` goes

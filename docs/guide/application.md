@@ -23,7 +23,7 @@ layout* restores the original arrangement.
 | *3D Viewer* | `Ctrl+4` | leads, atlas and slices in 3D |
 | *Registration review* | `Ctrl+5` | overlays to check each registration |
 | *Refine localization* | `Ctrl+6` | manual correction of the leads |
-| *Refine normalization* | | manual correction of the normalization ([Refine normalization](steps.md#refine-normalization)) |
+| *Refine normalization* | | manual correction of the normalization ([Correcting the normalization](refine-normalization.md)) |
 | *Stimulation* | | the stimulation editor |
 | *Group analysis* | `Ctrl+7` | group analyses |
 
