@@ -73,7 +73,9 @@ first). `E_REFINE_solve`: the corrections cannot be fitted (the landmark system 
 solution); undo the last correction, or raise the *Stiffness* under *Advanced*. `E_REFINE_method`: the normalization has no deformable part to correct.
 `E_REFINE_import`: the Lead-DBS *WarpDrive* files in `warpdrive/` do not match each other.
 `E_REFINE_export`: `dbsloc norm export-leaddbs` refuses to replace files it did not write, such as
-Lead-DBS's own normalization or an unimported *WarpDrive* session; move them away first
+Lead-DBS's own normalization or coregistered scans, or an unimported *WarpDrive* session; move them
+away first. It also stops when the coregistered T2w that the normalization used is missing: run `normalize`
+again
 ([Correcting the normalization](guide/refine-normalization.md)).
 
 **DICOM import fails (`E_DCM2NIIX`).** The converter could not read the folder. Make sure the

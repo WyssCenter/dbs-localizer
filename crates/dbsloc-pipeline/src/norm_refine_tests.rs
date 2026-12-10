@@ -67,14 +67,21 @@ fn auto_pair(a: &AffineTransform, w: [f64; 3]) -> (TransformChain, TransformChai
     (forward, inverse)
 }
 
+const ANCHOR_RAW: &str = "sub-1_ses-preop_T1w.nii.gz";
+
+fn raw_anat(root: &Path, name: &str) -> PathBuf {
+    root.join("rawdata/sub-1/ses-preop/anat").join(name)
+}
+
 fn case(tag: &str) -> Case {
+    case_with(tag, ANCHOR_RAW)
+}
+
+fn case_with(tag: &str, anchor_raw: &str) -> Case {
     let root = std::env::temp_dir().join(format!("dbsloc_refine_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let g = tgrid();
-    ramp(
-        &g,
-        &root.join("rawdata/sub-1/ses-preop/anat/sub-1_ses-preop_T1w.nii.gz"),
-    );
+    ramp(&g, &raw_anat(&root, anchor_raw));
     let tpl = root.join("tpl").join("t1.nii.gz");
     ramp(&g, &tpl);
     let sub = resolve_subject_with(&root, "1", false).unwrap();
@@ -1260,12 +1267,12 @@ fn anchor_grid() -> Grid {
 }
 
 fn export_case(tag: &str) -> Case {
-    let mut c = case(tag);
-    ramp(
-        &anchor_grid(),
-        &c.root
-            .join("rawdata/sub-1/ses-preop/anat/sub-1_ses-preop_T1w.nii.gz"),
-    );
+    export_case_with(tag, ANCHOR_RAW)
+}
+
+fn export_case_with(tag: &str, anchor_raw: &str) -> Case {
+    let mut c = case_with(tag, anchor_raw);
+    ramp(&anchor_grid(), &raw_anat(&c.root, anchor_raw));
     c.opts.normalization_template = Some(c.root.join("tpl").join("t1.nii.gz"));
     c
 }
@@ -1737,6 +1744,208 @@ fn the_export_refuses_refined_composites_without_an_applied_record() {
     let err = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
     assert!(err.to_string().contains("E_REFINE_export"), "{err}");
     assert!(!derivatives::norm_forward_leaddbs(&c.sub, SPACE).exists());
+}
+
+fn anat_export_case(tag: &str) -> Case {
+    let mut c = export_case_with(tag, "sub-1_ses-preop_acq-iso_T1w.nii.gz");
+    ramp(
+        &anchor_grid(),
+        &raw_anat(&c.root, "sub-1_ses-preop_acq-ax_T2w.nii.gz"),
+    );
+    c.sub = resolve_subject_with(&c.root, "1", false).unwrap();
+    ramp(&anchor_grid(), &derivatives::precoreg_image(&c.sub));
+    ramp(&tgrid(), &derivatives::coreg_t2_image(&c.sub));
+    c.sub = resolve_subject_with(&c.root, "1", false).unwrap();
+    set_channels(&c, &["T1w", "T2w"]);
+    c
+}
+
+fn set_channels(c: &Case, channels: &[&str]) {
+    let log_path = derivatives::norm_method_log(&c.sub);
+    let mut log: Value = serde_json::from_slice(&std::fs::read(&log_path).unwrap()).unwrap();
+    log["channels"] = json!(channels);
+    std::fs::write(&log_path, log.to_string()).unwrap();
+}
+
+fn gunzip(path: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(
+        &mut flate2::read::MultiGzDecoder::new(std::fs::File::open(path).unwrap()),
+        &mut out,
+    )
+    .unwrap();
+    out
+}
+
+#[test]
+fn the_export_copies_the_preop_images_under_lead_dbs_names() {
+    let c = anat_export_case("export_anat");
+    let mut lines = Vec::new();
+    let report =
+        crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    let t1 = c
+        .sub
+        .coreg_dir
+        .join("sub-1_ses-preop_space-anchorNative_desc-preproc_acq-iso_T1w.nii");
+    let t2 = c
+        .sub
+        .coreg_dir
+        .join("sub-1_ses-preop_space-anchorNative_desc-preproc_acq-ax_T2w.nii");
+    assert_eq!(report.leaddbs_images, vec![t1.clone(), t2.clone()]);
+    assert!(
+        lines.iter().any(|l| l
+            .starts_with("dbsloc: note: refine: wrote the pre-op images Lead-DBS hands WarpDrive")),
+        "{lines:?}"
+    );
+    for (copy, source) in [
+        (&t1, derivatives::precoreg_image(&c.sub)),
+        (&t2, derivatives::coreg_t2_image(&c.sub)),
+    ] {
+        let bytes = std::fs::read(copy).unwrap();
+        assert_eq!(&bytes[..4], &348i32.to_le_bytes());
+        assert_eq!(bytes, gunzip(&source));
+        let a = fastwarp_reg::nifti_io::read_grid(copy).unwrap();
+        let b = fastwarp_reg::nifti_io::read_grid(&source).unwrap();
+        assert_eq!(a.size(), b.size());
+        assert_eq!(
+            a.index_to_point([1.0, 2.0, 3.0]),
+            b.index_to_point([1.0, 2.0, 3.0])
+        );
+    }
+    let log: Value = serde_json::from_slice(
+        &std::fs::read(derivatives::norm_leaddbs_export_log(&c.sub)).unwrap(),
+    )
+    .unwrap();
+    for p in [&t1, &t2] {
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            log["anat_sha256"][&name],
+            json!(crate::norm_refine::file_sha(p).unwrap())
+        );
+    }
+}
+
+#[test]
+fn the_export_replaces_its_own_copies_but_not_foreign_ones() {
+    let c = anat_export_case("export_anat_overwrite");
+    crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let t2 = c
+        .sub
+        .coreg_dir
+        .join("sub-1_ses-preop_space-anchorNative_desc-preproc_acq-ax_T2w.nii");
+    ramp(&anchor_grid(), &derivatives::coreg_t2_image(&c.sub));
+    crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    assert_eq!(
+        std::fs::read(&t2).unwrap(),
+        gunzip(&derivatives::coreg_t2_image(&c.sub))
+    );
+    std::fs::write(&t2, b"coregistered by lead-dbs").unwrap();
+    let fwd = derivatives::norm_forward_leaddbs(&c.sub, SPACE);
+    let fwd_before = std::fs::read(&fwd).unwrap();
+    let err = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("E_REFINE_export"), "{err}");
+    assert!(err.to_string().contains("coregistered again"), "{err}");
+    assert_eq!(std::fs::read(&t2).unwrap(), b"coregistered by lead-dbs");
+    assert_eq!(std::fs::read(&fwd).unwrap(), fwd_before);
+}
+
+#[test]
+fn the_export_stops_when_the_coregistered_t2w_is_missing() {
+    let c = anat_export_case("export_anat_missing");
+    std::fs::remove_file(derivatives::coreg_t2_image(&c.sub)).unwrap();
+    let err = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("E_REFINE_export"), "{err}");
+    assert!(err.to_string().contains("coregistered T2w image"), "{err}");
+    assert!(err.to_string().contains("run normalize again"), "{err}");
+    assert!(!c
+        .sub
+        .coreg_dir
+        .join("sub-1_ses-preop_space-anchorNative_desc-preproc_acq-iso_T1w.nii")
+        .exists());
+    assert!(!derivatives::norm_forward_leaddbs(&c.sub, SPACE).exists());
+}
+
+#[test]
+fn a_t1_only_normalization_exports_with_a_warning_for_the_t2w() {
+    let c = anat_export_case("export_anat_t1only");
+    std::fs::remove_file(derivatives::coreg_t2_image(&c.sub)).unwrap();
+    set_channels(&c, &["T1w"]);
+    ramp(
+        &anchor_grid(),
+        &raw_anat(&c.root, "sub-1_ses-preop_acq-iso_PDw.nii.gz"),
+    );
+    let sub = resolve_subject_with(&c.root, "1", false).unwrap();
+    let mut lines = Vec::new();
+    let report =
+        crate::norm_export::export_leaddbs(&sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    assert_eq!(
+        report.leaddbs_images,
+        vec![sub
+            .coreg_dir
+            .join("sub-1_ses-preop_space-anchorNative_desc-preproc_acq-iso_T1w.nii")]
+    );
+    for name in [
+        "sub-1_ses-preop_space-anchorNative_desc-preproc_acq-ax_T2w.nii",
+        "sub-1_ses-preop_space-anchorNative_desc-preproc_acq-iso_PDw.nii",
+    ] {
+        assert!(
+            lines.iter().any(|l| l
+                .starts_with("dbsloc: warning: refine: Lead-DBS also hands WarpDrive")
+                && l.contains(name)),
+            "{name}: {lines:?}"
+        );
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("acq-ax_T2w.nii") && l.contains("did not use the T2w")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("acq-iso_PDw.nii") && l.contains("does not coregister")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn the_first_export_leaves_a_coregistered_scan_lead_dbs_wrote() {
+    let c = anat_export_case("export_anat_foreign");
+    let t1 = c
+        .sub
+        .coreg_dir
+        .join("sub-1_ses-preop_space-anchorNative_desc-preproc_acq-iso_T1w.nii");
+    std::fs::write(&t1, b"lead-dbs coregistration").unwrap();
+    let err = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("coregistered again"), "{err}");
+    assert_eq!(std::fs::read(&t1).unwrap(), b"lead-dbs coregistration");
+    assert!(!derivatives::norm_forward_leaddbs(&c.sub, SPACE).exists());
+    assert!(!derivatives::norm_leaddbs_export_log(&c.sub).exists());
+}
+
+#[test]
+fn an_uncompressed_source_is_copied_byte_for_byte() {
+    let c = case("export_anat_plain");
+    let src = c.root.join("plain.nii");
+    ramp(&anchor_grid(), &src);
+    assert_eq!(&std::fs::read(&src).unwrap()[..4], &348i32.to_le_bytes());
+    let dest = c.root.join("copy.nii");
+    crate::norm_export::write_nii_copy(&src, &dest).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), std::fs::read(&src).unwrap());
+}
+
+#[test]
+fn a_raw_name_without_acq_gets_no_lead_dbs_copy() {
+    let c = export_case("export_anat_noacq");
+    let mut lines = Vec::new();
+    let report =
+        crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut collect(&mut lines)).unwrap();
+    assert!(report.leaddbs_images.is_empty());
+    assert!(
+        lines.iter().any(|l| l.contains("has no acq entity")),
+        "{lines:?}"
+    );
 }
 
 fn native_record(corrections: Vec<Correction>) -> Record {

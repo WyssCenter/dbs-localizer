@@ -18,9 +18,9 @@ use crate::run::options::{build, resolve_choices, RunInputs, StepBackendFlags};
 
 #[derive(Subcommand)]
 pub enum NormCmd {
-    /// apply the saved refinement of the normalization (warpdrive/sub-<id>_desc-refinement.json) as the Save button of Refine normalization does, or go back to the automatic normalization with --revert
+    /// apply the saved refinement of the normalization (warpdrive/sub-<id>_desc-refinement.json) as the Save button of Refine normalization does, or go back to the automatic normalization with --revert; when the subject has no refinement record yet, it imports the corrections of a Lead-DBS WarpDrive session (warpdrive/source.json and target.json) and applies them
     Refine(RefineArgs),
-    /// write the normalization as the dense warp pair Lead-DBS reads (normalization/transformations/sub-<id>_from-anchorNative_to-<space>_desc-ants.nii.gz and its inverse), with the refinement's landmarks for WarpDrive, and label the normalization log so Lead-DBS offers WarpDrive
+    /// write the normalization as the dense warp pair Lead-DBS reads (normalization/transformations/sub-<id>_from-anchorNative_to-<space>_desc-ants.nii.gz and its inverse), with the refinement's landmarks for WarpDrive, copies of the coregistered pre-op images under the names Lead-DBS hands WarpDrive (coregistration/anat/sub-<id>_ses-preop_space-anchorNative_desc-preproc_acq-<acq>_<suffix>.nii), and label the normalization log so Lead-DBS offers WarpDrive
     ExportLeaddbs(ExportArgs),
 }
 
