@@ -48,7 +48,7 @@
 
 use rayon::prelude::*;
 
-use crate::error::{invalid, Result};
+use crate::error::{invalid, RegError, Result};
 use crate::grid::Grid;
 use crate::interp::{central_difference_at_point, linear_at_point};
 use crate::linalg::Vec3;
@@ -58,6 +58,21 @@ use crate::transform::{LinearMovingTransform, TransformChain};
 use crate::volume::Volume;
 
 const PADDING: usize = 2;
+
+/// The error message when no sample of an evaluation contributes (ITK's "All samples map outside
+/// moving image buffer").
+pub const NO_VALID_SAMPLE: &str = "all samples map outside the moving image buffer";
+
+/// The error message when the joint histogram of an evaluation sums to zero.
+pub const JOINT_PDF_ZERO: &str = "joint PDF summed to zero";
+
+/// Whether `e` is the failure ITK's Mattes metric throws when an evaluation has no usable
+/// sample ([`NO_VALID_SAMPLE`], [`JOINT_PDF_ZERO`]). antsRegistration catches it inside a linear
+/// stage and drops that stage.
+pub fn is_no_valid_sample(e: &RegError) -> bool {
+    matches!(e, RegError::Invalid { what: "mattes", message }
+        if message == NO_VALID_SAMPLE || message == JOINT_PDF_ZERO)
+}
 
 /// ITK `BSplineKernelFunction<3>::Evaluate`.
 pub fn cubic_bspline(u: f64) -> f64 {
@@ -767,17 +782,14 @@ pub fn finish_histogram(
     want_ratio: bool,
 ) -> Result<HistogramResult> {
     if num_valid == 0 {
-        return Err(invalid(
-            "mattes",
-            "all samples map outside the moving image buffer",
-        ));
+        return Err(invalid("mattes", NO_VALID_SAMPLE));
     }
     let mut pdf_sum = Kahan::new();
     for v in &joint {
         pdf_sum.add(*v);
     }
     if pdf_sum.sum < f64::EPSILON {
-        return Err(invalid("mattes", "joint PDF summed to zero"));
+        return Err(invalid("mattes", JOINT_PDF_ZERO));
     }
     let norm = 1.0 / pdf_sum.sum;
     for v in &mut joint {

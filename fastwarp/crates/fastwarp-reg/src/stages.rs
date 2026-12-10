@@ -1534,6 +1534,50 @@ mod tests {
     }
 
     #[test]
+    fn a_stage_whose_metric_loses_every_sample_is_dropped_and_the_next_one_starts_before_it() {
+        let (fx, mv) = pair();
+        let run = |linear: Vec<LinearRecipe>| {
+            let plan = StagePlan {
+                initial: InitialTransform::CentreOfMass,
+                linear,
+                syn: Vec::new(),
+                winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
+                linear_check: None,
+                histogram_matching: false,
+            };
+            register_stages(
+                &CpuBackend,
+                &CpuLinearEngine,
+                &plan,
+                &fx,
+                &mv,
+                None,
+                &SynOptions::default(),
+            )
+            .unwrap()
+        };
+        let rigid = small(LinearRecipe::cohort_rigid());
+        let affine = small(LinearRecipe::cohort_affine());
+        let blown = LinearRecipe {
+            gradient_step: 1.0e4,
+            ..affine.clone()
+        };
+        let with_drop = run(vec![rigid.clone(), blown, affine.clone()]);
+        let without = run(vec![rigid, affine]);
+        assert_eq!(with_drop.linear.len(), 3);
+        assert!(with_drop.linear[0].dropped.is_none());
+        let why = with_drop.linear[1].dropped.as_deref().unwrap();
+        assert!(why.contains("all samples map outside"), "{why}");
+        assert!(with_drop.linear[2].dropped.is_none());
+        assert_eq!(
+            with_drop.linear[1].affine.center,
+            with_drop.linear[0].affine.center
+        );
+        assert_eq!(with_drop.total, without.total);
+        assert_eq!(with_drop.warped.data(), without.warped.data());
+    }
+
+    #[test]
     fn a_given_affine_starts_the_chain_and_centres_the_first_stage() {
         let (fx, mv) = pair();
         let start = AffineTransform::new(IDENTITY3, [3.0, -1.5, 0.5], [10.0, 12.0, 14.0]);

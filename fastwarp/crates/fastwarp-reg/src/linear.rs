@@ -44,7 +44,7 @@ use crate::init::{initial_transform, InitFeature};
 use crate::interp::linear_at_point;
 use crate::linalg::{mat3_mul_vec, vec3_add, vec3_sub, Vec3};
 use crate::mask::MaskVolume;
-use crate::metric::mi::{fixed_sample_range, MattesMi, MiBinning, MiInputs};
+use crate::metric::mi::{fixed_sample_range, is_no_valid_sample, MattesMi, MiBinning, MiInputs};
 use crate::optimizer::{corner_points, optimise_level_async, CgSettings, CgTrace, LinearMetric};
 use crate::pyramid::{
     level_virtual_grid, shrink_factors_per_dimension, smooth_for_level, SigmaUnits,
@@ -468,16 +468,26 @@ pub struct LinearStageResult {
     pub affine: AffineTransform,
     /// Per-level traces.
     pub levels: Vec<LinearLevelTrace>,
+    /// Why the stage was dropped: at the level named, an evaluation of the metric had no usable
+    /// sample, so the stage contributes the identity (`transform` is the start), as
+    /// antsRegistration drops a stage whose metric throws; `levels` holds the levels that ended
+    /// before it. `None` for a stage that ran.
+    pub dropped: Option<String>,
 }
 
 impl LinearStageResult {
     /// The metric value on the last `DIAGNOSTIC` line of the last level (what ANTs prints on
-    /// stdout with `--verbose 1`). `None` when the last level took no iteration.
+    /// stdout with `--verbose 1`). `None` when the last level took no iteration or the stage
+    /// was dropped.
     pub fn final_metric(&self) -> Option<f64> {
+        if self.dropped.is_some() {
+            return None;
+        }
         self.levels.last().and_then(|l| l.cg.final_value())
     }
 
-    /// One message per skipped level, the stage named as `stage` (for example "rigid stage").
+    /// One message per skipped level and one for a dropped stage, the stage named as `stage`
+    /// (for example "rigid stage").
     pub fn warnings(&self, stage: &str) -> Vec<String> {
         let n = self.levels.len();
         self.levels
@@ -492,6 +502,12 @@ impl LinearStageResult {
                     )
                 })
             })
+            .chain(self.dropped.as_ref().map(|why| {
+                format!(
+                    "{stage} was dropped: {why}; as antsRegistration does, the stage contributes \
+                     the identity and the next stage starts from the transform before it"
+                )
+            }))
             .collect()
     }
 }
@@ -941,6 +957,7 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
         optimised: start,
     };
     let mut levels = Vec::with_capacity(recipe.levels());
+    let mut dropped = None;
     let moving_mask = recipe.moving_mask.clone().map(Arc::new);
     for level in 0..recipe.levels() {
         check_cancel(cancel)?;
@@ -1056,7 +1073,19 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
             }),
             None => (run.await, None),
         };
-        let (next, cg) = outcome?;
+        let (next, cg) = match outcome {
+            Ok(done) => done,
+            Err(e) if is_no_valid_sample(&e) => {
+                dropped = Some(format!(
+                    "level {} of {} (shrink factors {}): {e}",
+                    level + 1,
+                    recipe.levels(),
+                    shrink_text(factors)
+                ));
+                break;
+            }
+            Err(e) => return Err(e),
+        };
         current = next;
         levels.push(LinearLevelTrace {
             level,
@@ -1083,6 +1112,14 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
                 cache.samples.push(entry);
             }
         }
+    }
+    if dropped.is_some() {
+        return Ok(LinearStageResult {
+            transform: start,
+            affine: start.to_affine(),
+            levels,
+            dropped,
+        });
     }
     if !levels.is_empty() && levels.iter().all(|l| l.skipped.is_some()) {
         let detail: Vec<String> = levels
@@ -1111,6 +1148,7 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
         transform: current.optimised,
         affine: current.optimised.to_affine(),
         levels,
+        dropped: None,
     })
 }
 
@@ -1698,6 +1736,102 @@ mod tests {
         assert!(e.contains("level 1 (shrink factors 6x6x6)"), "{e}");
         assert!(e.contains("candidate points"), "{e}");
         assert!(e.contains("smaller shrink factors"), "{e}");
+    }
+
+    #[test]
+    fn a_stage_whose_metric_loses_every_sample_is_dropped_as_ants_drops_it() {
+        let fixed = volume(30, 1.0, &AffineTransform::identity());
+        let moving = volume(
+            30,
+            1.0,
+            &AffineTransform::from_translation([1.0, -0.5, 0.5]),
+        );
+        let start =
+            ParametricTransform::affine(&AffineTransform::new(IDENTITY3, [0.0; 3], [14.5; 3]));
+        let recipe = LinearRecipe {
+            iterations: vec![5, 5],
+            shrink_factors: vec![2, 1],
+            smoothing_sigmas: vec![1.0, 0.0],
+            gradient_step: 1.0e4,
+            ..LinearRecipe::cohort(LinearKind::Affine)
+        };
+        let out = run_linear_stage(
+            &CpuLinearEngine,
+            &recipe,
+            &fixed,
+            &moving,
+            AffineTransform::identity(),
+            start,
+        )
+        .unwrap();
+        let why = out.dropped.clone().unwrap();
+        assert!(
+            why.starts_with(
+                "level 1 of 2 (shrink factors 2x2x2): mattes: all samples map outside the moving \
+                 image buffer"
+            ),
+            "{why}"
+        );
+        assert!(out.levels.is_empty());
+        assert_eq!(out.transform, start);
+        assert_eq!(out.affine, start.to_affine());
+        assert_eq!(out.final_metric(), None);
+        let warnings = out.warnings("affine stage");
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].starts_with("affine stage was dropped: level 1 of 2"),
+            "{}",
+            warnings[0]
+        );
+
+        let ran = run_linear_stage(
+            &CpuLinearEngine,
+            &LinearRecipe {
+                gradient_step: 0.1,
+                ..recipe.clone()
+            },
+            &fixed,
+            &moving,
+            AffineTransform::identity(),
+            start,
+        )
+        .unwrap();
+        assert!(ran.dropped.is_none());
+        assert!(ran.warnings("affine stage").is_empty());
+        assert!(ran.final_metric().is_some());
+
+        let late = run_linear_stage(
+            &CpuLinearEngine,
+            &LinearRecipe {
+                iterations: vec![0, 5],
+                ..recipe.clone()
+            },
+            &fixed,
+            &moving,
+            AffineTransform::identity(),
+            start,
+        )
+        .unwrap();
+        let why = late.dropped.clone().unwrap();
+        assert!(
+            why.starts_with("level 2 of 2 (shrink factors 1x1x1)"),
+            "{why}"
+        );
+        assert_eq!(late.levels.len(), 1);
+        assert_eq!(late.transform, start);
+        assert_eq!(late.final_metric(), None);
+
+        let flat = Volume::from_vec(*moving.grid(), vec![0.5; moving.grid().num_voxels()]).unwrap();
+        let e = run_linear_stage(
+            &CpuLinearEngine,
+            &recipe,
+            &fixed,
+            &flat,
+            AffineTransform::identity(),
+            start,
+        )
+        .unwrap_err();
+        assert!(!is_no_valid_sample(&e), "{e}");
     }
 
     #[test]
