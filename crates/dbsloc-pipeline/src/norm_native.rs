@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 
 use fastwarp_reg::apply::{apply_chain, apply_nifti, Interpolation};
 use fastwarp_reg::linear::{LinearRecipe, LinearStageResult};
+use fastwarp_reg::recipe::SynRecipe;
 use fastwarp_reg::register::{write_linear_output, write_outputs, LinearPlan};
 use fastwarp_reg::stages::{LinearCheck, StagePlan, StagesOutput};
 use fastwarp_reg::syn::SynLevelTrace;
@@ -316,6 +317,33 @@ pub(crate) fn linear_check_plan(
     Ok(())
 }
 
+fn research_recipe(
+    mut lin: LinearPlan,
+    mut syn: SynRecipe,
+    extra: &mut Map<String, Value>,
+) -> (LinearPlan, SynRecipe) {
+    if std::env::var("DBSLOC_RESEARCH_LINEAR").as_deref() == Ok("leaddbs") {
+        for r in [&mut lin.rigid, &mut lin.affine] {
+            r.gradient_step = 0.1;
+            r.iterations = vec![1000, 500, 250, 0];
+            r.convergence_threshold = 1e-7;
+            r.convergence_window = 10;
+            r.shrink_factors = vec![12, 8, 4, 1];
+            r.smoothing_sigmas = vec![5.0, 4.0, 3.0, 1.0];
+        }
+    }
+    if let Ok(w) = std::env::var("DBSLOC_RESEARCH_SYN_WEIGHTS") {
+        let w: Vec<f64> = w.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        if w.len() == syn.channel_weights.len() && w.len() > 1 {
+            syn.channel_weights = w;
+        }
+    }
+    extra.insert("research_rigid".into(), json!(format!("{:?}", lin.rigid)));
+    extra.insert("research_affine".into(), json!(format!("{:?}", lin.affine)));
+    extra.insert("research_syn".into(), json!(format!("{:?}", syn)));
+    (lin, syn)
+}
+
 fn register_stages_and_write(
     job: &PairJob<'_>,
     fixed: Vec<Volume<f64>>,
@@ -337,7 +365,10 @@ fn register_stages_and_write(
             );
             scrf_stage_plan(job.syn, fixed.len(), mask, stage)?
         }
-        None => StagePlan::cohort(&LinearPlan::cohort(), &job.syn.main(fixed.len())),
+        None => {
+            let (lin, syn) = research_recipe(LinearPlan::cohort(), job.syn.main(fixed.len()), extra);
+            StagePlan::cohort(&lin, &syn)
+        }
     };
     if let Some(mask) = job.linear_check {
         linear_check_plan(&mut plan, mask, stage)?;
@@ -440,11 +471,11 @@ fn register_and_write(
     let engine = job.engine;
     let stage = job.stage;
     cancelled(job.cancel)?;
-    let recipe = job.syn.main(fixed.len());
+    let (lin_plan, recipe) = research_recipe(LinearPlan::cohort(), job.syn.main(fixed.len()), extra);
     let t = Instant::now();
     let out = engine
         .register_cancellable(
-            &LinearPlan::cohort(),
+            &lin_plan,
             &recipe,
             &fixed,
             &moving,
