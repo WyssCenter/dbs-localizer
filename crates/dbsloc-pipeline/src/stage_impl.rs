@@ -1734,9 +1734,7 @@ fn merge_record_timings(
     let Some(obj) = v.as_object_mut() else {
         return Ok(());
     };
-    if dropped.as_array().is_some_and(|a| !a.is_empty()) {
-        obj.insert("reg_dropped".into(), dropped);
-    }
+    obj.insert("reg_dropped".into(), dropped);
     let timings = obj.entry("reg_timings").or_insert_with(|| json!({}));
     if let Some(t) = timings.as_object_mut() {
         if let Some(levels) = full_levels {
@@ -4802,6 +4800,9 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
         assert_eq!(v["reg_dropped"][0]["stage"], json!("masked rigid"));
         assert_eq!(v["reg_dropped"][0]["level"], json!(0));
+        merge_record_timings(&record, 1.0, None, dropped_stages(&[]), 2.0).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        assert_eq!(v["reg_dropped"], json!([]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -740,6 +740,39 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_stage_is_written_to_the_normalize_record_and_logged() {
+        let rigid = crate::stage_impl::test_linear_stage(&[None]);
+        let mut affine = crate::stage_impl::test_linear_stage(&[None, None]);
+        affine.dropped = Some("level 3 of 4: no usable sample".to_owned());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut extra = serde_json::Map::new();
+        super::record_linear(
+            Some(&tx),
+            "normalize",
+            &rigid,
+            &affine,
+            &fastwarp_reg::transform::AffineTransform::from_translation([0.0; 3]),
+            &mut extra,
+        );
+        drop(tx);
+        let d = &extra["reg_dropped"];
+        assert_eq!(d.as_array().unwrap().len(), 1);
+        assert_eq!(d[0]["index"], serde_json::json!(1));
+        assert_eq!(d[0]["stage"], serde_json::json!("affine"));
+        assert_eq!(d[0]["level"], serde_json::json!(2));
+        let lines: Vec<String> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                crate::protocol::RunEvent::LogLine { line } => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("dbsloc: warning: normalize: affine stage was dropped")));
+    }
+
+    #[test]
     fn injected_t2_rigid_reads_the_first_affine_of_a_transform_file() {
         let dir = std::env::temp_dir().join(format!("dbsloc_t2_inject_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

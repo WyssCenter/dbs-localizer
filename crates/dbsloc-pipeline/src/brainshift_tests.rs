@@ -1335,6 +1335,75 @@ fn the_result_check_keeps_the_coarse_result_unless_the_override_asks() {
     assert!(n.limits.is_none() && n.guard.is_none());
 }
 
+fn dropped_extra(index: usize) -> Map<String, Value> {
+    let mut extra = Map::new();
+    extra.insert(
+        "reg_dropped".into(),
+        json!([{
+            "index": index,
+            "stage": format!("S{}", index + 1),
+            "level": 0,
+            "reason": "level 1 of 3 (shrink factors 4x4x4): no usable sample"
+        }]),
+    );
+    extra
+}
+
+#[test]
+fn a_dropped_fine_stage_keeps_the_coarse_result_and_says_so() {
+    let coarse = AffineTransform::from_translation([0.4, 0.0, 0.0]);
+    let registered = Registered {
+        total: coarse,
+        coarse: Some(coarse),
+        extra: dropped_extra(FINE_STAGE_INDEX),
+    };
+    let c = check_result(
+        &registered,
+        &checked_case(2),
+        BrainshiftMask::CoarseFine,
+        false,
+    )
+    .unwrap();
+    assert_eq!(c.applied, coarse);
+    let why = c.fine_dropped.clone().unwrap();
+    assert!(why.contains("no usable sample"), "{why}");
+    assert!(fine_dropped_warning(&why).contains("S4 was dropped"));
+    let other = Registered {
+        total: coarse,
+        coarse: Some(coarse),
+        extra: dropped_extra(1),
+    };
+    let kept = check_result(&other, &checked_case(2), BrainshiftMask::CoarseFine, false).unwrap();
+    assert!(kept.fine_dropped.is_none());
+    assert_eq!(kept.applied, coarse);
+}
+
+#[test]
+fn a_dropped_coarse_masked_stage_stops_the_step() {
+    let coarse = AffineTransform::from_translation([0.4, 0.0, 0.0]);
+    for (masks, mask) in [(1, BrainshiftMask::Coarse), (2, BrainshiftMask::CoarseFine)] {
+        let registered = Registered {
+            total: coarse,
+            coarse: Some(coarse),
+            extra: dropped_extra(COARSE_STAGE_INDEX),
+        };
+        let e = check_result(&registered, &checked_case(masks), mask, false)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.starts_with("brainshift: E_SCRF_dropped: "), "{e}");
+        assert!(e.contains("S3") && e.contains("no usable sample"), "{e}");
+    }
+    let early = Registered {
+        total: coarse,
+        coarse: Some(coarse),
+        extra: dropped_extra(0),
+    };
+    let c = check_result(&early, &checked_case(1), BrainshiftMask::Coarse, false).unwrap();
+    assert_eq!(c.applied, coarse);
+    assert!(c.fine_dropped.is_none());
+}
+
 #[test]
 fn the_ants_coarse_fine_runs_as_the_coarse_call_then_the_fine_stage() {
     let s = Schedule::for_box([100, 100, 100]);
