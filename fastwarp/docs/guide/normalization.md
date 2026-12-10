@@ -128,13 +128,13 @@ direction it maps; the result's `files` lists the paths written.
 | `affine_parameters` | `list[float]` | The 12 parameters of the affine (the 3 × 3 matrix row by row, then the translation in millimetres): the start and every linear stage combined, as in `0GenericAffine.mat`. |
 | `affine_center` | `list[float]` | The centre of rotation of that affine, in LPS millimetres. |
 | `initial_parameters`, `initial_center` | `list[float]` | The start of the chain: the centre-of-mass translation, the identity, or the given affine. |
-| `linear_stages` | `list[dict]` | One dict per linear stage, in order: `transform` (`"rigid"` or `"affine"`), `iterations` per level, and `metric`, the final negative mutual information (`None` when the last level ran no iteration). |
+| `linear_stages` | `list[dict]` | One dict per linear stage, in order: `transform` (`"rigid"` or `"affine"`), `iterations` per level, `metric`, the final negative mutual information (`None` when the last level ran no iteration or the stage was dropped), and `dropped`, whether the stage was dropped because an evaluation of its metric had no usable sample. |
 | `deformable` | `bool` | Whether a SyN stage ran. |
 | `files` | `list[str]` | The paths written, in the order composites, `0GenericAffine.mat`, warps, warped image. |
 | `peak_gpu_bytes` | `int` | The most GPU memory the engine's buffers held at one time during the run. |
 | `memory_budget_bytes` | `int` | The memory budget the capacity check used. |
 | `recipe` | `dict` | The full recipe that ran, every field present. |
-| `warnings` | `list[str]` | One entry per linear level skipped because its sample points leave mutual information undefined; each is also emitted as a `UserWarning`. Empty when every level ran. |
+| `warnings` | `list[str]` | One entry per linear level skipped because its sample points leave mutual information undefined, and one per linear stage dropped because an evaluation of the metric had no usable sample; each is also emitted as a `UserWarning`. Empty when every level ran. |
 
 Each entry of `levels` is a tuple `(level, grid_size, iterations, converged, energy)`:
 

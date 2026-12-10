@@ -1428,6 +1428,7 @@ fn coregister_native_with(
         &record_tmp,
         full_s,
         Some(linear_levels(&out.rigid)),
+        Some(dropped_stages(&[("masked rigid", &out.rigid)])),
         total_start.elapsed().as_secs_f64(),
     )?;
     Ok(())
@@ -1567,6 +1568,7 @@ fn run_coregister_ants(
         &record_tmp,
         full_s,
         None,
+        None,
         total_start.elapsed().as_secs_f64(),
     )?;
     Ok(())
@@ -1657,6 +1659,23 @@ pub(crate) fn linear_levels(stage: &LinearStageResult) -> Value {
         .collect::<Vec<_>>())
 }
 
+pub(crate) fn dropped_stages(stages: &[(&str, &LinearStageResult)]) -> Value {
+    json!(stages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (name, stage))| {
+            stage.dropped.as_ref().map(|reason| {
+                json!({
+                    "index": index,
+                    "stage": name,
+                    "level": stage.levels.len(),
+                    "reason": reason,
+                })
+            })
+        })
+        .collect::<Vec<_>>())
+}
+
 #[cfg(test)]
 pub(crate) fn test_linear_stage(skips: &[Option<&str>]) -> LinearStageResult {
     use fastwarp_reg::linear::LinearLevelTrace;
@@ -1695,6 +1714,7 @@ pub(crate) fn test_linear_stage(skips: &[Option<&str>]) -> LinearStageResult {
                 skipped: why.map(str::to_owned),
             })
             .collect(),
+        dropped: None,
     }
 }
 
@@ -1702,6 +1722,7 @@ fn merge_record_timings(
     record: &Path,
     full_s: f64,
     full_levels: Option<Value>,
+    dropped: Option<Value>,
     elapsed_s: f64,
 ) -> PipelineResult<()> {
     let Ok(text) = std::fs::read_to_string(record) else {
@@ -1713,6 +1734,9 @@ fn merge_record_timings(
     let Some(obj) = v.as_object_mut() else {
         return Ok(());
     };
+    if let Some(dropped) = dropped {
+        obj.insert("reg_dropped".into(), dropped);
+    }
     let timings = obj.entry("reg_timings").or_insert_with(|| json!({}));
     if let Some(t) = timings.as_object_mut() {
         if let Some(levels) = full_levels {
@@ -4719,6 +4743,74 @@ mod tests {
         assert_eq!(levels[1]["skipped"], Value::Null);
         assert!(levels[1].as_object().unwrap().contains_key("skipped"));
         assert_eq!(levels[0]["samples"], json!(10));
+    }
+
+    #[test]
+    fn dropped_stages_record_index_stage_level_and_reason() {
+        let ran = test_linear_stage(&[None]);
+        let mut dropped = test_linear_stage(&[None, None]);
+        dropped.dropped = Some("level 3 of 4 (shrink factors 2x2x2): no usable sample".to_owned());
+        let rec = dropped_stages(&[("rigid", &ran), ("affine", &dropped)]);
+        let rec = rec.as_array().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0]["index"], json!(1));
+        assert_eq!(rec[0]["stage"], json!("affine"));
+        assert_eq!(rec[0]["level"], json!(2));
+        assert_eq!(
+            rec[0]["reason"],
+            json!("level 3 of 4 (shrink factors 2x2x2): no usable sample")
+        );
+        assert_eq!(dropped_stages(&[("rigid", &ran)]), json!([]));
+    }
+
+    #[test]
+    fn a_dropped_stage_is_logged_as_a_warning_and_written_by_the_coreg_record_merge() {
+        let mut dropped = test_linear_stage(&[]);
+        dropped.dropped = Some("level 1 of 2: no usable sample".to_owned());
+        let (tx, rx) = mpsc::channel();
+        log_linear_warnings(
+            Some(&tx),
+            "coreg",
+            "masked rigid stage",
+            &dropped,
+            &mut std::collections::HashSet::new(),
+        );
+        drop(tx);
+        let lines: Vec<String> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                RunEvent::LogLine { line } => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with(
+            "dbsloc: warning: coreg: masked rigid stage was dropped: level 1 of 2: no usable sample"
+        ));
+        let dir = std::env::temp_dir().join(format!("dbsloc_dropped_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = dir.join("record.json");
+        std::fs::write(&record, "{}").unwrap();
+        merge_record_timings(
+            &record,
+            1.0,
+            None,
+            Some(dropped_stages(&[("masked rigid", &dropped)])),
+            2.0,
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        assert_eq!(v["reg_dropped"][0]["stage"], json!("masked rigid"));
+        assert_eq!(v["reg_dropped"][0]["level"], json!(0));
+        merge_record_timings(&record, 1.0, None, Some(dropped_stages(&[])), 2.0).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        assert_eq!(v["reg_dropped"], json!([]));
+        let ants = dir.join("ants.json");
+        std::fs::write(&ants, "{}").unwrap();
+        merge_record_timings(&ants, 1.0, None, None, 2.0).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&ants).unwrap()).unwrap();
+        assert!(v.get("reg_dropped").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

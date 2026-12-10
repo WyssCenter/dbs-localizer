@@ -286,6 +286,7 @@ fn register_syn<'py>(
         e.set_item("transform", s.transform)?;
         e.set_item("iterations", s.iterations.clone())?;
         e.set_item("metric", s.metric)?;
+        e.set_item("dropped", s.dropped)?;
         stages.append(e)?;
     }
     d.set_item("linear_stages", stages)?;
@@ -563,7 +564,7 @@ impl LinearSession {
     /// metric samples only inside `mask` (an image on any grid; `None` = the session's
     /// `fixed_mask`). Writes `<out_prefix>0GenericAffine.mat` when given. Returns the collapsed
     /// affine (`parameters`, `center`), the final MI value (`metric`, lower is better; `None` when
-    /// the last level ran no iteration), the start, iterations per level and the time. The GIL is
+    /// the last level ran no iteration or the stage was dropped), the start, iterations per level and the time. The GIL is
     /// released while it runs.
     #[pyo3(signature = (
         stage=None, initial=None, use_mask=true, out_prefix=None, cancel=None,

@@ -460,6 +460,50 @@ fn a_level_without_usable_samples_is_skipped_alike_on_cpu_and_gpu() {
     assert_eq!(cpu.warnings("rigid"), gpu.warnings("rigid"));
 }
 
+#[test]
+fn a_stage_whose_metric_loses_every_sample_is_dropped_alike_on_cpu_and_gpu() {
+    let Some(be) = backend() else { return };
+    let fixed = scene(30, 1.0, &AffineTransform::identity());
+    let moving = scene(
+        30,
+        1.0,
+        &AffineTransform::from_translation([1.0, -0.5, 0.5]),
+    );
+    let recipe = LinearRecipe {
+        iterations: vec![5, 5],
+        shrink_factors: vec![2, 1],
+        smoothing_sigmas: vec![1.0, 0.0],
+        gradient_step: 1.0e4,
+        ..LinearRecipe::cohort_affine()
+    };
+    let start = ParametricTransform::affine(&AffineTransform::new(IDENTITY3, [0.0; 3], [14.5; 3]));
+    let cpu = run_linear_stage(
+        &CpuLinearEngine,
+        &recipe,
+        &fixed,
+        &moving,
+        AffineTransform::identity(),
+        start,
+    )
+    .unwrap();
+    let gpu = run_linear_stage(
+        &be,
+        &recipe,
+        &fixed,
+        &moving,
+        AffineTransform::identity(),
+        start,
+    )
+    .unwrap();
+    for out in [&cpu, &gpu] {
+        let why = out.dropped.as_deref().unwrap();
+        assert!(why.contains("all samples map outside"), "{why}");
+        assert_eq!(out.affine, start.to_affine());
+        assert_eq!(out.final_metric(), None);
+    }
+    assert_eq!(cpu.warnings("affine"), gpu.warnings("affine"));
+}
+
 fn level_with_moving_mask(n: usize, sigma: f64, shrink: u32) -> Level {
     let plain = level(n, sigma, shrink);
     let (s, c) = 0.2f64.sin_cos();

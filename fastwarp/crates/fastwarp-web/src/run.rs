@@ -401,6 +401,7 @@ fn results_json(plan: &StagePlan, out: &StagesOutput) -> Value {
                 "transform": format!("{:?}", r.kind).to_ascii_lowercase(),
                 "iterations": s.levels.iter().map(|l| l.cg.iterations).collect::<Vec<_>>(),
                 "metric": s.final_metric(),
+                "dropped": s.dropped.is_some(),
             })
         })
         .collect();

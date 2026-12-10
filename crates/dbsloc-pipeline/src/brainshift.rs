@@ -1640,6 +1640,25 @@ fn register_native(
                 .collect(),
         ),
     );
+    let names: Vec<String> = (1..=out.linear.len()).map(|i| format!("S{i}")).collect();
+    let stages: Vec<(&str, &fastwarp_reg::linear::LinearStageResult)> = names
+        .iter()
+        .map(String::as_str)
+        .zip(out.linear.iter())
+        .collect();
+    for (name, stage) in &stages {
+        crate::stage_impl::log_linear_warnings(
+            tx,
+            "brainshift",
+            &format!("stage {name}"),
+            stage,
+            &mut std::collections::HashSet::new(),
+        );
+    }
+    extra.insert(
+        "reg_dropped".into(),
+        crate::stage_impl::dropped_stages(&stages),
+    );
     let coarse = match prepared.masks.len() {
         0 => None,
         1 => Some(out.total),
@@ -1921,6 +1940,24 @@ struct Checked {
     applied: AffineTransform,
     limits: Option<CoarseLimits>,
     guard: Option<FineGuard>,
+    fine_dropped: Option<String>,
+}
+
+fn dropped_reasons(extra: &Map<String, Value>) -> Vec<(usize, String)> {
+    extra
+        .get("reg_dropped")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|d| {
+                    Some((
+                        usize::try_from(d.get("index")?.as_u64()?).ok()?,
+                        d.get("reason")?.as_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn check_result(
@@ -1932,13 +1969,20 @@ fn check_result(
     let stored_matrix =
         |a: &AffineTransform| instore_and_matrix(a).map(|(_, _, m)| m).map_err(fail);
     let total = stored_matrix(&registered.total)?;
+    let dropped = dropped_reasons(&registered.extra);
     let (Some(coarse), Some((_, coarse_mask))) = (registered.coarse, prepared.masks.first()) else {
         return Ok(Checked {
             applied: registered.total,
             limits: None,
             guard: None,
+            fine_dropped: None,
         });
     };
+    if let Some((_, why)) = dropped.iter().find(|(i, _)| *i == COARSE_STAGE_INDEX) {
+        return Err(fail(format!(
+            "E_SCRF_dropped: the coarse-mask stage S3 was dropped ({why}), so no masked correction was computed; check the post-op image, its coregistration and the normalization"
+        )));
+    }
     let coarse_m = stored_matrix(&coarse)?;
     let limits = CoarseLimits::of(&coarse_m, &prepared.grid, coarse_mask);
     if let Some(e) = limits.error() {
@@ -1954,15 +1998,29 @@ fn check_result(
         )),
         _ => None,
     };
+    let fine_dropped = guard
+        .and(dropped.iter().find(|(i, _)| *i == FINE_STAGE_INDEX))
+        .map(|(_, why)| why.clone());
     let applied = match guard {
         Some(g) if !g.keeps_fine() => coarse,
+        _ if fine_dropped.is_some() => coarse,
         _ => registered.total,
     };
     Ok(Checked {
         applied,
         limits: Some(limits),
         guard,
+        fine_dropped,
     })
+}
+
+const COARSE_STAGE_INDEX: usize = 2;
+const FINE_STAGE_INDEX: usize = 3;
+
+fn fine_dropped_warning(why: &str) -> String {
+    format!(
+        "dbsloc: warning: brainshift: the fine stage S4 was dropped ({why}); the coarse-mask result is kept"
+    )
 }
 
 fn guard_warning(guard: &FineGuard) -> Option<String> {
@@ -2045,6 +2103,9 @@ fn compute_once(
     if let Some(line) = checked.guard.as_ref().and_then(guard_warning) {
         log(tx, line);
     }
+    if let Some(why) = &checked.fine_dropped {
+        log(tx, fine_dropped_warning(why));
+    }
     let (instore, stored, matrix) = instore_and_matrix(&checked.applied).map_err(fail)?;
     let converted = matrix_mat_bytes(&matrix).map_err(fail)?;
     write_outputs(
@@ -2110,6 +2171,7 @@ pub struct ReviewSummary {
     pub mask_source: Option<MaskSource>,
     pub mask_dir: Option<PathBuf>,
     pub fine_guard: Option<FineGuard>,
+    pub fine_dropped: Option<String>,
     pub ct_check: Option<CtCheck>,
 }
 
@@ -2154,6 +2216,11 @@ pub fn review_summary(method_log: &Path) -> Option<ReviewSummary> {
             .and_then(|p| Path::new(p).parent())
             .map(Path::to_path_buf),
         fine_guard: rec.get("fine_guard").and_then(recorded_guard),
+        fine_dropped: rec
+            .get("fine_guard")
+            .and_then(|g| g.get("dropped"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         ct_check: rec.get("ct_check").and_then(recorded_ct_check),
     })
 }
@@ -2170,6 +2237,25 @@ fn scrf_image(sub: &Subject, postop: Postop) -> PathBuf {
         Postop::Ct => derivatives::brainshift_scrf_ct(sub),
         Postop::Mri => derivatives::brainshift_scrf_mri(sub),
     }
+}
+
+fn applied_mask_of(asked: BrainshiftMask, checked: &Checked) -> BrainshiftMask {
+    match checked.guard {
+        Some(g) if !g.keeps_fine() => BrainshiftMask::Coarse,
+        _ if checked.fine_dropped.is_some() => BrainshiftMask::Coarse,
+        _ => asked,
+    }
+}
+
+fn fine_guard_record(checked: &Checked) -> Value {
+    checked.guard.map_or(Value::Null, |g| {
+        let mut v = g.json();
+        if let Some(why) = &checked.fine_dropped {
+            v["applied"] = json!("coarse");
+            v["dropped"] = json!(format!("fine stage dropped: {why}"));
+        }
+        v
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2211,10 +2297,7 @@ fn write_outputs(
             ),
         );
     }
-    let applied_mask = match checked.guard {
-        Some(g) if !g.keeps_fine() => BrainshiftMask::Coarse,
-        _ => opts.brainshift_mask,
-    };
+    let applied_mask = applied_mask_of(opts.brainshift_mask, checked);
     let overrides: Vec<&str> = [
         prepared
             .ct_check
@@ -2239,10 +2322,7 @@ fn write_outputs(
         "coarse_limits".into(),
         checked.limits.map_or(Value::Null, |l| l.json()),
     );
-    extra.insert(
-        "fine_guard".into(),
-        checked.guard.map_or(Value::Null, |g| g.json()),
-    );
+    extra.insert("fine_guard".into(), fine_guard_record(checked));
     extra.insert("overrides".into(), json!(overrides));
     extra.insert(
         "mask_source".into(),

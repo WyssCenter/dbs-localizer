@@ -576,6 +576,10 @@ skipped, the command fails with exit status 1 and names the remedies (smaller sh
 larger sampling percentage, a larger mask, a finer registration grid). `fastwarp register` and
 `fastwarp linear` skip and warn the same way.
 
+**A stage whose metric loses every sample is dropped, as ANTs drops it.** When an evaluation of Mattes mutual information inside a Rigid or Affine stage has no usable sample (every sample point maps outside the moving image or its mask, typically after a line-search trial step of a diverging stage), ITK throws, and antsRegistration 2.6.5 catches the exception, drops that stage and goes on with the next stage from the transform before it. FastWarp does the same: the stage contributes the identity, the next stage starts where the dropped one started, and a warning names the stage, the level and the reason on standard error (`fastwarp: warning: ants-registration: linear stage 1 (rigid) was
+dropped: level 3 of 5 (shrink factors 4x4x4): mattes: all samples map outside the moving image
+buffer; ...`). The command then exits with status 0, as antsRegistration does.
+
 ```bash
 fastwarp ants-registration -d 3 -r [f.nii.gz,m.nii.gz,1] \
     -t Rigid[0.1] -m MI[f.nii.gz,m.nii.gz,1,32,Regular,0.25] \

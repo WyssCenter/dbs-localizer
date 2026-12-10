@@ -49,13 +49,13 @@ The fit returns a dictionary:
 | --- | --- | --- |
 | `parameters`, `center` | `list[float]` | The result: start and fit combined into one affine, what `0GenericAffine.mat` holds. |
 | `initial_parameters`, `initial_center` | `list[float]` | The start that was used. |
-| `metric` | `float` or `None` | The final value of the metric, the negative mutual information (lower is better). `None` when the last level ran no iteration. |
+| `metric` | `float` or `None` | The final value of the metric, the negative mutual information (lower is better). `None` when the last level ran no iteration or the stage was dropped. |
 | `iterations` | `list[int]` | Iterations run per level. |
 | `total_s` | `float` | Seconds the fit took. |
 | `transform` | `str` | `"rigid"` or `"affine"`. |
 | `stage` | `dict` | The full schedule that ran. |
 | `adapter` | `str` | The GPU used. |
-| `warnings` | `list[str]` | One entry per level skipped because its sample points leave mutual information undefined; each is also emitted as a `UserWarning`. Empty when every level ran. |
+| `warnings` | `list[str]` | One entry per level skipped because its sample points leave mutual information undefined, and one when the stage was dropped because an evaluation of the metric had no usable sample; each is also emitted as a `UserWarning`. Empty when every level ran. |
 
 ## A rigid fit, then an affine one
 

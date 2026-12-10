@@ -130,6 +130,11 @@ pub fn brainshift_checks_lines(
             format!("Fine step rejected: {measures}. The slides show the coarse result.")
         });
     }
+    if let Some(why) = &s.fine_dropped {
+        out.push(format!(
+            "Fine step not used: {why}. The slides show the coarse result."
+        ));
+    }
     if let Some(c) = s.ct_check.filter(|c| c.overridden) {
         out.push(format!(
             "CT signal check overridden: {:.1} % of the CT voxels inside the coarse mask hold no signal (limit {:.0} %).",
@@ -1517,6 +1522,7 @@ mod tests {
             mask_source: None,
             mask_dir: None,
             fine_guard: Some(guard),
+            fine_dropped: None,
             ct_check: Some(CtCheck {
                 zero_fraction: 0.004,
                 overridden: false,
@@ -1555,6 +1561,17 @@ mod tests {
             ..base
         };
         assert!(brainshift_checks_lines(Some(&fine)).is_empty());
+        let dropped = ReviewSummary {
+            fine_dropped: Some("fine stage dropped: level 1 of 3: no usable sample".to_owned()),
+            ..fine.clone()
+        };
+        let lines = brainshift_checks_lines(Some(&dropped));
+        assert_eq!(
+            lines,
+            vec![
+                "Fine step not used: fine stage dropped: level 1 of 3: no usable sample. The slides show the coarse result."
+            ]
+        );
         assert!(brainshift_checks_lines(None).is_empty());
     }
 
@@ -1586,6 +1603,7 @@ mod tests {
             mask_source: Some(MaskSource::Dbsloc),
             mask_dir: Some(PathBuf::from("resources")),
             fine_guard: None,
+            fine_dropped: None,
             ct_check: None,
         };
         let line = brainshift_masks_line(Some(&own)).expect("line");

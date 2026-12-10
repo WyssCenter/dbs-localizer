@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Documentation: the recipes guide describes a research schedule for the masked affine stage of a
+  brain-shift correction: shrink factors 4, 2, 1, smoothing 2, 1, 1 voxels and iterations
+  `[250, 100, 0]`, with its `antsRegistration` arguments and the measured spread. It is a recipe
+  you write yourself; the defaults do not change.
+- Fixed: a Rigid or Affine stage no longer stops the whole registration when an evaluation of
+  Mattes mutual information has no usable sample, for example when a line-search trial step of a
+  diverging stage maps every sample point outside the moving image. ITK throws in that case and
+  antsRegistration 2.6.5 catches the exception, drops the stage and goes on with the next one
+  from the transform before it; FastWarp now does the same on the CPU and the GPU and warns
+  (`... was dropped: level 3 of 5 (shrink factors 4x4x4): mattes: all samples map outside the
+  moving image buffer; ...`) instead of failing with that message. The `linear_stages` entries
+  of the JSON summary, of the web results and of the Python result dictionaries have a new key
+  `dropped`, and the stage's `metric` is `None`. For Rust callers (breaking for struct literals), `LinearStageResult` has a new field `dropped`
+  with the reason, `final_metric` is `None` for a dropped stage, and
+  `fastwarp_reg::metric::mi::is_no_valid_sample` tells this error apart.
+
 ## 0.3.0 (2026-12-07)
 
 - Changed: FastWarp needs NumPy 1.26 or later instead of 2.0, so it installs next to packages

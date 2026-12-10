@@ -173,6 +173,7 @@ The results agree closely with ANTs but are not identical. The main reasons, whi
   {class}`~fastwarp.RegistrationError` and names the remedies: smaller shrink factors, a larger
   `aff_random_sampling_rate`, a larger mask, or a smaller `iso_mm`. This is better than ANTs,
   but a masked result on a small image can then differ from ANTsPy's by the whole stage.
+- **A stage whose metric loses every sample is dropped, as ANTs drops it.** When an evaluation of Mattes mutual information inside a Rigid or Affine stage has no usable sample (every sample point maps outside the moving image or its mask, typically after a line-search trial step of a diverging stage), ITK throws, and antsRegistration 2.6.5 catches the exception, drops that stage and goes on with the next stage from the transform before it. FastWarp does the same: the stage contributes the identity, the next stage starts where the dropped one started, and a warning names the stage, the level and the reason (a `UserWarning`).
 - A few corner cases are handled more strictly than ANTsPy: `compose=""` raises `ValueError`
   (ANTsPy writes a field called `NA`); `None` entries of a raw argument list are left out
   (ANTsPy's `process_arguments` repeats the entry before it, or fails on a leading `None`), and an

@@ -283,6 +283,10 @@ fn record_linear(
     }
     extra.insert("reg_rigid_levels".into(), stage_levels(rigid));
     extra.insert("reg_affine_levels".into(), stage_levels(affine));
+    extra.insert(
+        "reg_dropped".into(),
+        crate::stage_impl::dropped_stages(&[("rigid", rigid), ("affine", affine)]),
+    );
     extra.insert("reg_affine_parameters".into(), json!(total.parameters()));
 }
 
@@ -733,6 +737,39 @@ mod tests {
         assert_eq!(levels[1]["skipped"], serde_json::Value::Null);
         assert!(levels[1].as_object().unwrap().contains_key("skipped"));
         assert_eq!(levels[1]["iterations"], serde_json::json!(3));
+    }
+
+    #[test]
+    fn a_dropped_stage_is_written_to_the_normalize_record_and_logged() {
+        let rigid = crate::stage_impl::test_linear_stage(&[None]);
+        let mut affine = crate::stage_impl::test_linear_stage(&[None, None]);
+        affine.dropped = Some("level 3 of 4: no usable sample".to_owned());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut extra = serde_json::Map::new();
+        super::record_linear(
+            Some(&tx),
+            "normalize",
+            &rigid,
+            &affine,
+            &fastwarp_reg::transform::AffineTransform::from_translation([0.0; 3]),
+            &mut extra,
+        );
+        drop(tx);
+        let d = &extra["reg_dropped"];
+        assert_eq!(d.as_array().unwrap().len(), 1);
+        assert_eq!(d[0]["index"], serde_json::json!(1));
+        assert_eq!(d[0]["stage"], serde_json::json!("affine"));
+        assert_eq!(d[0]["level"], serde_json::json!(2));
+        let lines: Vec<String> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                crate::protocol::RunEvent::LogLine { line } => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("dbsloc: warning: normalize: affine stage was dropped")));
     }
 
     #[test]

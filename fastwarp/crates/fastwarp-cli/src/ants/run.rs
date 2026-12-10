@@ -378,15 +378,19 @@ fn registration_report(plan: &RegistrationPlan, run: &SynRun, iso_mm: f64) -> St
     for (i, s) in plan.stages.iter().enumerate() {
         match s {
             StageSpec::Linear(l) => {
-                let (iterations, metric) = linear
+                let (iterations, metric, dropped) = linear
                     .next()
-                    .map(|r| (r.iterations.clone(), r.metric))
+                    .map(|r| (r.iterations.clone(), r.metric, r.dropped))
                     .unwrap_or_default();
+                let metric = match (dropped, metric) {
+                    (true, _) => "none (stage dropped)".to_string(),
+                    (false, Some(m)) => format!("{m:.6}"),
+                    (false, None) => "none".to_string(),
+                };
                 text.push_str(&format!(
-                    "stage {} {}: iterations {iterations:?}, metric {}\n",
+                    "stage {} {}: iterations {iterations:?}, metric {metric}\n",
                     i + 1,
                     kind_name(l.kind),
-                    metric.map_or("none".to_string(), |m| format!("{m:.6}"))
                 ));
             }
             StageSpec::Syn(_) => {
