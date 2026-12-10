@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
 ### Added
 
 - Optional "more stable fine step" for the brain-shift correction with the mask *Coarse, then fine*, off by default. The fine step then runs a shorter schedule than Lead-DBS's (250, 100 and 0 iterations at shrink factors 4, 2 and 1): in 11 open post-op CTs the spread between repeated runs fell from 1.6 mm to 0.6 mm and no run diverged any more. The result differs from Lead-DBS's and has not been compared with expert localizations, so the desktop checkbox *More stable fine step (differs from Lead-DBS)* asks for confirmation; the run option is `brainshift_stable_fine` (environment variable `DBSLOC_BRAINSHIFT_STABLE_FINE`, no command-line flag). The method log, the review and the methods text name the schedule, and turning the option on runs an approved step again that used Lead-DBS's schedule.
@@ -146,5 +148,6 @@ First release, for Windows and Linux (x86_64), made before the source code was p
 - Separate windows (group analysis, 3D Viewer, stimulation editor, review, refine) had a black background.
 - The *Connectomes…* window could grow wider than the screen and hide its close button.
 
-[unreleased]: https://github.com/WyssCenter/dbs-localizer/compare/v0.2.0...HEAD
+[unreleased]: https://github.com/WyssCenter/dbs-localizer/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/WyssCenter/dbs-localizer/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/WyssCenter/dbs-localizer/releases/tag/v0.2.0
