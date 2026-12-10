@@ -42,7 +42,7 @@ pub(crate) fn show(app: &mut WebApp, ui: &mut egui::Ui) {
                         app.api.cancel_run(&id);
                     }
                 }
-                if run.phase == RunPhase::AwaitingQc && ui.button("Open QC review").clicked() {
+                if run.phase == RunPhase::AwaitingQc && ui.button("Open registration review").clicked() {
                     app.screen = Screen::Qc;
                 }
                 if run.phase == RunPhase::Done && ui.button("Open review").clicked() {

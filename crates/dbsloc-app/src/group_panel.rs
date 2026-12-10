@@ -1323,8 +1323,7 @@ impl GroupTab {
                 bar.show(ui);
             }
             if bar.is_none()
-                && ui
-                    .button("Separate window")
+                && dbsloc_viz::ui_tokens::popout_button(ui, false)
                     .on_hover_text("Open the group panel in a separate window")
                     .clicked()
             {

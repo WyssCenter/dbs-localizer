@@ -37,7 +37,7 @@ impl std::fmt::Display for GateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             GateError::QcPending { stage, manifest } => {
-                write!(f, "{stage}: qc not approved — {manifest}")
+                write!(f, "{stage}: review not approved — {manifest}")
             }
             GateError::Message(m) => f.write_str(m),
             GateError::Recompute(mask) => write!(
@@ -568,7 +568,7 @@ fn external_gate(
             tx,
             format!(
                 "dbsloc: no display: skipping checkreg viewer; if method log is not \
-                 pre-approved, {err_prefix} QC fails"
+                 pre-approved, {err_prefix} review fails"
             ),
         );
     } else if !skip_viewer {
@@ -1114,7 +1114,7 @@ mod tests {
             let err = viewer_and_gate_with(&sub, "norm", &log, interactive, &e, None, None)
                 .unwrap_err()
                 .to_string();
-            assert!(err.starts_with("norm: qc not approved"), "{err}");
+            assert!(err.starts_with("norm: review not approved"), "{err}");
             std::fs::write(&log, r#"{"approval": 1}"#).unwrap();
             viewer_and_gate_with(&sub, "norm", &log, interactive, &e, None, None).unwrap();
         }
@@ -1323,12 +1323,12 @@ mod tests {
         };
         assert_eq!(
             gate.to_string(),
-            "norm: qc not approved — approve in the viewer or edit /x/log.json (field approval)"
+            "norm: review not approved — approve in the viewer or edit /x/log.json (field approval)"
         );
         let p: crate::error::PipelineError = gate.into();
         assert_eq!(
             p.to_string(),
-            "norm: qc not approved — approve in the viewer or edit /x/log.json (field approval)"
+            "norm: review not approved — approve in the viewer or edit /x/log.json (field approval)"
         );
         assert!(matches!(p, crate::error::PipelineError::QcPending { .. }));
         let p: crate::error::PipelineError = GateError::Message("boom".to_owned()).into();
@@ -1573,7 +1573,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "coreg: qc not approved — approve in the viewer or edit {} (field approval); on \
+                "coreg: review not approved — approve in the viewer or edit {} (field approval); on \
                  the command line, run `dbsloc lock approve <dataset> 1 coreg` (and \
                  `--output-dir` if the run used one) before the next `dbsloc run` so that it \
                  continues past this step",

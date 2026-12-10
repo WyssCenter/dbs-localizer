@@ -469,7 +469,7 @@ fn read_decisions(
 
 fn write_decisions(path: &Path, decisions: &SlideDecisions) -> Result<(), ServerErr> {
     let text = serde_json::to_string(decisions)
-        .map_err(|e| ServerErr::internal(format!("qc decisions: {e}")))?;
+        .map_err(|e| ServerErr::internal(format!("review decisions: {e}")))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -482,7 +482,7 @@ fn write_decisions(path: &Path, decisions: &SlideDecisions) -> Result<(), Server
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    written.map_err(|e| ServerErr::internal(format!("qc decisions: {e}")))
+    written.map_err(|e| ServerErr::internal(format!("review decisions: {e}")))
 }
 
 fn record_scalar_decision(
@@ -564,7 +564,7 @@ pub async fn lock_approve(
         if state.db().active_for_subject(&ds, &sid)?.is_some() {
             return Err(ServerErr::conflict(
                 E_RUN_ACTIVE,
-                format!("sub-{sid} has a queued, running or awaiting-QC run; locks are frozen"),
+                format!("sub-{sid} has a queued, running or run awaiting review; locks are frozen"),
             ));
         }
         let sub = dbsloc_pipeline::bids::resolve_subject_with(&root, &sid, true)?;
@@ -737,7 +737,7 @@ pub async fn submit_run(
 }
 
 /// `GET /datasets/{ds}/subjects/{sid}/runs/active` — the subject's queued, running or
-/// awaiting-QC run, or `null`.
+/// run awaiting review, or `null`.
 pub async fn active_run(
     State(state): State<AppState>,
     AxumPath((ds, sid)): AxumPath<(String, String)>,

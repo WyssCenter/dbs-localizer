@@ -36,7 +36,7 @@ too. The keyboard shortcuts are listed under [Keyboard shortcuts](application.md
   also included) and *Preset*. `Up` / `Down` step through the structures; `Space` shows or hides
   the selected one.
 
-*Save scene* (`Ctrl+S`) saves the view as a PNG or JPEG image. *Open Viewer in separate window*
+*Save scene* (`Ctrl+S`) saves the view as a PNG or JPEG image. *Open in separate window* (a square with an arrow)
 (`F11`), in the same row as *Save scene* and *Help*, moves the viewer to its own window, for
 example on a second screen. There the same row holds *Full screen* and *Dock to main window*.
 

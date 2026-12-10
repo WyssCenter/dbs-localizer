@@ -17,7 +17,7 @@ use crate::app::{Screen, WebApp};
 
 pub(crate) fn show(app: &mut WebApp, ui: &mut egui::Ui) {
     egui::CentralPanel::default().show(ui, |ui| {
-        ui.heading("Quality control — checkreg slides");
+        ui.heading("Registration review");
 
         if app.qc.manifest.is_none() {
             ui.horizontal(|ui| {
@@ -54,6 +54,15 @@ pub(crate) fn show(app: &mut WebApp, ui: &mut egui::Ui) {
             .unwrap_or(false);
 
         ui.label(format!("Slide {} of {}", index + 1, count));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "Grey: the image that was moved. Red lines: outlines of the reference image, drawn on top. If the registration is good, the red lines follow the edges in the grey image.",
+                )
+                .weak(),
+            )
+            .wrap(),
+        );
         match current_key.clone() {
             Some(key) if key.is_empty() => {
                 ui.colored_label(egui::Color32::YELLOW, "Slide image unavailable.");

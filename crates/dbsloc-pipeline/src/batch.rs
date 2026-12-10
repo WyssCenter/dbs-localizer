@@ -493,7 +493,7 @@ mod tests {
                 );
                 let _ = tx.send(RunEvent::StageFailed {
                     stage: Stage::Coregister.label().to_owned(),
-                    message: "coreg: qc not approved".into(),
+                    message: "coreg: review not approved".into(),
                 });
                 finish(tx, 1, 1);
                 1
@@ -628,7 +628,7 @@ mod tests {
         assert!(s.outcomes[0]
             .message
             .as_deref()
-            .is_some_and(|m| m.contains("qc not approved")));
+            .is_some_and(|m| m.contains("review not approved")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

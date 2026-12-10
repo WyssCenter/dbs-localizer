@@ -15,7 +15,7 @@ There are three ways to open the *Refine normalization* tab:
 - *Refine normalization* on the *Normalize to template* step card, shown once the subject has a
   normalized scan.
 - *Refine…* in the [registration review](review.md) of the normalization, after a run.
-- *Refine by hand after Normalize* in the options of the *Normalize to template* step. A run then
+- *Refine by hand after normalization* in the options of the *Normalize to template* step. A run then
   pauses after the normalization of each subject (and after the brain-shift correction, when it is
   on) and opens the tab. Saving the corrections lets the run go on; *Close without changes* leaves
   the normalization as it is and lets the run go on (it asks first when there are unsaved
@@ -25,7 +25,7 @@ There are three ways to open the *Refine normalization* tab:
 
 The tab follows the subject you select in the subject list, as *Refine localization* does. With
 unsaved corrections it asks before switching. While a run waits for it, or while a save runs, it
-stays on its subject. *Open Refine normalization in separate window* (or `F11`) shows the tab in
+stays on its subject. *Open in separate window* (or `F11`) shows the tab in
 its own window, which can be maximised; *Dock to main window* puts it back.
 
 ## The view

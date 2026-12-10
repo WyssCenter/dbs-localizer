@@ -23,8 +23,9 @@ use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 use serde::{Deserialize, Serialize};
 
 use crate::guided::{
-    guided_can_run, guided_refusal, guided_run_action, guided_step_action, guided_step_rerun,
-    GuidedInputs, GuidedNav, GuidedStep,
+    back_to_guided_step, guided_back_block, guided_can_run, guided_refusal, guided_return_step,
+    guided_run_action, guided_step_action, guided_step_rerun, GuidedInputs, GuidedNav,
+    GuidedReturn, GuidedStep, ToolBusy, BACK_TO_GUIDED_HOVER, BACK_TO_GUIDED_LABEL,
 };
 use crate::import_wizard::{ImportWizard, ImportWizardAction};
 use crate::landing::{LandingAction, LandingView};
@@ -906,6 +907,7 @@ pub struct DbslocApp {
     /// The guided run replaces the dock while the start screen is away.
     guided: bool,
     guided_step: GuidedStep,
+    guided_return: Option<GuidedReturn>,
     guided_vta_want: Option<String>,
     guided_vta_applied: Option<(String, usize)>,
     guided_vta_load: Option<GuidedVtaLoad>,
@@ -2089,6 +2091,7 @@ impl DbslocApp {
             show_landing: screenshot_action == ScreenshotAction::Landing,
             guided: screenshot_action == ScreenshotAction::Guided,
             guided_step: screenshot_step.unwrap_or(GuidedStep::FIRST_WORK),
+            guided_return: None,
             guided_vta_want: None,
             guided_vta_applied: None,
             guided_vta_load: None,
@@ -3958,7 +3961,7 @@ impl DbslocApp {
                 self.log_panel
                     .push("◔ Reconstruct: Refine localization ready");
                 self.show_landing = false;
-                self.guided = false;
+                self.leave_guided_for(TabKind::Refine);
                 self.focus_tab(TabKind::Refine);
             }
         }
@@ -4070,7 +4073,7 @@ impl DbslocApp {
 
     fn open_norm_tab(&mut self, focus: bool) {
         self.show_landing = false;
-        self.guided = false;
+        self.leave_guided_for(TabKind::RefineNormalization);
         if focus || self.dock.find_tab(&TabKind::RefineNormalization).is_none() {
             self.focus_tab(TabKind::RefineNormalization);
         }
@@ -4437,7 +4440,7 @@ impl DbslocApp {
         );
         self.stimulation_tab.open(opts, focus, ctx);
         self.show_landing = false;
-        self.guided = false;
+        self.leave_guided_for(TabKind::Stimulation);
         self.focus_tab(TabKind::Stimulation);
     }
 
@@ -4936,6 +4939,64 @@ impl DbslocApp {
         }
     }
 
+    fn leave_guided_for(&mut self, tab: TabKind) {
+        if self.guided {
+            self.guided_return = Some(GuidedReturn {
+                step: self.guided_step,
+                tab,
+                bids_dir: self.state.bids_dir.clone(),
+                subject: self.state.selected_subject.clone(),
+            });
+        }
+        self.guided = false;
+    }
+
+    fn guided_back_block(&self) -> Option<&'static str> {
+        guided_back_block(&ToolBusy {
+            modal_question: self.modal_question_open(),
+            norm_gate: self.norm_tab.gate_owner().is_some(),
+            norm_dirty: self.norm_tab.is_dirty(),
+            norm_busy: self.norm_tab.is_saving() || self.norm_tab.is_switching(),
+            refine_dirty: self.refine_tab.is_dirty(),
+            refine_busy: self.refine_tab.is_saving(),
+            stimulation_dirty: self.stimulation_tab.is_dirty(),
+            stimulation_busy: self.stimulation_tab.is_busy(),
+        })
+    }
+
+    fn poll_guided_return(&mut self) {
+        let Some(pending) = self.guided_return.clone() else {
+            return;
+        };
+        if self.guided
+            || self.show_landing
+            || pending.bids_dir != self.state.bids_dir
+            || pending.subject != self.state.selected_subject
+        {
+            self.guided_return = None;
+            return;
+        }
+        if self.guided_back_block().is_some() {
+            return;
+        }
+        let tool_open = self.dock.find_tab(&pending.tab).is_some();
+        if let Some(step) = guided_return_step(Some(pending.step), tool_open, self.guided) {
+            self.guided_return = None;
+            self.guided = true;
+            self.guided_step = step;
+        }
+    }
+
+    fn modal_question_open(&self) -> bool {
+        self.confirm_overwrite.is_some() || self.import.is_some()
+    }
+
+    fn back_to_guided_run(&mut self) {
+        let remembered = self.guided_return.take().map(|r| r.step);
+        self.guided_step = back_to_guided_step(remembered, self.readiness.get(), &self.progress);
+        self.guided = true;
+    }
+
     fn focus_tab(&mut self, tab: TabKind) {
         focus_in_dock(&mut self.dock, tab);
     }
@@ -5034,6 +5095,7 @@ impl DbslocApp {
         self.show_landing = false;
         self.guided = self.state.guided_default;
         self.guided_step = GuidedStep::FIRST_WORK;
+        self.guided_return = None;
     }
 
     fn open_report_picker(&mut self, ctx: &egui::Context) {
@@ -5239,7 +5301,10 @@ impl DbslocApp {
                 }
             }
             GuidedNav::Jump(step) => self.guided_step = step,
-            GuidedNav::FullView | GuidedNav::Finish => self.guided = false,
+            GuidedNav::FullView | GuidedNav::Finish => {
+                self.guided = false;
+                self.guided_return = None;
+            }
             GuidedNav::ChangeSubject => self.show_landing = true,
             GuidedNav::ImportImages => self.open_import_wizard(),
             GuidedNav::OpenViewer => {
@@ -5400,7 +5465,7 @@ impl DbslocApp {
             StagePanelAction::DismissBatchResults => self.last_batch = None,
             StagePanelAction::ReviewNow => {
                 self.show_landing = false;
-                self.guided = false;
+                self.leave_guided_for(TabKind::Review);
                 self.focus_tab(TabKind::Review);
             }
             StagePanelAction::ReviewStage(stage) => self.start_review_prepare(stage, ctx),
@@ -5588,6 +5653,17 @@ impl DbslocApp {
             let has_subject = self.state.selected_subject.is_some()
                 && !self.state.bids_dir.trim().is_empty();
             let import_block = self.import_block();
+            if has_subject && !self.guided && !self.show_landing {
+                let block = self.guided_back_block();
+                if ui
+                    .add_enabled(block.is_none(), egui::Button::new(BACK_TO_GUIDED_LABEL))
+                    .on_hover_text(BACK_TO_GUIDED_HOVER)
+                    .on_disabled_hover_text(block.unwrap_or_default())
+                    .clicked()
+                {
+                    self.back_to_guided_run();
+                }
+            }
             ui.add_enabled_ui(wizard_closed, |ui| {
                 ui.menu_button("Import…", |ui| {
                     if ui
@@ -6484,6 +6560,7 @@ impl eframe::App for DbslocApp {
         self.poll_norm_prepare();
         self.poll_refine_save(&ctx);
         self.follow_selection(&ctx);
+        self.poll_guided_return();
         self.stage_panel.run_wait = self.run_wait();
         self.stage_panel.refine_activity = if self.refine_prepare.is_some() {
             RefineActivity::Preparing
@@ -7075,7 +7152,7 @@ mod tests {
     fn failed(label: &str) -> RunEvent {
         RunEvent::StageFailed {
             stage: label.to_owned(),
-            message: "qc not approved".to_owned(),
+            message: "review not approved".to_owned(),
         }
     }
 

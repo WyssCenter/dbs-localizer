@@ -6,7 +6,10 @@ one. With *Review registrations* set to its default, the run pauses after *Coreg
 the guide).
 
 Each image shows the moving scan over the fixed one, for example the post-op CT over the pre-op
-MRI, or the patient's MRI over the template. Check that edges, ventricles and the skull line up.
+MRI, or the patient's MRI over the template. The scan that was moved is drawn in grey. The red
+lines are the outlines (edges) of the fixed scan, the reference, drawn on top of it; a line above
+the images names both files. If the registration is good, the red lines follow the edges in the
+grey image: ventricles, the brain surface and the skull line.
 
 - Approve each image with `A` and reject it with `D`; both move on to the next image. On the last
   image the buttons read *Approve & continue run* and *Reject & stop run*.

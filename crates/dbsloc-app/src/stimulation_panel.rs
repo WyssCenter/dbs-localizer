@@ -1403,8 +1403,7 @@ impl StimulationTab {
                 bar.show(ui);
             }
             if bar.is_none()
-                && ui
-                    .button("Open stimulation editor in separate window")
+                && dbsloc_viz::ui_tokens::popout_button(ui, false)
                     .on_hover_text("Show the stimulation editor in a separate window")
                     .clicked()
             {

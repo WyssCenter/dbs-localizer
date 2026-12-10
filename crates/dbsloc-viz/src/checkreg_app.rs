@@ -72,18 +72,32 @@ impl CheckregSlide {
     }
 }
 
+pub fn registration_legend(slide: Option<&CheckregSlide>) -> String {
+    let name = |p: Option<&PathBuf>, generic: &str| {
+        p.and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .map_or_else(|| generic.to_owned(), str::to_owned)
+    };
+    let moving = name(slide.map(|s| &s.moving), "the image that was moved");
+    let fixed = name(slide.map(|s| &s.fixed), "the reference image");
+    format!(
+        "Grey: {moving}. Red lines: outlines of {fixed}, drawn on top. If the registration is good, the red lines follow the edges in the grey image."
+    )
+}
+
 pub fn registration_qc_kind_label(branch: &str) -> &'static str {
     if branch.eq_ignore_ascii_case("coreg") {
-        "Coregistration QC"
+        "Coregistration review"
     } else if branch.eq_ignore_ascii_case("norm")
         || branch.eq_ignore_ascii_case("normalize")
         || branch.eq_ignore_ascii_case("normalization")
     {
-        "Normalization QC"
+        "Normalization review"
     } else if branch.eq_ignore_ascii_case("brainshift") {
-        "Brain shift QC"
+        "Brain shift review"
     } else {
-        "Registration QC"
+        "Registration review"
     }
 }
 
@@ -1347,13 +1361,17 @@ impl CheckregReviewPanel {
         }
     }
 
+    fn legend_ui(ui: &mut egui::Ui, slide: Option<&CheckregSlide>) {
+        ui.add(egui::Label::new(egui::RichText::new(registration_legend(slide)).weak()).wrap());
+    }
+
     fn central(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let sref = self.slide().cloned();
         let kind = sref
             .as_ref()
             .map(|s| registration_qc_kind_label(&s.branch))
-            .unwrap_or("Registration QC");
+            .unwrap_or("Registration review");
         if self.pending.is_some() {
             ui.heading(kind);
             self.loading_ui(ui);
@@ -1393,11 +1411,13 @@ impl CheckregReviewPanel {
             LayoutMode::Triple => {
                 self.sync_triple_textures(&ctx);
                 ui.heading(kind);
+                Self::legend_ui(ui, sref.as_ref());
                 self.ortho_2x2_layout(ui);
             }
             LayoutMode::Single => {
                 self.sync_single_texture(&ctx);
                 ui.heading(kind);
+                Self::legend_ui(ui, sref.as_ref());
                 ui.label(egui::RichText::new(Self::plane_label(self.plane)).weak());
                 let rest_h = ui.available_height();
                 ui.set_min_height(rest_h.max(1.0));
@@ -1436,6 +1456,28 @@ impl CheckregReviewPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_legend_names_the_images_or_falls_back_to_plain_words() {
+        let slide = CheckregSlide {
+            checkreg_png: PathBuf::new(),
+            moving: PathBuf::from("/d/sub-01_ct.nii.gz"),
+            fixed: PathBuf::from("/d/sub-01_t1.nii.gz"),
+            branch: "coreg".to_owned(),
+            modality: None,
+            method_log: None,
+            note: None,
+        };
+        let text = registration_legend(Some(&slide));
+        assert!(text.starts_with(
+            "Grey: sub-01_ct.nii.gz. Red lines: outlines of sub-01_t1.nii.gz, drawn on top."
+        ));
+        assert!(text.ends_with("the red lines follow the edges in the grey image."));
+        let generic = registration_legend(None);
+        assert!(generic.starts_with(
+            "Grey: the image that was moved. Red lines: outlines of the reference image,"
+        ));
+    }
     use std::time::Instant;
 
     fn nifti_bytes(n: usize, scale: f32) -> Vec<u8> {

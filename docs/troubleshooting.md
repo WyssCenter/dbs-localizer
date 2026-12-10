@@ -37,7 +37,7 @@ digits.
 pass `--el-model "<name>"`. A name that is not in the list gives "is not in the electrode
 catalogue"; the list in the application shows the exact spelling of every model.
 
-**"qc not approved".** The run stopped at a registration that has not been approved (for example
+**"review not approved".** The run stopped at a registration that has not been approved (for example
 in a run with `--headless`). Approve it in the *Registration review* tab or from the step's card,
 then run the remaining steps.
 

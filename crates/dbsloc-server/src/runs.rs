@@ -318,7 +318,7 @@ pub fn submit_run_ext(
     if blocking.is_some() {
         return Err(ServerErr::conflict(
             E_RUN_ACTIVE,
-            format!("a run for sub-{sid} is already queued, running or awaiting QC"),
+            format!("a run for sub-{sid} is already queued, running or awaiting review"),
         ));
     }
     state
@@ -421,12 +421,12 @@ pub fn reject_awaiting(state: &AppState, job: &JobRow) -> Result<bool, ServerErr
         .gated_stage
         .as_deref()
         .filter(|s| !s.is_empty())
-        .map_or_else(|| "qc".to_owned(), gate_label);
+        .map_or_else(|| "registration".to_owned(), gate_label);
     let changed = state.db().transition(
         &job.id,
         "awaiting_qc",
         "rejected",
-        Some(&format!("qc rejected: {stage}")),
+        Some(&format!("review rejected: {stage}")),
     )?;
     if changed {
         finalize_run(state, &job.id);
@@ -795,7 +795,7 @@ pub fn cancel(state: &AppState, run_id: &str) -> Result<(), ServerErr> {
                     run_id,
                     "awaiting_qc",
                     "cancelled",
-                    Some("cancelled while awaiting QC"),
+                    Some("cancelled while awaiting review"),
                 )? {
                     finalize_run(state, run_id);
                     return Ok(());
@@ -949,7 +949,7 @@ mod tests {
         assert!(reject_awaiting(&state, &row).unwrap());
         let row = state.db().get("r").unwrap().unwrap();
         assert_eq!(row.phase, "rejected");
-        assert_eq!(row.message.as_deref(), Some("qc rejected: normalize"));
+        assert_eq!(row.message.as_deref(), Some("review rejected: normalize"));
         assert!(!reject_awaiting(&state, &row).unwrap());
     }
 

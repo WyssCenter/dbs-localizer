@@ -5041,7 +5041,9 @@ impl eframe::App for Scene3DEframeApp {
             ui.horizontal_wrapped(|ui| {
                 let primary_fill = crate::ui_tokens::palette_for(ui).accent_fill;
                 for host in std::mem::take(&mut self.host_buttons) {
-                    let clicked = if host.primary {
+                    let clicked = if host.label == crate::ui_tokens::POPOUT_LABEL {
+                        crate::ui_tokens::popout_button(ui, host.primary)
+                    } else if host.primary {
                         ui.add(
                             egui::Button::new(
                                 egui::RichText::new(&host.label)
