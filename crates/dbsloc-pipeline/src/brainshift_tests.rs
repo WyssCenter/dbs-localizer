@@ -926,6 +926,7 @@ fn the_review_finds_the_post_op_images_and_the_recorded_summary() {
             mask_source: None,
             mask_dir: None,
             fine_guard: None,
+            fine_dropped: None,
             ct_check: None,
         })
     );
@@ -1352,30 +1353,60 @@ fn dropped_extra(index: usize) -> Map<String, Value> {
 #[test]
 fn a_dropped_fine_stage_keeps_the_coarse_result_and_says_so() {
     let coarse = AffineTransform::from_translation([0.4, 0.0, 0.0]);
-    let registered = Registered {
-        total: coarse,
+    let fine = AffineTransform::from_translation([0.4, 0.5, 0.0]);
+    let with = |extra: Map<String, Value>| Registered {
+        total: fine,
         coarse: Some(coarse),
-        extra: dropped_extra(FINE_STAGE_INDEX),
+        extra,
     };
     let c = check_result(
-        &registered,
+        &with(dropped_extra(FINE_STAGE_INDEX)),
         &checked_case(2),
         BrainshiftMask::CoarseFine,
         false,
     )
     .unwrap();
+    assert_ne!(fine, coarse);
     assert_eq!(c.applied, coarse);
+    assert!(!c.guard.unwrap().rejected());
     let why = c.fine_dropped.clone().unwrap();
     assert!(why.contains("no usable sample"), "{why}");
     assert!(fine_dropped_warning(&why).contains("S4 was dropped"));
-    let other = Registered {
-        total: coarse,
-        coarse: Some(coarse),
-        extra: dropped_extra(1),
-    };
-    let kept = check_result(&other, &checked_case(2), BrainshiftMask::CoarseFine, false).unwrap();
-    assert!(kept.fine_dropped.is_none());
-    assert_eq!(kept.applied, coarse);
+    assert_eq!(
+        applied_mask_of(BrainshiftMask::CoarseFine, &c),
+        BrainshiftMask::Coarse
+    );
+    let rec = fine_guard_record(&c);
+    assert_eq!(rec["applied"], json!("coarse"));
+    assert!(rec["dropped"]
+        .as_str()
+        .unwrap()
+        .starts_with("fine stage dropped: level 1 of 3"));
+
+    let plain = check_result(
+        &with(Map::new()),
+        &checked_case(2),
+        BrainshiftMask::CoarseFine,
+        false,
+    )
+    .unwrap();
+    assert_eq!(plain.applied, fine);
+    assert_eq!(
+        applied_mask_of(BrainshiftMask::CoarseFine, &plain),
+        BrainshiftMask::CoarseFine
+    );
+    assert_eq!(fine_guard_record(&plain)["applied"], json!("fine"));
+    assert!(fine_guard_record(&plain).get("dropped").is_none());
+
+    let s2 = check_result(
+        &with(dropped_extra(1)),
+        &checked_case(2),
+        BrainshiftMask::CoarseFine,
+        false,
+    )
+    .unwrap();
+    assert!(s2.fine_dropped.is_none());
+    assert_eq!(s2.applied, fine);
 }
 
 #[test]

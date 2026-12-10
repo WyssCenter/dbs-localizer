@@ -2171,6 +2171,7 @@ pub struct ReviewSummary {
     pub mask_source: Option<MaskSource>,
     pub mask_dir: Option<PathBuf>,
     pub fine_guard: Option<FineGuard>,
+    pub fine_dropped: Option<String>,
     pub ct_check: Option<CtCheck>,
 }
 
@@ -2215,6 +2216,11 @@ pub fn review_summary(method_log: &Path) -> Option<ReviewSummary> {
             .and_then(|p| Path::new(p).parent())
             .map(Path::to_path_buf),
         fine_guard: rec.get("fine_guard").and_then(recorded_guard),
+        fine_dropped: rec
+            .get("fine_guard")
+            .and_then(|g| g.get("dropped"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         ct_check: rec.get("ct_check").and_then(recorded_ct_check),
     })
 }
@@ -2231,6 +2237,25 @@ fn scrf_image(sub: &Subject, postop: Postop) -> PathBuf {
         Postop::Ct => derivatives::brainshift_scrf_ct(sub),
         Postop::Mri => derivatives::brainshift_scrf_mri(sub),
     }
+}
+
+fn applied_mask_of(asked: BrainshiftMask, checked: &Checked) -> BrainshiftMask {
+    match checked.guard {
+        Some(g) if !g.keeps_fine() => BrainshiftMask::Coarse,
+        _ if checked.fine_dropped.is_some() => BrainshiftMask::Coarse,
+        _ => asked,
+    }
+}
+
+fn fine_guard_record(checked: &Checked) -> Value {
+    checked.guard.map_or(Value::Null, |g| {
+        let mut v = g.json();
+        if let Some(why) = &checked.fine_dropped {
+            v["applied"] = json!("coarse");
+            v["dropped"] = json!(format!("fine stage dropped: {why}"));
+        }
+        v
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2272,11 +2297,7 @@ fn write_outputs(
             ),
         );
     }
-    let applied_mask = match checked.guard {
-        Some(g) if !g.keeps_fine() => BrainshiftMask::Coarse,
-        _ if checked.fine_dropped.is_some() => BrainshiftMask::Coarse,
-        _ => opts.brainshift_mask,
-    };
+    let applied_mask = applied_mask_of(opts.brainshift_mask, checked);
     let overrides: Vec<&str> = [
         prepared
             .ct_check
@@ -2301,17 +2322,7 @@ fn write_outputs(
         "coarse_limits".into(),
         checked.limits.map_or(Value::Null, |l| l.json()),
     );
-    extra.insert(
-        "fine_guard".into(),
-        checked.guard.map_or(Value::Null, |g| {
-            let mut v = g.json();
-            if let Some(why) = &checked.fine_dropped {
-                v["applied"] = json!("coarse");
-                v["dropped"] = json!(format!("fine stage dropped: {why}"));
-            }
-            v
-        }),
-    );
+    extra.insert("fine_guard".into(), fine_guard_record(checked));
     extra.insert("overrides".into(), json!(overrides));
     extra.insert(
         "mask_source".into(),

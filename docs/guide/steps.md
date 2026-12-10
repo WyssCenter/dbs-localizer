@@ -142,6 +142,12 @@ The step checks its input and its result:
 - **Result limits.** A coarse result that moves the coarse region by more than 10 mm or scales it
   by more than 10 % has failed, and the step stops with `brainshift: E_SCRF_limits: …`. There is no
   override.
+- **Dropped stages.** On the GPU (or in-process) engines a stage whose similarity measure has no
+  usable sample is dropped, as ANTs does, and the record lists it under `reg_dropped`. If the coarse
+  masked stage is dropped, no masked correction was computed and the step stops with
+  `brainshift: E_SCRF_dropped: …`. If only the fine stage is dropped, the coarse result is applied,
+  the record says `applied_mask: coarse` with the reason (`fine_guard.dropped`), and the review shows
+  it.
 - **Fine step.** With *Coarse, then fine*, the fine step is not used when it moves the fine region
   by more than 2.5 mm on average, or changes a scale by more than 12 %, compared with the coarse
   result: the coarse result is applied, a warning names both values, and the record

@@ -1428,7 +1428,7 @@ fn coregister_native_with(
         &record_tmp,
         full_s,
         Some(linear_levels(&out.rigid)),
-        dropped_stages(&[("masked rigid", &out.rigid)]),
+        Some(dropped_stages(&[("masked rigid", &out.rigid)])),
         total_start.elapsed().as_secs_f64(),
     )?;
     Ok(())
@@ -1568,7 +1568,7 @@ fn run_coregister_ants(
         &record_tmp,
         full_s,
         None,
-        json!([]),
+        None,
         total_start.elapsed().as_secs_f64(),
     )?;
     Ok(())
@@ -1722,7 +1722,7 @@ fn merge_record_timings(
     record: &Path,
     full_s: f64,
     full_levels: Option<Value>,
-    dropped: Value,
+    dropped: Option<Value>,
     elapsed_s: f64,
 ) -> PipelineResult<()> {
     let Ok(text) = std::fs::read_to_string(record) else {
@@ -1734,7 +1734,9 @@ fn merge_record_timings(
     let Some(obj) = v.as_object_mut() else {
         return Ok(());
     };
-    obj.insert("reg_dropped".into(), dropped);
+    if let Some(dropped) = dropped {
+        obj.insert("reg_dropped".into(), dropped);
+    }
     let timings = obj.entry("reg_timings").or_insert_with(|| json!({}));
     if let Some(t) = timings.as_object_mut() {
         if let Some(levels) = full_levels {
@@ -4793,16 +4795,21 @@ mod tests {
             &record,
             1.0,
             None,
-            dropped_stages(&[("masked rigid", &dropped)]),
+            Some(dropped_stages(&[("masked rigid", &dropped)])),
             2.0,
         )
         .unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
         assert_eq!(v["reg_dropped"][0]["stage"], json!("masked rigid"));
         assert_eq!(v["reg_dropped"][0]["level"], json!(0));
-        merge_record_timings(&record, 1.0, None, dropped_stages(&[]), 2.0).unwrap();
+        merge_record_timings(&record, 1.0, None, Some(dropped_stages(&[])), 2.0).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
         assert_eq!(v["reg_dropped"], json!([]));
+        let ants = dir.join("ants.json");
+        std::fs::write(&ants, "{}").unwrap();
+        merge_record_timings(&ants, 1.0, None, None, 2.0).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&ants).unwrap()).unwrap();
+        assert!(v.get("reg_dropped").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
