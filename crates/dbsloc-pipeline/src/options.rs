@@ -266,6 +266,10 @@ pub struct RunOptions {
     pub brainshift_override_ct_check: bool,
     #[serde(default)]
     pub brainshift_override_fine_guard: bool,
+    /// Run the fine step of the `coarse_fine` mask with the shorter, more stable schedule instead
+    /// of Lead-DBS's (`specs/18` §16, 2026-12-10); off by default.
+    #[serde(default)]
+    pub brainshift_stable_fine: bool,
     #[serde(default)]
     pub refine_normalization: bool,
     /// Electrode catalogue name or `matfname` (CLI `--el-model`). No default: reconstruct
@@ -358,6 +362,7 @@ impl RunOptions {
             brainshift_mask: BrainshiftMask::Coarse,
             brainshift_override_ct_check: false,
             brainshift_override_fine_guard: false,
+            brainshift_stable_fine: false,
             refine_normalization: false,
             el_model: None,
             el_model_error: None,
@@ -495,6 +500,10 @@ impl RunOptions {
         if let Some(v) = var("ants_scrf").and_then(|(_, raw)| env_flag(&raw, &ENV_ON)) {
             self.ants_scrf = Some(v);
         }
+        if let Some(v) = var("brainshift_stable_fine").and_then(|(_, raw)| env_flag(&raw, &ENV_ON))
+        {
+            self.brainshift_stable_fine = v;
+        }
         if let Some(v) = var("linear_check_mask").and_then(|(_, raw)| env_flag(&raw, &ENV_ON)) {
             self.linear_check_mask = Some(v);
         }
@@ -583,7 +592,7 @@ impl RunOptions {
     }
 }
 
-pub const RUN_OPTION_ENV: [(&str, &str); 21] = [
+pub const RUN_OPTION_ENV: [(&str, &str); 22] = [
     ("DBSLOC_HEADLESS", "headless"),
     ("DBSLOC_OPEN_CHECKREG", "checkreg"),
     ("DBSLOC_OPEN_SCENE3D", "no_scene3d"),
@@ -597,6 +606,7 @@ pub const RUN_OPTION_ENV: [(&str, &str); 21] = [
     ("DBSLOC_ANTS_SCRF", "ants_scrf"),
     ("DBSLOC_SYN_PRESET", "syn_preset"),
     ("DBSLOC_LINEAR_CHECK_MASK", "linear_check_mask"),
+    ("DBSLOC_BRAINSHIFT_STABLE_FINE", "brainshift_stable_fine"),
     ("DBSLOC_ANTS_MAX_THREADS", "ants_max_threads"),
     (crate::paths::OUTPUT_DIR_ENV, "output_dir"),
     ("DBSLOC_POSTOP_MODALITY", "postop_modality"),
@@ -969,6 +979,34 @@ mod tests {
         o.ants_scrf = Some(false);
         let text = serde_json::to_string(&o).unwrap();
         assert!(text.contains("\"ants_scrf\":false"), "{text}");
+    }
+
+    #[test]
+    fn the_stable_fine_step_is_off_unless_json_or_variable_set_it() {
+        let mut o = RunOptions::new("/data", "01");
+        assert!(!o.brainshift_stable_fine);
+        o.apply_env(
+            &nothing_explicit,
+            &env_of(&[("DBSLOC_BRAINSHIFT_STABLE_FINE", "maybe")]),
+        )
+        .unwrap();
+        assert!(!o.brainshift_stable_fine);
+        o.apply_env(
+            &nothing_explicit,
+            &env_of(&[("DBSLOC_BRAINSHIFT_STABLE_FINE", " On ")]),
+        )
+        .unwrap();
+        assert!(o.brainshift_stable_fine);
+        let o =
+            RunOptions::from_runner_json(r#"{"bids_dir": "/data", "subject": "01"}"#, &env_of(&[]))
+                .unwrap();
+        assert!(!o.brainshift_stable_fine);
+        let o = RunOptions::from_runner_json(
+            r#"{"bids_dir": "/data", "subject": "01", "brainshift_stable_fine": false}"#,
+            &env_of(&[("DBSLOC_BRAINSHIFT_STABLE_FINE", "1")]),
+        )
+        .unwrap();
+        assert!(!o.brainshift_stable_fine);
     }
 
     #[test]

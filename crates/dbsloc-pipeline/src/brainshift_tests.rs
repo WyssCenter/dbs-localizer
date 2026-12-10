@@ -72,6 +72,7 @@ fn the_schedule_switches_above_256_voxels() {
             "convergence": "[1000x500x250x100x0,1e-6,10]",
             "shrink_factors": "12x8x4x2x1",
             "smoothing_sigmas": "4x3x2x1x1vox",
+            "fine_schedule": "lead_dbs",
         })
     );
 }
@@ -928,6 +929,7 @@ fn the_review_finds_the_post_op_images_and_the_recorded_summary() {
             fine_guard: None,
             fine_dropped: None,
             ct_check: None,
+            stable_fine: false,
         })
     );
     std::fs::write(
@@ -1520,4 +1522,229 @@ fn the_review_reads_the_recorded_checks() {
     assert_eq!(s.fine_guard, Some(guard));
     assert_eq!(s.ct_check, Some(ct));
     assert!(s.fine_guard.unwrap().rejected());
+}
+
+fn stable_opts(mask: BrainshiftMask, stable: bool) -> RunOptions {
+    let mut o = RunOptions::new("/data", "1");
+    o.brainshift_mask = mask;
+    o.brainshift_stable_fine = stable;
+    o
+}
+
+#[test]
+fn the_stable_fine_step_is_off_by_default_and_needs_the_coarse_fine_mask() {
+    assert!(!RunOptions::new("/data", "1").brainshift_stable_fine);
+    assert!(!stable_fine_applies(&stable_opts(
+        BrainshiftMask::CoarseFine,
+        false
+    )));
+    assert!(!stable_fine_applies(&stable_opts(
+        BrainshiftMask::Coarse,
+        true
+    )));
+    assert!(!stable_fine_applies(&stable_opts(
+        BrainshiftMask::None,
+        true
+    )));
+    assert!(stable_fine_applies(&stable_opts(
+        BrainshiftMask::CoarseFine,
+        true
+    )));
+    for size in [[256, 100, 256], [100, 257, 10]] {
+        let lead = Schedule::for_options(size, &stable_opts(BrainshiftMask::CoarseFine, false));
+        assert_eq!(lead, Schedule::for_box(size));
+        assert_eq!(lead.fine_recipe(), lead.recipe(LinearKind::Affine));
+        assert_eq!(lead.json()["fine_schedule"], "lead_dbs");
+        assert!(lead.json().get("fine_step").is_none());
+        let coarse_only = Schedule::for_options(size, &stable_opts(BrainshiftMask::Coarse, true));
+        assert!(!coarse_only.stable_fine);
+        let stable = Schedule::for_options(size, &stable_opts(BrainshiftMask::CoarseFine, true));
+        assert_eq!(stable.iterations, lead.iterations);
+        assert_eq!(stable.shrink_factors, lead.shrink_factors);
+        assert_eq!(
+            stable.recipe(LinearKind::Affine),
+            lead.recipe(LinearKind::Affine)
+        );
+        assert_eq!(
+            stable.recipe(LinearKind::Rigid),
+            lead.recipe(LinearKind::Rigid)
+        );
+        let fine = stable.fine_recipe();
+        assert_eq!(fine.iterations, vec![250, 100, 0]);
+        assert_eq!(fine.shrink_factors, vec![4, 2, 1]);
+        assert_eq!(fine.smoothing_sigmas, vec![2.0, 1.0, 1.0]);
+        let j = stable.json();
+        assert_eq!(j["fine_schedule"], "stable");
+        assert_eq!(j["fine_step"]["convergence"], "[250x100x0,1e-6,10]");
+        assert_eq!(j["fine_step"]["shrink_factors"], "4x2x1");
+        assert_eq!(j["fine_step"]["smoothing_sigmas"], "2x1x1vox");
+        assert!(recorded_stable_fine(&json!({"schedule": j})));
+        assert!(!recorded_stable_fine(&json!({"schedule": lead.json()})));
+        assert!(!recorded_stable_fine(&json!({})));
+    }
+}
+
+#[test]
+fn both_backends_run_the_same_stable_fine_schedule() {
+    let stable = Schedule::for_options(
+        [100, 100, 100],
+        &stable_opts(BrainshiftMask::CoarseFine, true),
+    );
+    let lead = Schedule::for_box([100, 100, 100]);
+    let g = grid([16, 16, 16], 2.0, [-16.0; 3]);
+    let fixed = blob(&g, [0.0; 3], 4.0);
+    let moving = blob(&g, [2.0, 0.0, -2.0], 4.0);
+    let mask = MaskVolume::new(g, vec![1.0; g.num_voxels()]).unwrap();
+    let masks = [mask.clone(), mask];
+    let plan = stage_plan(&fixed, &moving, &masks, &stable).unwrap();
+    assert_eq!(plan.linear.len(), 4);
+    assert_ne!(plan.linear[2].iterations, plan.linear[3].iterations);
+    assert_eq!(
+        plan.linear[2].iterations,
+        stable.recipe(LinearKind::Affine).iterations
+    );
+    assert_eq!(plan.linear[2].iterations, lead.iterations);
+    assert_eq!(plan.linear[2].shrink_factors, lead.shrink_factors);
+    assert_eq!(plan.linear[3].iterations, vec![250, 100, 0]);
+    assert_eq!(plan.linear[3].shrink_factors, vec![4, 2, 1]);
+    assert_eq!(plan.linear[3].smoothing_sigmas, vec![2.0, 1.0, 1.0]);
+    let lead_plan = stage_plan(&fixed, &moving, &masks, &lead).unwrap();
+    assert_eq!(lead_plan.linear[3].iterations, lead.iterations);
+    let exe = Path::new("antsRegistration");
+    let (f, m) = (Path::new("f.nii.gz"), Path::new("m.nii.gz"));
+    let args = ants_fine_argv(
+        exe,
+        f,
+        m,
+        Path::new("bs_fine_"),
+        Path::new("c.mat"),
+        Path::new("f2.nii.gz"),
+        &stable,
+    );
+    let value = |a: &[String], flag: &str| {
+        a.iter()
+            .position(|x| x == flag)
+            .map(|i| a[i + 1].clone())
+            .unwrap()
+    };
+    assert_eq!(value(&args, "--convergence"), "[250x100x0,1e-6,10]");
+    assert_eq!(value(&args, "--shrink-factors"), "4x2x1");
+    assert_eq!(value(&args, "--smoothing-sigmas"), "2x1x1vox");
+    let expected = stable.fine_recipe().to_ants_args("f.nii.gz", "m.nii.gz");
+    assert!(args
+        .windows(expected.len())
+        .any(|w| w == expected.as_slice()));
+    let calls = ants_calls(
+        exe,
+        f,
+        m,
+        Path::new("work"),
+        &[PathBuf::from("c.nii.gz"), PathBuf::from("f2.nii.gz")],
+        &stable,
+    );
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0]
+        .argv
+        .iter()
+        .any(|x| x == "[1000x500x250x100x0,1e-6,10]"));
+    assert!(calls[1].argv.iter().any(|x| x == "[250x100x0,1e-6,10]"));
+    assert!(!calls[1]
+        .argv
+        .iter()
+        .any(|x| x == "[1000x500x250x100x0,1e-6,10]"));
+    let lead_calls = ants_calls(
+        exe,
+        f,
+        m,
+        Path::new("work"),
+        &[PathBuf::from("c.nii.gz"), PathBuf::from("f2.nii.gz")],
+        &lead,
+    );
+    assert!(lead_calls[1]
+        .argv
+        .iter()
+        .any(|x| x == "[1000x500x250x100x0,1e-6,10]"));
+}
+
+#[test]
+fn an_approved_result_with_another_fine_schedule_does_not_serve_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = subject(dir.path());
+    let log = derivatives::brainshift_method_log(&sub);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let write = |schedule: Value| {
+        std::fs::write(
+            &log,
+            json!({"approval": 1, "mask": "coarse_fine", "schedule": schedule}).to_string(),
+        )
+        .unwrap();
+    };
+    let lead = Schedule::for_box([100, 100, 100]).json();
+    let stable = Schedule::for_options(
+        [100, 100, 100],
+        &stable_opts(BrainshiftMask::CoarseFine, true),
+    )
+    .json();
+    let mut opts = RunOptions::new(dir.path(), "1");
+    opts.brainshift_mask = BrainshiftMask::CoarseFine;
+    write(lead.clone());
+    assert!(approved_outputs_match(&sub, &opts).is_ok());
+    opts.brainshift_stable_fine = true;
+    let e = approved_outputs_match(&sub, &opts).unwrap_err();
+    assert!(e.contains("more stable fine step"), "{e}");
+    write(stable.clone());
+    assert!(approved_outputs_match(&sub, &opts).is_ok());
+    opts.brainshift_stable_fine = false;
+    assert!(approved_outputs_match(&sub, &opts).is_ok());
+    write(json!(null));
+    assert!(approved_outputs_match(&sub, &opts).is_ok());
+    opts.brainshift_stable_fine = true;
+    assert!(approved_outputs_match(&sub, &opts).is_err());
+    std::fs::write(
+        &log,
+        json!({"approval": 1, "mask": "coarse_fine", "applied_mask": "coarse",
+               "fine_guard": {"rejected": true, "overridden": false}, "schedule": stable})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(approved_outputs_match(&sub, &opts).is_ok());
+    opts.brainshift_stable_fine = false;
+    assert!(approved_outputs_match(&sub, &opts).is_ok());
+}
+
+#[test]
+fn a_redo_keeps_the_stable_fine_step_only_as_the_run_asked_for_it() {
+    let coarse = stable_opts(BrainshiftMask::Coarse, false);
+    let next = redo_options(&coarse, &Redo::Mask(BrainshiftMask::CoarseFine));
+    assert_eq!(next.brainshift_mask, BrainshiftMask::CoarseFine);
+    assert!(!stable_fine_applies(&next));
+    let keep = redo_options(&coarse, &Redo::KeepFine);
+    assert!(keep.brainshift_override_fine_guard);
+    assert!(!stable_fine_applies(&keep));
+    let asked = stable_opts(BrainshiftMask::Coarse, true);
+    assert!(!stable_fine_applies(&asked));
+    let next = redo_options(&asked, &Redo::Mask(BrainshiftMask::CoarseFine));
+    assert!(stable_fine_applies(&next));
+    let back = redo_options(&next, &Redo::Mask(BrainshiftMask::Coarse));
+    assert!(!stable_fine_applies(&back));
+    assert!(stable_fine_applies(&redo_options(&asked, &Redo::KeepFine)));
+}
+
+#[test]
+fn the_review_summary_reads_the_fine_schedule_from_the_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log.json");
+    let stable = Schedule::for_options(
+        [100, 100, 100],
+        &stable_opts(BrainshiftMask::CoarseFine, true),
+    )
+    .json();
+    std::fs::write(
+        &log,
+        json!({"mask": "coarse_fine", "schedule": stable}).to_string(),
+    )
+    .unwrap();
+    assert!(review_summary(&log).unwrap().stable_fine);
+    std::fs::write(&log, json!({"mask": "coarse_fine"}).to_string()).unwrap();
+    assert!(!review_summary(&log).unwrap().stable_fine);
 }

@@ -659,6 +659,10 @@ pub fn brainshift(rec: &Value) -> Option<Paragraph> {
          the {postop} to {anchor} {region}, following Schönecker et al. (2009) as implemented in \
          Lead-DBS (Horn and Kühn 2015)."
     );
+    let stable = crate::brainshift::recorded_stable_fine(rec);
+    let schedule = "a shorter schedule than Lead-DBS's (250, 100 and 0 iterations at shrink \
+                    factors 4, 2 and 1, chosen for repeatable results)";
+    let mut folded = false;
     let guard = &rec["fine_guard"];
     let num = |v: &Value, k: &str| v[k].as_f64().unwrap_or(f64::NAN);
     if guard["rejected"].as_bool() == Some(true) {
@@ -685,9 +689,27 @@ pub fn brainshift(rec: &Value) -> Option<Paragraph> {
                 " The fine step {measures}; its result was kept at the user's request."
             ));
         } else {
+            let with = if stable {
+                folded = true;
+                format!(" with {schedule}")
+            } else {
+                String::new()
+            };
             paragraph.push_str(&format!(
-                " A further step restricted to a fine subcortical region of interest was computed \
+                " A further step restricted to a fine subcortical region of interest was computed{with} \
                  but not used, because it {measures}."
+            ));
+        }
+    }
+    if stable && !folded {
+        if applied == BrainshiftMask::CoarseFine {
+            paragraph.push_str(&format!(
+                " The fine step used {schedule}, so this result differs from the Lead-DBS \
+                 procedure and was not compared with expert localizations."
+            ));
+        } else {
+            paragraph.push_str(&format!(
+                " The fine step was computed with {schedule} but its result was not used."
             ));
         }
     }

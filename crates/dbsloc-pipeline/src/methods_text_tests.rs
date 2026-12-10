@@ -1396,3 +1396,39 @@ fn record_manual_correction_appends_one_entry_and_skips_unchanged_sides() {
     assert_eq!(entries(&derivatives::methods_log(&sub)).len(), 1);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn brainshift_names_the_stable_fine_schedule_only_when_the_record_has_it() {
+    let (plain, _) =
+        brainshift(&json!({"mask": "coarse_fine", "schedule": {"fine_schedule": "lead_dbs"}}))
+            .unwrap();
+    assert!(!plain.contains("shorter schedule"), "{plain}");
+    let (p, _) =
+        brainshift(&json!({"mask": "coarse_fine", "schedule": {"fine_schedule": "stable"}}))
+            .unwrap();
+    assert!(p.contains("shorter schedule than Lead-DBS's"), "{p}");
+    assert!(p.contains("differs from the Lead-DBS procedure"), "{p}");
+    let used = json!({"mask": "coarse_fine", "applied_mask": "coarse_fine", "schedule": {"fine_schedule": "stable"}});
+    let (p, _) = brainshift(&used).unwrap();
+    assert!(p.contains("differs from the Lead-DBS procedure"), "{p}");
+    for rec in [
+        json!({"mask": "coarse_fine", "applied_mask": "coarse", "schedule": {"fine_schedule": "stable"},
+               "fine_guard": {"rejected": true, "overridden": false, "mean_displacement_mm": 3.0, "max_scale_change": 0.01}}),
+        json!({"mask": "coarse_fine", "applied_mask": "coarse", "schedule": {"fine_schedule": "stable"},
+               "fine_guard": {"applied": "coarse", "dropped": "fine stage dropped: x"}}),
+    ] {
+        let (p, _) = brainshift(&rec).unwrap();
+        assert!(
+            p.contains("computed with a shorter schedule than Lead-DBS's"),
+            "{p}"
+        );
+        assert_eq!(p.matches("not used").count(), 1, "{p}");
+        assert_eq!(
+            p.matches("computed with a shorter schedule").count(),
+            1,
+            "{p}"
+        );
+        assert!(!p.contains("differs from the Lead-DBS procedure"), "{p}");
+    }
+    assert!(p.contains("not compared with expert localizations"), "{p}");
+}

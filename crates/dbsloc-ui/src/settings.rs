@@ -508,6 +508,8 @@ pub struct StageSettings {
     pub brainshift_mask: BrainshiftMaskChoice,
     #[serde(skip)]
     pub brainshift_override_ct_check: bool,
+    #[serde(skip)]
+    pub brainshift_stable_fine: bool,
     pub run_reconstruct: bool,
     pub run_orientation: bool,
     pub run_vat: bool,
@@ -585,6 +587,7 @@ impl Default for StageSettings {
             run_brainshift: false,
             brainshift_mask: BrainshiftMaskChoice::Coarse,
             brainshift_override_ct_check: false,
+            brainshift_stable_fine: false,
             run_reconstruct: true,
             run_orientation: true,
             run_vat: true,
@@ -934,6 +937,8 @@ impl StageSettings {
             leaddbs_atlases_dir: self.leaddbs_atlases_dir.clone(),
             brainshift_mask: self.brainshift_mask,
             brainshift_override_ct_check: self.brainshift_override_ct_check,
+            brainshift_stable_fine: self.brainshift_stable_fine
+                && self.brainshift_mask == BrainshiftMaskChoice::CoarseFine,
             vat_labels: Vec::new(),
         })
     }
@@ -967,6 +972,7 @@ pub struct RunRequest {
     pub leaddbs_atlases_dir: Option<PathBuf>,
     pub brainshift_mask: BrainshiftMaskChoice,
     pub brainshift_override_ct_check: bool,
+    pub brainshift_stable_fine: bool,
     /// Stimulation labels the volume of activated tissue step computes; empty = every label.
     pub vat_labels: Vec<String>,
 }
