@@ -306,7 +306,7 @@ Relative to `<output root>/sub-<id>/` (`01` §2). `<…entities>` as in `01` §7
 | `box` | `{dims, voxel_mm: 0.4, origin_ras}` |
 | `matrix_native_to_scrf_4x4` | `M`, RAS, row-major |
 | `shift_mm` | `{mean, max}` of the length of `M·p − p` over the voxel centres inside the fine mask (the coarse mask with `coarse`, the box with `none`) |
-| `reg_backend`, `reg_requested`, `reg_note`, `reg_adapter`, `reg_timings`, `reg_levels`, `ants_version` | as `04` §5.4; `reg_levels` lists S1–S4 |
+| `reg_backend`, `reg_requested`, `reg_note`, `reg_adapter`, `reg_timings`, `reg_levels`, `ants_version` | as `04` §5.4; `reg_levels` lists S1–S4; `reg_dropped` as `04` §5.4 with the stage names `S1`–`S4` (in-process engines only; the `ants` backend records nothing, ANTs prints its own message), and each dropped stage is logged as `dbsloc: warning: brainshift: stage S<n> was dropped: <reason>…` |
 
 ### 8.3 Methods text (`00` §5.3)
 

@@ -1640,6 +1640,25 @@ fn register_native(
                 .collect(),
         ),
     );
+    let names: Vec<String> = (1..=out.linear.len()).map(|i| format!("S{i}")).collect();
+    let stages: Vec<(&str, &fastwarp_reg::linear::LinearStageResult)> = names
+        .iter()
+        .map(String::as_str)
+        .zip(out.linear.iter())
+        .collect();
+    for (name, stage) in &stages {
+        crate::stage_impl::log_linear_warnings(
+            tx,
+            "brainshift",
+            &format!("stage {name}"),
+            stage,
+            &mut std::collections::HashSet::new(),
+        );
+    }
+    extra.insert(
+        "reg_dropped".into(),
+        crate::stage_impl::dropped_stages(&stages),
+    );
     let coarse = match prepared.masks.len() {
         0 => None,
         1 => Some(out.total),

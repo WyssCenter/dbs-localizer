@@ -283,6 +283,10 @@ fn record_linear(
     }
     extra.insert("reg_rigid_levels".into(), stage_levels(rigid));
     extra.insert("reg_affine_levels".into(), stage_levels(affine));
+    extra.insert(
+        "reg_dropped".into(),
+        crate::stage_impl::dropped_stages(&[("rigid", rigid), ("affine", affine)]),
+    );
     extra.insert("reg_affine_parameters".into(), json!(total.parameters()));
 }
 
