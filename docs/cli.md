@@ -129,10 +129,17 @@ Run the pipeline ([above](#running-the-pipeline)).
   writes the normalization (refined when a refinement is applied) as Lead-DBS's dense warp pair
   `normalization/transformations/sub-<id>_from-anchorNative_to-<space>_desc-ants.nii.gz` and its
   reverse, with the refinement's landmarks as `warpdrive/source.json`, `target.json` and
-  `info.json`, and sets the normalization log's `method` to `ANTs (Avants 2008)` (this program's
-  own method kept as `dbsloc_method`). It prints a JSON report (files, how well the two warps
+  `info.json`, copies of the anchor scan and of the coregistered pre-op T2w as uncompressed
+  `coregistration/anat/sub-<id>_ses-preop_space-anchorNative_desc-preproc_acq-<acq>_<suffix>.nii`
+  (the names under which Lead-DBS hands them to *WarpDrive*), and sets the normalization log's
+  `method` to `ANTs (Avants 2008)` (this program's own method kept as `dbsloc_method`). It prints a JSON report (files, how well the two warps
   invert each other) and notes to standard error; exit `0` done, `1` failed, `2` wrong options.
-  It never replaces warp files it did not write, such as Lead-DBS's own normalization.
+  It never replaces warp files or scans it did not write, such as Lead-DBS's own normalization or
+  coregistration, and it stops when the coregistered T2w that the normalization used is missing.
+  Scans it has no copy of (the T2w of a T1-only normalization, other pre-op scans) get a warning,
+  because *WarpDrive* opens the last scan Lead-DBS lists when it starts. Copies of an earlier export
+  that it no longer writes are removed. A Lead-DBS set to save `.nii.gz` files does not find the
+  copies.
 
 ### `dbsloc reco`
 

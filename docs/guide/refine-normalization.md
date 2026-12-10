@@ -45,7 +45,7 @@ way to judge a correction.
 
 ## Tools
 
-Choose a *Tool*, then use the left mouse button in a pane. The *Radius* (5 to 50 mm, keys `+` and
+Choose a *Tool*, then use the left mouse button in a pane. The *Radius* (1 to 50 mm, keys `+` and
 `-`) is drawn as a ring at the pointer and applies to the next correction.
 
 | Tool | What it does |
@@ -150,7 +150,11 @@ notes that its images include them.
 The tab saves its corrections in `warpdrive/sub-<id>_desc-refinement.json`.
 `dbsloc norm refine my-study 01` applies that record as *Save* does, and `--revert` goes back to
 the automatic normalization. `dbsloc norm export-leaddbs my-study 01` writes the normalization and
-its corrections in the files Lead-DBS and its *WarpDrive* read, and `dbsloc norm refine` imports a
+its corrections in the files Lead-DBS and its *WarpDrive* read, with copies of the subject's
+pre-operative scans under the names Lead-DBS hands *WarpDrive* (the anchor scan and the T2w the
+normalization used; when Lead-DBS lists another scan last, such as the T2w after a T1-only
+normalization, whose earlier copy the export deletes, *WarpDrive* stops at start and the export
+warns), and `dbsloc norm refine` imports a
 *WarpDrive* session from Lead-DBS when the subject has no refinement record yet. Details:
 [Refine normalization](steps.md#refine-normalization) and [the command line](../cli.md#dbsloc-norm).
 

@@ -446,6 +446,20 @@ pub fn norm_inverse_leaddbs(sub: &Subject, space: &str) -> PathBuf {
     ))
 }
 
+pub const LEADDBS_NII_EXT: &str = ".nii";
+
+pub fn leaddbs_coreg_preop_image(sub: &Subject, raw: &Path) -> Option<PathBuf> {
+    let e = Entities::from_path(raw);
+    let acq = e.get("acq").filter(|a| !a.is_empty())?;
+    if e.suffix.is_empty() {
+        return None;
+    }
+    Some(sub.coreg_dir.join(format!(
+        "sub-{}_ses-preop_space-{ANCHOR_NATIVE}_desc-{DESC_PREPROC}_acq-{acq}_{}{LEADDBS_NII_EXT}",
+        sub.subj_id, e.suffix
+    )))
+}
+
 pub fn warpdrive_dir(sub: &Subject) -> PathBuf {
     sub.subj_dir.join("warpdrive")
 }

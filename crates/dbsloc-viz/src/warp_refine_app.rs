@@ -41,7 +41,6 @@ use crate::warp_refine_tools::{
 };
 
 pub const RADIUS_MIN_MM: f64 = 1.0;
-pub const TOOL_RADIUS_MIN_MM: f64 = 5.0;
 pub const RADIUS_MAX_MM: f64 = 50.0;
 pub const RADIUS_DEFAULT_MM: f64 = 15.0;
 pub const STIFFNESS_DEFAULT: f64 = 0.1;
@@ -1153,10 +1152,7 @@ impl WarpRefinePanel {
         progress.finish();
         let correction = fitted.field?;
         let step_full = full_step_mm(&fixed);
-        let radius_mm = req
-            .params
-            .radius_mm
-            .clamp(TOOL_RADIUS_MIN_MM, RADIUS_MAX_MM);
+        let radius_mm = req.params.radius_mm.clamp(RADIUS_MIN_MM, RADIUS_MAX_MM);
         Ok(Self {
             frame,
             fixed,
@@ -2181,7 +2177,7 @@ impl WarpRefinePanel {
     }
 
     fn step_radius(&mut self, factor: f64) {
-        self.radius_mm = (self.radius_mm * factor).clamp(TOOL_RADIUS_MIN_MM, RADIUS_MAX_MM);
+        self.radius_mm = (self.radius_mm * factor).clamp(RADIUS_MIN_MM, RADIUS_MAX_MM);
     }
 
     pub(crate) fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -3326,7 +3322,7 @@ impl WarpRefinePanel {
             let mut r = self.radius_mm;
             if ui
                 .add(
-                    egui::Slider::new(&mut r, TOOL_RADIUS_MIN_MM..=RADIUS_MAX_MM)
+                    egui::Slider::new(&mut r, RADIUS_MIN_MM..=RADIUS_MAX_MM)
                         .suffix(" mm")
                         .fixed_decimals(1),
                 )
@@ -3335,7 +3331,7 @@ impl WarpRefinePanel {
                 )
                 .changed()
             {
-                self.radius_mm = r.clamp(TOOL_RADIUS_MIN_MM, RADIUS_MAX_MM);
+                self.radius_mm = r.clamp(RADIUS_MIN_MM, RADIUS_MAX_MM);
             }
         });
     }
@@ -4734,7 +4730,7 @@ mod tests {
         for _ in 0..20 {
             run(&mut p, &ctx, 7, vec![key(egui::Key::Minus, false)]);
         }
-        assert_eq!(p.radius_mm(), TOOL_RADIUS_MIN_MM);
+        assert_eq!(p.radius_mm(), RADIUS_MIN_MM);
         run(&mut p, &ctx, 8, vec![key(egui::Key::R, false)]);
         assert_eq!(p.zoom, [1.0; 3]);
         assert_eq!(shortcut_rows().len(), SHORTCUT_ROWS.len());
