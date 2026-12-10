@@ -25,6 +25,7 @@ use crate::norm_refine::{
 };
 use crate::options::RunOptions;
 use crate::outputs::Staged;
+use crate::sha256::{hex, Sha256};
 
 pub const LEADDBS_ANTS_METHOD: &str = "ANTs (Avants 2008)";
 pub const DBSLOC_METHOD_KEY: &str = "dbsloc_method";
@@ -265,12 +266,12 @@ fn guard_copies(
         }
         let sha = file_sha(&c.target)?;
         let name = file_name_of(&c.target);
-        let known = [sidecar.as_ref(), exported]
+        let recorded = [sidecar.as_ref(), exported]
             .into_iter()
             .flatten()
             .filter_map(|v| v.get(ANAT_SHA_KEY).and_then(|m| m.get(&name)))
             .any(|v| v.as_str() == Some(sha.as_str()));
-        if !known {
+        if !recorded && nii_copy_sha(&c.source, &c.target)? != sha {
             return Err(export_error(format!(
                 "{} was not written by dbsloc norm export-leaddbs or has changed since (Lead-DBS may have coregistered again); it is left as it is, move it away to export again",
                 c.target.display()
@@ -280,30 +281,88 @@ fn guard_copies(
     Ok(())
 }
 
-pub(crate) fn write_nii_copy(source: &Path, dest: &Path) -> PipelineResult<()> {
-    let copy_err = |e: std::io::Error| {
-        export_error(format!(
-            "cannot copy {} to {}: {e}",
-            source.display(),
-            dest.display()
-        ))
+struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn stream_nii(source: &Path, out: impl Write) -> std::io::Result<String> {
+    let input = BufReader::with_capacity(1 << 20, std::fs::File::open(source)?);
+    let mut out = HashingWriter {
+        inner: out,
+        hasher: Sha256::new(),
     };
-    let input = BufReader::with_capacity(1 << 20, std::fs::File::open(source).map_err(copy_err)?);
-    let mut output =
-        BufWriter::with_capacity(1 << 20, std::fs::File::create(dest).map_err(copy_err)?);
     let gz = source
         .to_string_lossy()
         .to_ascii_lowercase()
         .ends_with(".gz");
     if gz {
-        std::io::copy(&mut flate2::read::MultiGzDecoder::new(input), &mut output)
-            .map_err(copy_err)?;
+        std::io::copy(&mut flate2::read::MultiGzDecoder::new(input), &mut out)?;
     } else {
         let mut input = input;
-        std::io::copy(&mut input, &mut output).map_err(copy_err)?;
+        std::io::copy(&mut input, &mut out)?;
     }
-    output.flush().map_err(copy_err)?;
-    Ok(())
+    out.flush()?;
+    Ok(hex(&out.hasher.finish()))
+}
+
+fn copy_err(source: &Path, dest: &Path, e: &std::io::Error) -> PipelineError {
+    export_error(format!(
+        "cannot copy {} to {}: {e}",
+        source.display(),
+        dest.display()
+    ))
+}
+
+pub(crate) fn write_nii_copy(source: &Path, dest: &Path) -> PipelineResult<String> {
+    let file = std::fs::File::create(dest).map_err(|e| copy_err(source, dest, &e))?;
+    stream_nii(source, BufWriter::with_capacity(1 << 20, file))
+        .map_err(|e| copy_err(source, dest, &e))
+}
+
+fn nii_copy_sha(source: &Path, dest: &Path) -> PipelineResult<String> {
+    stream_nii(source, std::io::sink()).map_err(|e| copy_err(source, dest, &e))
+}
+
+fn earlier_anat_copies(
+    coreg_dir: &Path,
+    copies: &[AnatCopy],
+    export_log: &Path,
+    record: Option<&Record>,
+) -> Vec<PathBuf> {
+    let sidecar = export_sidecar(export_log);
+    let exported = record.and_then(|r| r.exported.as_ref());
+    let mut out: Vec<PathBuf> = Vec::new();
+    for v in [sidecar.as_ref(), exported].into_iter().flatten() {
+        let Some(map) = v.get(ANAT_SHA_KEY).and_then(Value::as_object) else {
+            continue;
+        };
+        for (name, sha) in map {
+            if Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name.as_str()) {
+                continue;
+            }
+            let path = coreg_dir.join(name);
+            if out.contains(&path) || copies.iter().any(|c| c.target == path) || !path.is_file() {
+                continue;
+            }
+            if sha.as_str().is_some() && sha.as_str() == file_sha(&path).ok().as_deref() {
+                out.push(path);
+            }
+        }
+    }
+    out
 }
 
 fn approval_number(v: Option<&Value>) -> i64 {
@@ -737,6 +796,7 @@ pub fn export_leaddbs(
         log,
     )?;
     guard_copies(&copies, &export_log, record.as_ref())?;
+    let stale_anat = earlier_anat_copies(&sub.coreg_dir, &copies, &export_log, record.as_ref());
     let template = template_grid(&files.template)?;
     let forward = read_chain(&files.forward)?;
     let inverse = read_chain(&files.inverse)?;
@@ -756,15 +816,12 @@ pub fn export_leaddbs(
     } else {
         Vec::new()
     };
-    let mut targets = vec![
-        fwd_out.clone(),
-        inv_out.clone(),
-        files.method_log.clone(),
-        export_log.clone(),
-    ];
+    let mut targets: Vec<PathBuf> = copies.iter().map(|c| c.target.clone()).collect();
+    targets.extend(stale_anat.iter().cloned());
+    targets.extend([fwd_out.clone(), inv_out.clone()]);
     targets.extend(wd_files.iter().cloned());
-    targets.extend(copies.iter().map(|c| c.target.clone()));
     targets.extend(stale_wd.iter().cloned());
+    targets.extend([files.method_log.clone(), export_log.clone()]);
     if record.is_some() {
         targets.push(record_path.clone());
     }
@@ -785,9 +842,8 @@ pub fn export_leaddbs(
         write_s = t.elapsed().as_secs_f64();
         let mut anat_shas = Map::new();
         for c in &copies {
-            let tmp = staged.tmp(&c.target);
-            write_nii_copy(&c.source, &tmp)?;
-            anat_shas.insert(file_name_of(&c.target), json!(file_sha(&tmp)?));
+            let sha = write_nii_copy(&c.source, &staged.tmp(&c.target))?;
+            anat_shas.insert(file_name_of(&c.target), json!(sha));
         }
         write_json(&staged.tmp(&files.method_log), &method_log.value)?;
         write_json(
@@ -853,6 +909,16 @@ pub fn export_leaddbs(
                 .join(", ")
         ));
     }
+    if !stale_anat.is_empty() {
+        log(format!(
+            "dbsloc: note: refine: removed the copies of an earlier export that this export no longer writes: {}",
+            stale_anat
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     let failed = residual
         .get("not_inverted_voxels")
         .and_then(Value::as_u64)
@@ -877,7 +943,7 @@ pub fn export_leaddbs(
             .map_or(0, |r| r.included().count()),
         warpdrive_files: wd_files,
         leaddbs_images: copies.into_iter().map(|c| c.target).collect(),
-        removed: stale_wd,
+        removed: stale_wd.into_iter().chain(stale_anat).collect(),
         method_log: files.method_log.clone(),
         method: LEADDBS_ANTS_METHOD,
         approved: method_log.approved,

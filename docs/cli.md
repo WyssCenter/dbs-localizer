@@ -137,7 +137,9 @@ Run the pipeline ([above](#running-the-pipeline)).
   It never replaces warp files or scans it did not write, such as Lead-DBS's own normalization or
   coregistration, and it stops when the coregistered T2w that the normalization used is missing.
   Scans it has no copy of (the T2w of a T1-only normalization, other pre-op scans) get a warning,
-  because *WarpDrive* opens the last scan Lead-DBS lists when it starts.
+  because *WarpDrive* opens the last scan Lead-DBS lists when it starts. Copies of an earlier export
+  that it no longer writes are removed. A Lead-DBS set to save `.nii.gz` files does not find the
+  copies.
 
 ### `dbsloc reco`
 

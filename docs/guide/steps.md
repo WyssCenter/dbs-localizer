@@ -241,7 +241,9 @@ normalization log with Lead-DBS's method name so that Lead-DBS offers *WarpDrive
 (only while the normalization is not approved there). It also copies the anchor scan and the
 coregistered pre-operative T2w, uncompressed, under the file names Lead-DBS hands *WarpDrive*
 (`coregistration/anat/…_ses-preop_space-anchorNative_desc-preproc_acq-<acq>_<suffix>.nii`), so
-*WarpDrive* opens with the subject's scans. The export is never part of a run; after a
+*WarpDrive* opens with the subject's scans. Only these two scans are copied: when the subject has
+other pre-operative scans (PDw, FGATIR, FLAIR), *WarpDrive* opens the last one Lead-DBS lists and
+finds no file (the export warns), and a Lead-DBS set to save `.nii.gz` files looks for other names. The export is never part of a run; after a
 later change to the normalization the step notes that the exported files are out of date. It
 does not overwrite warp files or scans that Lead-DBS wrote itself; move them away first. In the
 other direction, when `warpdrive/` holds a *WarpDrive* session from Lead-DBS and there is no
