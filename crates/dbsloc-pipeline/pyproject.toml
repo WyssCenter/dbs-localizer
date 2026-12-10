@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "dbsloc-reconstruct"
-version = "0.2.0"
+version = "0.3.0"
 requires-python = ">=3.14"
 dependencies = ["numpy>=1.26"]
 description = "Optional PyO3 extension dbsloc_reconstruct for research tooling and library tests (not used by the dbsloc CLI or the GUI)"
