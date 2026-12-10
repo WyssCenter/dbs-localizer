@@ -163,6 +163,7 @@ pub(crate) fn syn_run_json(run: &SynRun) -> Value {
             "transform": s.transform,
             "iterations": s.iterations,
             "metric": s.metric,
+            "dropped": s.dropped,
         })).collect::<Vec<_>>(),
         "linear_check": run.linear_check.map(|c| json!({
             "distance_mm": c.distance_mm,

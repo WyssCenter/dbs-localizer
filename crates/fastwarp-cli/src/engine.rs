@@ -572,12 +572,14 @@ pub struct SynOutputs {
     pub layout: OutputLayout,
 }
 
-/// One linear stage of a run: kind (`rigid` / `affine`), iterations per level, final metric.
+/// One linear stage of a run: kind (`rigid` / `affine`), iterations per level, final metric,
+/// and whether the stage was dropped because an evaluation of its metric had no usable sample.
 #[derive(Clone, Debug)]
 pub struct StageSummary {
     pub transform: &'static str,
     pub iterations: Vec<u32>,
     pub metric: Option<f64>,
+    pub dropped: bool,
 }
 
 /// One SyN level of a run: its SyN stage (counted from 0 among the SyN stages), level, grid,
@@ -936,6 +938,7 @@ where
                 transform: kind_name(r.kind),
                 iterations: s.levels.iter().map(|l| l.cg.iterations).collect(),
                 metric: s.final_metric(),
+                dropped: s.dropped.is_some(),
             })
             .collect();
         let unreported = fallback.filter(|_| engine.on_fallback.is_none());

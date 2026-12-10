@@ -60,7 +60,8 @@ pub struct Fit {
     pub total: AffineTransform,
     pub metric: Option<f64>,
     pub iterations: Vec<u32>,
-    /// One message per level that was skipped because its samples left the metric undefined.
+    /// One message per level that was skipped because its samples left the metric undefined, and
+    /// one when the stage was dropped because an evaluation of its metric had no usable sample.
     pub warnings: Vec<String>,
 }
 

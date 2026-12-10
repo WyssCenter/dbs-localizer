@@ -11,7 +11,7 @@ from pathlib import Path
 import fastwarp as g
 import numpy as np
 import pytest
-from test_register import SHIFT_MM, SPACING, needs_gpu, phantom
+from test_register import SHIFT_MM, SPACING, mask_of, needs_gpu, phantom
 
 LINEAR = {"iterations": [60, 30, 10], "shrink_factors": [4, 2, 1], "smoothing_sigmas": [2, 1, 0]}
 SYN = {"iterations": [20, 10], "shrink_factors": [2, 1], "smoothing_sigmas": [1, 0]}
@@ -247,6 +247,58 @@ def test_a_bad_stage_list_is_refused_before_any_work(tmp_path, monkeypatch, reci
     with pytest.raises(ValueError, match=match):
         g.register_syn(phantom(), phantom(), tmp_path / "x_", iso_mm=SPACING, recipe=recipe)
     assert not list(tmp_path.iterdir())
+
+
+FINE_AFFINE = {
+    "transform": "affine",
+    "iterations": [250, 100, 0],
+    "convergence_threshold": 1e-6,
+    "convergence_window": 10,
+    "shrink_factors": [4, 2, 1],
+    "smoothing_sigmas": [2, 1, 1],
+    "sigma_units": "vox",
+}
+FINE_AFFINE_RECIPE = {
+    "initial": "com",
+    "stages": [
+        {"transform": "rigid", "fixed_mask": False},
+        {"transform": "affine", "fixed_mask": False},
+        FINE_AFFINE,
+    ],
+    "histogram_matching": True,
+}
+
+
+def test_the_fine_affine_schedule_of_the_recipes_guide_is_accepted(tmp_path, monkeypatch):
+    monkeypatch.setenv("FASTWARP_GPU_ADAPTER", "no such adapter")
+    with pytest.raises(g.GpuUnavailableError):
+        g.register_syn(
+            phantom(), phantom(), tmp_path / "x_", iso_mm=SPACING, recipe=FINE_AFFINE_RECIPE
+        )
+    assert not list(tmp_path.iterdir())
+
+
+@needs_gpu
+def test_the_fine_affine_schedule_is_reported_as_written(tmp_path):
+    fixed = phantom()
+    info = g.register_syn(
+        fixed,
+        phantom(SHIFT_MM),
+        tmp_path / "x_",
+        iso_mm=SPACING,
+        recipe=FINE_AFFINE_RECIPE,
+        fixed_mask=mask_of(fixed, 3.0),
+    )
+    stage = info["recipe"]["stages"][-1]
+    assert stage["iterations"] == [250, 100, 0]
+    assert stage["shrink_factors"] == [4, 2, 1]
+    assert stage["smoothing_sigmas"] == [2, 1, 1]
+    assert info["recipe"]["histogram_matching"] is True
+    assert not info["deformable"]
+    last = info["linear_stages"][-1]
+    assert last["iterations"][-1] == 0
+    assert last["metric"] is None
+    np.testing.assert_allclose(info["affine_parameters"][9:], SHIFT_MM, atol=0.5)
 
 
 def test_none_keeps_the_default_start_and_stages(tmp_path, monkeypatch):
