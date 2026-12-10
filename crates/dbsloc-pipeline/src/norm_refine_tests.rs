@@ -2041,6 +2041,38 @@ fn a_failed_copy_commit_leaves_the_earlier_export_in_place() {
 }
 
 #[test]
+fn a_failed_warp_commit_after_the_copies_recovers_on_the_next_export() {
+    let c = anat_export_case("export_anat_warp_fail");
+    crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    let export_log = derivatives::norm_leaddbs_export_log(&c.sub);
+    let log_before = std::fs::read(&export_log).unwrap();
+    let fwd = derivatives::norm_forward_leaddbs(&c.sub, SPACE);
+    std::fs::remove_file(&fwd).unwrap();
+    std::fs::create_dir_all(fwd.join("held")).unwrap();
+    ramp_scaled(&anchor_grid(), &derivatives::coreg_t2_image(&c.sub), 9.0);
+    let err = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("cannot replace"), "{err}");
+    let t2 = c
+        .sub
+        .coreg_dir
+        .join("sub-1_ses-preop_space-anchorNative_desc-preproc_acq-ax_T2w.nii");
+    assert_eq!(
+        std::fs::read(&t2).unwrap(),
+        gunzip(&derivatives::coreg_t2_image(&c.sub))
+    );
+    assert_eq!(std::fs::read(&export_log).unwrap(), log_before);
+    std::fs::remove_dir_all(&fwd).unwrap();
+    let report = crate::norm_export::export_leaddbs(&c.sub, &c.opts, &mut |_| {}).unwrap();
+    assert!(report.leaddbs_images.contains(&t2));
+    assert!(fwd.is_file());
+    let log: Value = serde_json::from_slice(&std::fs::read(&export_log).unwrap()).unwrap();
+    assert_eq!(
+        log["anat_sha256"][t2.file_name().unwrap().to_string_lossy().as_ref()],
+        json!(crate::norm_refine::file_sha(&t2).unwrap())
+    );
+}
+
+#[test]
 fn a_copy_equal_to_what_the_export_writes_is_not_foreign() {
     let c = anat_export_case("export_anat_same");
     let t1 = c
