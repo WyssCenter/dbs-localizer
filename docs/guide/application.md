@@ -31,6 +31,10 @@ layout* restores the original arrangement.
 *3D Viewer* when you need them and can be closed (the ✖ on the tab) while they hold nothing;
 nothing of them is restored at the next start.
 
+Every tab that can leave the main window has the same button, *Open in separate window* (a square
+with an arrow), with a hover text that names what opens. The new window opens on the same screen as
+the main window; *Dock to main window* brings the tab back.
+
 ## Input and output directories
 
 Above the tabs, two rows of the same shape pick the *Input directory* (the BIDS dataset, with
@@ -42,7 +46,7 @@ dataset read-only, and clear the field or choose *Default* in *Recent* to go bac
 ## Header
 
 The header has *Home* (`Ctrl+H`, back to the start screen), *Import…*, *Connectomes…* and *Group
-analysis* (`Ctrl+7`) on the left, and *Settings* (colour theme, *Reset panel layout*) and *Help*
+analysis* (`Ctrl+7`) on the left (with *Back to guided run* next to *Home* when the full view is showing), and *Settings* (colour theme, *Reset panel layout*) and *Help*
 (`F1`, shortcuts and system information) on the right. The subject list and the step outputs are
 scanned again whenever the window regains focus, and on `F5`.
 
@@ -53,6 +57,14 @@ The guide walks through *Subject*, *Preprocess*, *Coregister*, *Normalize*, *Rec
 it, or go *Back*. *Stimulation* is optional: with a saved stimulation it offers *Compute VTA* for
 the one you choose (shown in the 3D viewer from *Review*), otherwise it reads *Skip*. *Switch to
 full view* leaves the guide at any time.
+
+Tools that need the whole window (*Refine normalization*, *Refine localization*, *Stimulation* and
+the *Registration review* opened with *Review now*) open in the full view. When you close the tab of
+the tool, the guide comes back at the step you left; a tab shown in a separate window counts as
+still open. *Back to guided run* in the header, shown whenever a subject is open and the guide is
+not, returns to that step (or to the first step without a result) at any time; it is unavailable
+while a question is waiting for your answer. *Switch to full view* or opening another subject
+forgets the step.
 
 ## Keyboard shortcuts
 

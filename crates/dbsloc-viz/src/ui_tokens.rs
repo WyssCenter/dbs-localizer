@@ -197,6 +197,70 @@ pub fn apply(style: &mut egui::Style, dark: bool) {
     style.visuals = v;
 }
 
+pub const POPOUT_LABEL: &str = "Open in separate window";
+
+pub fn popout_button(ui: &mut egui::Ui, primary: bool) -> egui::Response {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let side = font.size;
+    let pad = ui.spacing().button_padding;
+    let gap = pad.x * 0.6;
+    let galley =
+        ui.painter()
+            .layout_no_wrap(POPOUT_LABEL.to_owned(), font, egui::Color32::PLACEHOLDER);
+    let size = egui::vec2(
+        pad.x * 2.0 + galley.size().x + gap + side,
+        (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), POPOUT_LABEL)
+    });
+    if ui.is_rect_visible(rect) {
+        let visuals = *ui.style().interact(&response);
+        let (fill, ink) = if primary {
+            (palette_for(ui).accent_fill, egui::Color32::WHITE)
+        } else {
+            (visuals.weak_bg_fill, visuals.fg_stroke.color)
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect.expand(visuals.expansion),
+            visuals.corner_radius,
+            fill,
+            if primary {
+                egui::Stroke::NONE
+            } else {
+                visuals.bg_stroke
+            },
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(rect.left() + pad.x, rect.center().y - galley.size().y * 0.5);
+        painter.galley(text_pos, galley, ink);
+        let origin = egui::pos2(rect.right() - pad.x - side, rect.center().y - side * 0.5);
+        paint_popout_icon(painter, origin, side, egui::Stroke::new(1.4, ink));
+    }
+    response
+}
+
+fn paint_popout_icon(painter: &egui::Painter, origin: egui::Pos2, side: f32, stroke: egui::Stroke) {
+    let p = |x: f32, y: f32| egui::pos2(origin.x + x * side, origin.y + y * side);
+    painter.add(egui::Shape::line(
+        vec![
+            p(0.45, 0.2),
+            p(0.0, 0.2),
+            p(0.0, 1.0),
+            p(0.8, 1.0),
+            p(0.8, 0.55),
+        ],
+        stroke,
+    ));
+    painter.line_segment([p(0.4, 0.6), p(1.0, 0.0)], stroke);
+    painter.add(egui::Shape::line(
+        vec![p(0.62, 0.0), p(1.0, 0.0), p(1.0, 0.38)],
+        stroke,
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

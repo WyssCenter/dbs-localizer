@@ -647,8 +647,7 @@ impl NormRefineTab {
                 bar.show(ui);
             }
             if bar.is_none()
-                && ui
-                    .button("Open Refine normalization in separate window")
+                && dbsloc_viz::ui_tokens::popout_button(ui, false)
                     .on_hover_text(
                         "Show Refine normalization in a separate window that can be maximised or set to full screen (F11)",
                     )

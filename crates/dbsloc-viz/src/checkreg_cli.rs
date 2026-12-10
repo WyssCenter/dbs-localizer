@@ -46,7 +46,7 @@ impl CheckregShell {
             .slides
             .get(self.panel.active_slide())
             .map(|s| registration_qc_kind_label(&s.branch))
-            .unwrap_or("Registration QC");
+            .unwrap_or("Registration review");
         format!("{kind} — {}", man.subj_id)
     }
 
@@ -273,7 +273,7 @@ fn run(args: Args) -> eframe::Result<()> {
         .slides
         .first()
         .map(|s| registration_qc_kind_label(&s.branch))
-        .unwrap_or("Registration QC");
+        .unwrap_or("Registration review");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("{boot_kind} — {man_title}"))

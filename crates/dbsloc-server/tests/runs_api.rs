@@ -249,7 +249,7 @@ async fn a_rejected_slide_ends_the_run_and_frees_the_subject() {
 
     let st = value(&call(&app, get("/api/v1/runs/a")).await.1);
     assert_eq!(st["phase"], "rejected");
-    assert_eq!(st["message"], "qc rejected: coregister");
+    assert_eq!(st["message"], "review rejected: coregister");
     let written: Value = serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
     assert_eq!(written["approval"], json!({"CT": 0}));
 
@@ -592,7 +592,10 @@ async fn a_qc_gated_run_waits_for_approval_and_resumes_after_it() {
         st["stages_failed"], 0,
         "a QC-pending stage is not a failure"
     );
-    assert!(st["message"].as_str().unwrap().contains("qc not approved"));
+    assert!(st["message"]
+        .as_str()
+        .unwrap()
+        .contains("review not approved"));
 
     let sse = sse_text(&app, &format!("{uri}/events"), None).await;
     assert!(sse.contains("stage_awaiting_qc"), "{sse}");

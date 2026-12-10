@@ -56,7 +56,7 @@ impl Screen {
             Screen::Upload => "Upload",
             Screen::Guided => "Guided run",
             Screen::Progress => "Progress",
-            Screen::Qc => "Quality control",
+            Screen::Qc => "Registration review",
             Screen::Review => "Review",
         }
     }
@@ -496,7 +496,7 @@ impl WebApp {
                 self.tracker.poll_soon();
             }
             RunEvent::StageAwaitingQc { stage } => {
-                self.log.push(format!("awaiting QC: {stage}"));
+                self.log.push(format!("awaiting review: {stage}"));
                 self.tracker.poll_soon();
             }
             RunEvent::PipelineCompleted { .. } => {

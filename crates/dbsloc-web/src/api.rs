@@ -232,7 +232,7 @@ impl ApiClient {
     }
 
     /// `GET /api/v1/datasets/{ds}/subjects/{sid}/runs/active` — the queued, running or
-    /// awaiting-QC run of the subject, or `null`.
+    /// run awaiting review of the subject, or `null`.
     pub fn get_active_run(&self, ds: &str, sid: &str) {
         let path = format!("/api/v1/datasets/{ds}/subjects/{sid}/runs/active");
         let (ds, sid) = (ds.to_owned(), sid.to_owned());

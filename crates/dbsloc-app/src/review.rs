@@ -87,7 +87,7 @@ pub fn defer_setup() -> dbsloc_pipeline::ReviewSetup {
 
 pub const REVIEW_REFINE_LABEL: &str = "Refine…";
 pub const REVIEW_REFINE_HOVER: &str = "Open Refine normalization for this subject to correct the normalization by hand. The review stays open; after a save, review the normalization again";
-pub const REVIEW_REFINE_DURING_RUN: &str = "Available when the run has finished. Tick Refine by hand after Normalize to correct the normalization during a run";
+pub const REVIEW_REFINE_DURING_RUN: &str = "Available when the run has finished. Tick Refine by hand after normalization to correct the normalization during a run";
 
 pub const BRAINSHIFT_REJECT_TEXT: &str =
     "The correction is not applied. Approve a recomputed result, or run without the brain-shift step.";
@@ -729,8 +729,7 @@ impl ReviewPanel {
                 bar.show(ui);
             }
             if bar.is_none()
-                && ui
-                    .button("Open review in separate window")
+                && dbsloc_viz::ui_tokens::popout_button(ui, false)
                     .on_hover_text(
                         "Show the registration review in a separate window that can be maximised or set to full screen (F11)",
                     )

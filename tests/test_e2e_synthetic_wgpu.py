@@ -195,7 +195,9 @@ def test_synthetic_head_end_to_end_on_the_gpu(tmp_path: Path, record_metric) -> 
     if checkreg:
         again = _run(tmp_path, tpl, "normalize", "wgpu", grid="1.0", checkreg=True)
         verdict = {r["stage"]: r["result"] for r in again["results"]}
-        assert verdict["normalize"].startswith("error: norm: qc not approved"), verdict
+        assert verdict["normalize"].startswith("error: norm: review not approved"), (
+            verdict
+        )
         pngs = {p.name for p in (norm_root / "checkreg").glob("*.png")}
         assert any(n.endswith("_desc-preproc_T1w.png") for n in pngs), pngs
         assert any(n.endswith("_desc-preproc_CT.png") for n in pngs), pngs

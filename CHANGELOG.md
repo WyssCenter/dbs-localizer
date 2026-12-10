@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Every pop-out button now reads *Open in separate window* with a small square-and-arrow icon (it was *Open Viewer in separate window*, *Open Refine normalization in separate window*, *Separate window* and so on), and the separate window opens centred on the main window, on the same screen where the system allows it (Wayland ignores window positions, and a minimised main window leaves the position to the system), instead of wherever the system puts it. The browser client's review screen is headed *Registration review*.
+- In the guided run, opening *Refine normalization*, *Refine localization*, *Stimulation* or *Review now* no longer ends the guide for good: when you close the tool, the guide comes back at the step you left, and *Back to guided run* in the header returns to it at any time.
+- The option *Refine by hand after Normalize* is now called *Refine by hand after normalization* (its hover text and the hint in the registration review read the same way).
+- The registration review says what it shows: a line under the heading explains that the grey image is the one that was moved and that the red lines are the outlines of the reference image drawn on top, and that in a good registration the red lines follow the edges in the grey image. The browser client shows the same line.
+- The abbreviation "QC" is no longer used in text you read: window titles are now *Coregistration review*, *Normalization review*, *Brain shift review* and *Registration review*, the browser client says *Open registration review* and *awaiting review*, and the messages read "review not approved", "review rejected" and "awaiting review".
+
 ## [0.3.0] - 2026-12-10
 
 ### Added

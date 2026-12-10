@@ -3265,8 +3265,8 @@ pub(crate) fn card_norm_refine(
     }
 }
 
-pub(crate) const REFINE_AFTER_NORMALIZE_LABEL: &str = "Refine by hand after Normalize";
-pub(crate) const REFINE_AFTER_NORMALIZE_HOVER: &str = "Pause the run after Normalize and open Refine normalization for the subject, so that the normalization can be corrected by hand before the later steps run";
+pub(crate) const REFINE_AFTER_NORMALIZE_LABEL: &str = "Refine by hand after normalization";
+pub(crate) const REFINE_AFTER_NORMALIZE_HOVER: &str = "Pause the run after normalization and open Refine normalization for the subject, so that the normalization can be corrected by hand before the later steps run";
 pub(crate) const NORM_REFINE_BUTTON_LABEL: &str = "Refine normalization";
 pub(crate) const NORM_REFINE_BUTTON_HOVER: &str = "Correct the normalization to the template by hand with landmark tools (smudge, draw, point, shrink and expand); the automatic normalization is kept and can be restored";
 pub(crate) const NORM_REFINE_PREPARING_TEXT: &str = "Opening the normalization…";
@@ -3793,6 +3793,120 @@ impl PopoutBar {
     }
 }
 
+const POPOUT_MARGIN: f32 = 40.0;
+const POPOUT_SIZE: egui::Vec2 = egui::vec2(1280.0, 860.0);
+const POPOUT_MIN_SIZE: egui::Vec2 = egui::vec2(720.0, 520.0);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PopoutPlace {
+    pub position: Option<egui::Pos2>,
+    pub physical: Option<egui::Pos2>,
+    pub size: egui::Vec2,
+    pub main_native_ppp: f32,
+}
+
+fn popout_axis(main_min: f32, main_max: f32, size: f32, monitor: Option<f32>) -> f32 {
+    let centred = (main_min + main_max) * 0.5 - size * 0.5;
+    let (lo, hi) = if size <= main_max - main_min {
+        (main_min, main_max - size)
+    } else if let Some(m) = monitor {
+        (main_max - m, main_min + m - size)
+    } else {
+        return centred;
+    };
+    if lo <= hi {
+        centred.clamp(lo, hi)
+    } else {
+        centred
+    }
+}
+
+pub(crate) fn popout_geometry(
+    main_outer: Option<egui::Rect>,
+    monitor: Option<egui::Vec2>,
+    pixels_per_point: f32,
+    main_native_ppp: f32,
+) -> PopoutPlace {
+    let monitor = monitor.filter(|m| m.x > 0.0 && m.y > 0.0);
+    let size = match monitor {
+        Some(m) => egui::vec2(
+            POPOUT_SIZE
+                .x
+                .min((m.x - 2.0 * POPOUT_MARGIN).max(POPOUT_MIN_SIZE.x)),
+            POPOUT_SIZE
+                .y
+                .min((m.y - 2.0 * POPOUT_MARGIN).max(POPOUT_MIN_SIZE.y)),
+        ),
+        None => POPOUT_SIZE,
+    };
+    let position = main_outer.map(|r| {
+        egui::pos2(
+            popout_axis(r.min.x, r.max.x, size.x, monitor.map(|m| m.x)),
+            popout_axis(r.min.y, r.max.y, size.y, monitor.map(|m| m.y)),
+        )
+    });
+    PopoutPlace {
+        position,
+        physical: position.map(|p| p * pixels_per_point),
+        size,
+        main_native_ppp,
+    }
+}
+
+pub(crate) fn popout_needs_reposition(main_native_ppp: f32, own_native_ppp: Option<f32>) -> bool {
+    own_native_ppp.is_some_and(|own| (own - main_native_ppp).abs() > 0.01)
+}
+
+const POPOUT_REPOSITION_FRAMES: u8 = 5;
+
+pub(crate) fn popout_reposition_step(
+    main_native_ppp: f32,
+    own_native_ppp: Option<f32>,
+    frames_left: u8,
+) -> (bool, bool) {
+    match own_native_ppp {
+        None => (false, frames_left > 1),
+        Some(_) => (
+            popout_needs_reposition(main_native_ppp, own_native_ppp),
+            false,
+        ),
+    }
+}
+
+pub(crate) fn popout_command_position(
+    physical: egui::Pos2,
+    own_pixels_per_point: f32,
+) -> egui::Pos2 {
+    physical / own_pixels_per_point.max(0.01)
+}
+
+fn popout_placement(ctx: &egui::Context, viewport_id: egui::ViewportId) -> (PopoutPlace, bool) {
+    let key = egui::Id::new(("popout_placement", viewport_id));
+    let now = ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT);
+    let stored = ctx
+        .data(|d| d.get_temp::<(u64, PopoutPlace)>(key))
+        .filter(|(frame, _)| now.saturating_sub(*frame) <= 2);
+    let (place, fresh) = match stored {
+        Some((_, place)) => (place, false),
+        None => {
+            let (outer, monitor, ppp, native) = ctx.input_for(egui::ViewportId::ROOT, |i| {
+                (
+                    i.viewport().outer_rect,
+                    i.viewport().monitor_size,
+                    i.pixels_per_point,
+                    i.viewport().native_pixels_per_point,
+                )
+            });
+            (
+                popout_geometry(outer, monitor, ppp, native.unwrap_or(ppp)),
+                true,
+            )
+        }
+    };
+    ctx.data_mut(|d| d.insert_temp(key, (now, place)));
+    (place, fresh)
+}
+
 pub(crate) fn popout_window(
     ctx: &egui::Context,
     viewport_salt: &str,
@@ -3804,73 +3918,100 @@ pub(crate) fn popout_window(
     let builder = egui::ViewportBuilder::default()
         .with_title(window_title)
         .with_icon(dbsloc_viz::brand::window_icon())
-        .with_inner_size([1280.0, 860.0])
         .with_min_inner_size([720.0, 520.0]);
+    let viewport_id = egui::ViewportId::from_hash_of(viewport_salt);
+    let pending_key = egui::Id::new(("popout_reposition", viewport_id));
     let builder = if crate::app::screenshot_mode() {
         builder
             .with_inner_size([1100.0, 700.0])
             .with_position([10.0, 10.0])
     } else {
-        builder
+        let (place, fresh) = popout_placement(ctx, viewport_id);
+        if fresh {
+            ctx.data_mut(|d| d.insert_temp(pending_key, (place, POPOUT_REPOSITION_FRAMES)));
+        }
+        let builder = builder.with_inner_size(place.size);
+        match place.position {
+            Some(position) => builder.with_position(position),
+            None => builder,
+        }
     };
     let mut bring_back = false;
-    ctx.show_viewport_immediate(
-        egui::ViewportId::from_hash_of(viewport_salt),
-        builder,
-        |ui, class| {
-            let ctx = ui.ctx().clone();
-            if ctx.input(|i| i.viewport().close_requested()) {
-                bring_back = true;
-                return;
+    ctx.show_viewport_immediate(viewport_id, builder, |ui, class| {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            bring_back = true;
+            return;
+        }
+        let own_window = class == egui::ViewportClass::Immediate;
+        if let Some((place, frames_left)) = ctx
+            .data(|d| d.get_temp::<(PopoutPlace, u8)>(pending_key))
+            .filter(|(_, left)| *left > 0)
+        {
+            let own_native = ctx.input(|i| i.viewport().native_pixels_per_point);
+            let (send, keep) =
+                popout_reposition_step(place.main_native_ppp, own_native, frames_left);
+            if own_window && send {
+                if let Some(physical) = place.physical {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                        popout_command_position(physical, ctx.pixels_per_point()),
+                    ));
+                }
             }
-            let own_window = class == egui::ViewportClass::Immediate;
-            let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            let mut bar = PopoutBar {
-                what: what.to_owned(),
-                own_window,
-                fullscreen,
-                toggle_fullscreen: own_window
-                    && ctx.input_mut(|i| {
-                        i.consume_shortcut(&egui::KeyboardShortcut::new(
-                            egui::Modifiers::NONE,
-                            egui::Key::F11,
-                        ))
-                    }),
-                bring_back: false,
-            };
-            if own_window
-                && fullscreen
+            ctx.data_mut(|d| {
+                if keep && own_window {
+                    d.insert_temp(pending_key, (place, frames_left - 1));
+                } else {
+                    d.insert_temp(pending_key, (place, 0u8));
+                }
+            });
+        }
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let mut bar = PopoutBar {
+            what: what.to_owned(),
+            own_window,
+            fullscreen,
+            toggle_fullscreen: own_window
                 && ctx.input_mut(|i| {
                     i.consume_shortcut(&egui::KeyboardShortcut::new(
                         egui::Modifiers::NONE,
-                        egui::Key::Escape,
+                        egui::Key::F11,
                     ))
-                })
-            {
-                bar.toggle_fullscreen = true;
-            }
-            let margin = if inset {
-                egui::Margin::same((em(ui) * 0.5).round() as i8)
-            } else {
-                egui::Margin::ZERO
-            };
-            egui::CentralPanel::default()
-                .frame(
-                    egui::Frame::new()
-                        .fill(ui.visuals().panel_fill)
-                        .inner_margin(margin),
-                )
-                .show(ui, |ui| body(ui, &mut bar));
-            let frame_nr = ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT);
-            ctx.data_mut(|d| d.insert_temp(popout_title_id(), (frame_nr, window_title.to_owned())));
-            if bar.bring_back {
-                bring_back = true;
-            }
-            if bar.toggle_fullscreen {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
-            }
-        },
-    );
+                }),
+            bring_back: false,
+        };
+        if own_window
+            && fullscreen
+            && ctx.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::NONE,
+                    egui::Key::Escape,
+                ))
+            })
+        {
+            bar.toggle_fullscreen = true;
+        }
+        let margin = if inset {
+            egui::Margin::same((em(ui) * 0.5).round() as i8)
+        } else {
+            egui::Margin::ZERO
+        };
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(margin),
+            )
+            .show(ui, |ui| body(ui, &mut bar));
+        let frame_nr = ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT);
+        ctx.data_mut(|d| d.insert_temp(popout_title_id(), (frame_nr, window_title.to_owned())));
+        if bar.bring_back {
+            bring_back = true;
+        }
+        if bar.toggle_fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+        }
+    });
     bring_back
 }
 
@@ -5305,7 +5446,7 @@ impl ScenePanel {
             ui.set_min_height(h);
             let host = vec![dbsloc_viz::HostButton {
                 id: "open_viewer_popout",
-                label: "Open Viewer in separate window".to_owned(),
+                label: dbsloc_viz::ui_tokens::POPOUT_LABEL.to_owned(),
                 hover: "Show the 3D Viewer in a separate window that can be maximised or set to full screen (F11)"
                     .to_owned(),
                 primary: true,
@@ -5349,6 +5490,45 @@ impl ScenePanel {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_separate_window_is_centred_on_the_main_window_and_kept_on_its_screen() {
+        let main = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1500.0, 900.0));
+        let monitor = egui::vec2(1920.0, 1080.0);
+        let place = popout_geometry(Some(main), Some(monitor), 1.5, 1.5);
+        assert_eq!(place.size, egui::vec2(1280.0, 860.0));
+        assert_eq!(place.position, Some(egui::pos2(210.0, 70.0)));
+        assert_eq!(place.physical, Some(egui::pos2(315.0, 105.0)));
+        let small = egui::Rect::from_min_size(egui::pos2(1000.0, 300.0), egui::vec2(900.0, 700.0));
+        let place = popout_geometry(Some(small), Some(monitor), 1.0, 1.0);
+        let pos = place.position.expect("position");
+        assert!(
+            pos.x >= small.max.x - monitor.x && pos.x + place.size.x <= small.min.x + monitor.x
+        );
+        assert!(
+            pos.y >= small.max.y - monitor.y && pos.y + place.size.y <= small.min.y + monitor.y
+        );
+        let tiny = popout_geometry(Some(main), Some(egui::vec2(1366.0, 768.0)), 1.0, 1.0);
+        assert_eq!(tiny.size, egui::vec2(1280.0, 688.0));
+        let unknown = popout_geometry(None, None, 1.0, 1.0);
+        assert_eq!(unknown.position, None);
+        assert_eq!(unknown.size, egui::vec2(1280.0, 860.0));
+    }
+
+    #[test]
+    fn a_window_on_another_scale_is_moved_once_to_the_right_physical_position() {
+        assert!(!popout_needs_reposition(1.0, Some(1.0)));
+        assert!(!popout_needs_reposition(1.0, None));
+        assert_eq!(popout_reposition_step(1.0, None, 5), (false, true));
+        assert_eq!(popout_reposition_step(1.0, None, 1), (false, false));
+        assert_eq!(popout_reposition_step(1.0, Some(1.5), 3), (true, false));
+        assert_eq!(popout_reposition_step(1.5, Some(1.5), 3), (false, false));
+        assert!(popout_needs_reposition(1.0, Some(1.5)));
+        assert_eq!(
+            popout_command_position(egui::pos2(300.0, 150.0), 1.5),
+            egui::pos2(200.0, 100.0)
+        );
+    }
+
     #[test]
     fn subject_ids_match_with_or_without_the_prefix() {
         assert!(same_subject("sub-001", "001"));
@@ -5888,7 +6068,7 @@ mod tests {
             },
             RunEvent::StageFailed {
                 stage: "coregister".to_owned(),
-                message: "coreg: qc not approved".to_owned(),
+                message: "coreg: review not approved".to_owned(),
             },
             RunEvent::PipelineCompleted {
                 stages_ok: 1,

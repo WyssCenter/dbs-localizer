@@ -11,7 +11,7 @@
 use dbsloc_pipeline::stages::Stage;
 use eframe::egui;
 
-use crate::app::{DbslocAppState, RunProgress, StageRunStatus};
+use crate::app::{DbslocAppState, RunProgress, StageRunStatus, TabKind};
 use crate::panels::{
     card_review, card_to_panel_action, em, palette, progress_bar, registration_shared_options,
     stage_card, stage_options, status_chip, CardAction, CardMode, CardReview, NormalizeBrowse,
@@ -56,6 +56,72 @@ pub fn summary_label(title: &str, review: Option<RegistrationReview>) -> String 
         Some(state) => format!("{title} · {}", state.chip_text()),
         None => title.to_owned(),
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct GuidedReturn {
+    pub step: GuidedStep,
+    pub tab: TabKind,
+    pub bids_dir: String,
+    pub subject: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ToolBusy {
+    pub modal_question: bool,
+    pub norm_gate: bool,
+    pub norm_dirty: bool,
+    pub norm_busy: bool,
+    pub refine_dirty: bool,
+    pub refine_busy: bool,
+    pub stimulation_dirty: bool,
+    pub stimulation_busy: bool,
+}
+
+pub fn guided_back_block(busy: &ToolBusy) -> Option<&'static str> {
+    if busy.modal_question {
+        Some("Answer the open question first")
+    } else if busy.norm_gate {
+        Some("Finish or close Refine normalization first: the run waits for it")
+    } else if busy.norm_dirty || busy.norm_busy {
+        Some("Save or discard the corrections in Refine normalization first")
+    } else if busy.refine_dirty || busy.refine_busy {
+        Some("Save or discard the corrections in Refine localization first")
+    } else if busy.stimulation_dirty || busy.stimulation_busy {
+        Some("Save or discard the settings in the stimulation editor first")
+    } else {
+        None
+    }
+}
+
+pub const BACK_TO_GUIDED_LABEL: &str = "Back to guided run";
+pub const BACK_TO_GUIDED_HOVER: &str = "Show the steps one at a time again";
+
+pub fn guided_return_step(
+    pending: Option<GuidedStep>,
+    tool_open: bool,
+    guided_showing: bool,
+) -> Option<GuidedStep> {
+    if guided_showing || tool_open {
+        None
+    } else {
+        pending
+    }
+}
+
+pub fn back_to_guided_step(
+    remembered: Option<GuidedStep>,
+    readiness: &PipelineReadiness,
+    progress: &RunProgress,
+) -> GuidedStep {
+    remembered
+        .or_else(|| {
+            GuidedStep::ALL.into_iter().find(|s| {
+                s.stage()
+                    .is_some_and(|st| !guided_step_done(readiness, progress, st))
+            })
+        })
+        .unwrap_or(GuidedStep::FIRST_WORK)
 }
 
 /// Whether the step already has a result, on disk or from a run just finished.
@@ -1108,6 +1174,76 @@ mod tests {
             guided_step_action(&panel, &state, &none, GuidedStep::Stimulation, false),
             StagePanelAction::None
         ));
+    }
+
+    #[test]
+    fn the_guide_comes_back_only_when_the_tool_is_closed_and_the_guide_is_not_showing() {
+        let step = Some(GuidedStep::Normalize);
+        assert_eq!(guided_return_step(step, false, false), step);
+        assert_eq!(guided_return_step(step, true, false), None);
+        assert_eq!(guided_return_step(step, false, true), None);
+        assert_eq!(guided_return_step(None, false, false), None);
+    }
+
+    #[test]
+    fn the_way_back_to_the_guide_is_blocked_by_a_pause_unsaved_work_or_a_question() {
+        assert_eq!(guided_back_block(&ToolBusy::default()), None);
+        let blocked = |busy: ToolBusy| guided_back_block(&busy).is_some();
+        assert!(blocked(ToolBusy {
+            modal_question: true,
+            ..Default::default()
+        }));
+        assert!(guided_back_block(&ToolBusy {
+            norm_gate: true,
+            ..Default::default()
+        })
+        .is_some_and(|t| t.contains("the run waits for it")));
+        assert!(blocked(ToolBusy {
+            norm_dirty: true,
+            ..Default::default()
+        }));
+        assert!(blocked(ToolBusy {
+            norm_busy: true,
+            ..Default::default()
+        }));
+        assert!(blocked(ToolBusy {
+            refine_dirty: true,
+            ..Default::default()
+        }));
+        assert!(blocked(ToolBusy {
+            refine_busy: true,
+            ..Default::default()
+        }));
+        assert!(blocked(ToolBusy {
+            stimulation_dirty: true,
+            ..Default::default()
+        }));
+        assert!(blocked(ToolBusy {
+            stimulation_busy: true,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn back_to_the_guide_uses_the_remembered_step_else_the_first_unfinished_one() {
+        let progress = RunProgress::default();
+        let readiness = ready();
+        assert_eq!(
+            back_to_guided_step(Some(GuidedStep::Reconstruct), &readiness, &progress),
+            GuidedStep::Reconstruct
+        );
+        assert_eq!(
+            back_to_guided_step(None, &readiness, &progress),
+            GuidedStep::Preprocess
+        );
+        let with_output = PipelineReadiness {
+            has_preprocess_nifti: true,
+            ..ready()
+        };
+        assert_eq!(
+            back_to_guided_step(None, &with_output, &progress),
+            GuidedStep::Coregister
+        );
     }
 
     #[test]

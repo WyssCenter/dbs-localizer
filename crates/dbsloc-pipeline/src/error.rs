@@ -23,7 +23,7 @@ pub enum PipelineError {
     /// Distinct from a plain failure so a server can resume after the approval and so the driver
     /// can emit [`crate::protocol::RunEvent::StageAwaitingQc`]. The Display text is the exact
     /// string the gate produced before this variant existed (`checkreg.rs`).
-    #[error("{stage}: qc not approved — {manifest}")]
+    #[error("{stage}: review not approved — {manifest}")]
     QcPending { stage: String, manifest: String },
     #[error("lock error: {0}")]
     Lock(String),

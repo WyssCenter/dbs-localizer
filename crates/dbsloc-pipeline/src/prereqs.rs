@@ -141,7 +141,7 @@ pub fn prereq_error_with(
             let r = sub.reconstruction_json();
             (!r.is_file()).then(|| {
                 format!(
-                    "visualize: missing {} (run reconstruct first; contact QC needs reco v2 JSON)",
+                    "visualize: missing {} (run reconstruct first; contact review needs reco v2 JSON)",
                     r.file_name().unwrap_or_default().to_string_lossy()
                 )
             })

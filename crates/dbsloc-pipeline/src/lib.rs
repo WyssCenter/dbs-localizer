@@ -2938,7 +2938,7 @@ mod driver_tests {
         assert!(matches!(
             &events[1],
             RunEvent::StageFailed { stage, message }
-                if stage == "normalize" && message == "normalize: qc not approved — m"
+                if stage == "normalize" && message == "normalize: review not approved — m"
         ));
     }
 }

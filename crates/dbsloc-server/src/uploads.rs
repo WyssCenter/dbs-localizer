@@ -840,7 +840,7 @@ fn commit_blocking(
         return Err(ServerErr::conflict(
             E_RUN_ACTIVE,
             format!(
-                "sub-{subject} has a queued, running or awaiting-QC run; wait for it to finish"
+                "sub-{subject} has a queued, running or run awaiting review; wait for it to finish"
             ),
         ));
     }
