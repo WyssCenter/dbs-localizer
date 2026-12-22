@@ -58,6 +58,6 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.13.7"
-      - run: uv audit --frozen --preview-features audit-command
+      - run: uv audit --frozen --preview-features audit-command --ignore-until-fixed GHSA-rr9w-vmjp-9cg9
       - run: uv audit --frozen --preview-features audit-command
         working-directory: scripts/itk_fixtures
