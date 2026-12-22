@@ -1227,7 +1227,7 @@ pub fn check_compression_level(level: Option<u32>) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Writes the transforms as one displacement field on `grid` (`antsApplyTransforms --compose`);
+/// Writes the transforms as one displacement field on `grid` (`antsApplyTransforms -o [field.nii.gz,1]`);
 /// `invert` as in [`read_chain`].
 pub fn compose(
     transforms: &[PathBuf],

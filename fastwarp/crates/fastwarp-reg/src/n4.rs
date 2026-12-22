@@ -652,9 +652,28 @@ pub fn sharpen_lut(
     }
     let padded = padded_size(bins);
     let offset = (padded - bins) / 2;
+    let hist = parzen_histogram(values, bin_min, slope, bins);
+    Ok(sharpen_from_histogram(
+        &hist,
+        offset,
+        padded,
+        bins,
+        bin_min,
+        bin_max,
+        slope,
+        fwhm,
+        wiener_noise,
+    ))
+}
+
+/// The triangular Parzen histogram of `SharpenImage`. A value whose bin index rounds above the
+/// last bin counts fully in the last bin (ITK drops it).
+fn parzen_histogram(values: &[f64], bin_min: f64, slope: f64, bins: usize) -> Vec<f64> {
+    let top = (bins - 1) as f64;
     let mut hist = vec![0.0f64; bins];
     for v in values {
-        let cidx = (v - bin_min) / slope;
+        let raw = (v - bin_min) / slope;
+        let cidx = if raw > top { top } else { raw };
         let idxf = cidx.floor();
         let frac = cidx - idxf;
         let idx = idxf as isize;
@@ -667,17 +686,7 @@ pub fn sharpen_lut(
             hist[idx as usize + 1] += frac;
         }
     }
-    Ok(sharpen_from_histogram(
-        &hist,
-        offset,
-        padded,
-        bins,
-        bin_min,
-        bin_max,
-        slope,
-        fwhm,
-        wiener_noise,
-    ))
+    hist
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1115,6 +1124,18 @@ mod tests {
     fn histogram_range_follows_the_sequential_itk_rule() {
         assert_eq!(histogram_range(&[1.0, 5.0, 2.0, 0.0]), (0.0, 5.0));
         assert_eq!(histogram_range(&[0.0, 1.0, 2.0, 3.0]), (f64::MAX, 3.0));
+    }
+
+    #[test]
+    fn the_top_value_counts_in_the_last_bin_when_its_index_rounds_above_it() {
+        let values = [3.192_171_795_168_355_4e-2, -1.618_124_903_791_496_6];
+        let (bin_min, bin_max) = histogram_range(&values);
+        let slope = (bin_max - bin_min) / 199.0;
+        assert!((bin_max - bin_min) / slope > 199.0);
+        let hist = parzen_histogram(&values, bin_min, slope, 200);
+        assert_eq!(hist.iter().sum::<f64>(), 2.0);
+        assert_eq!(hist[0], 1.0);
+        assert_eq!(hist[199], 1.0);
     }
 
     #[test]

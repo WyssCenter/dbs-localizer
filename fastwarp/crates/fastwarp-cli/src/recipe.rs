@@ -530,10 +530,10 @@ pub fn initial_file(
             InitialSpec::File { path, invert },
         )),
         [TransformElem::DisplacementField(_)] => Err(format!(
-            "{what} holds a displacement field: FastWarp starts from one affine (.mat, .txt)"
+            "{what} holds a displacement field: FastWarp starts from one affine (.mat, .txt, or an .h5 holding one affine)"
         )),
         q => Err(format!(
-            "{what} holds {} transforms: FastWarp starts from one affine (.mat, .txt)",
+            "{what} holds {} transforms: FastWarp starts from one affine (.mat, .txt, or an .h5 holding one affine)",
             q.len()
         )),
     }

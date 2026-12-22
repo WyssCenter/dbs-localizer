@@ -45,6 +45,16 @@ def test_errors_report_the_public_module_and_pickle(name):
     assert type(copy) is error and copy.args == ("boom",)
 
 
+def test_the_ants_unsupported_argument_reports_its_module_and_pickles():
+    import fastwarp.ants as fa
+
+    error = fa.UnsupportedArgument
+    assert error.__module__ == "fastwarp.ants" and error.__qualname__ == "UnsupportedArgument"
+    assert issubclass(error, ValueError)
+    copy = pickle.loads(pickle.dumps(error("boom")))
+    assert type(copy) is error and copy.args == ("boom",)
+
+
 def test_extension_objects_report_an_importable_module():
     assert fastwarp.gpu_info.__module__ == "fastwarp"
     assert fastwarp.CancelToken.__module__ == "fastwarp"

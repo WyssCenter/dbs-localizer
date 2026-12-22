@@ -427,10 +427,10 @@ fn to_grid(g: &GridArgs) -> PyResult<Grid> {
 }
 
 /// Writes the transforms as one displacement field on `reference` (`antsApplyTransforms
-/// --compose`: `float32` vectors, intent `NIFTI_INTENT_VECTOR`, parallel gzip for `.nii.gz` at
-/// `compression_level`, 0 to 9). A reference point goes through `transforms[0]` first, as in
-/// `ants.apply_transforms(transformlist=transforms)`; `invert` (one flag per transform, ANTsPy's
-/// `whichtoinvert`) uses the inverse of a linear transform.
+/// -o [field.nii.gz,1]`: `float32` vectors, intent `NIFTI_INTENT_VECTOR`, parallel gzip for
+/// `.nii.gz` at `compression_level`, 0 to 9). A reference point goes through `transforms[0]`
+/// first, as in `ants.apply_transforms(transformlist=transforms)`; `invert` (one flag per
+/// transform, ANTsPy's `whichtoinvert`) uses the inverse of a linear transform.
 #[pyfunction]
 #[pyo3(signature = (transforms, reference, out_path, compression_level=None, invert=None))]
 fn compose_field(
@@ -489,10 +489,10 @@ fn apply_transforms<'py>(
     Ok(PyArray1::from_vec(py, out))
 }
 
-/// Linear fits of one image pair on the GPU or the CPU engine (one `Rigid` or `Affine` stage on Mattes MI with
-/// regular sampling per fit). The images are converted, winsorized (`(lower, upper)` quantiles,
-/// rescaled to [0, 1] as ANTs does) and uploaded once; smoothed copies are kept between fits, so
-/// a multi-start, or a rigid fit followed by an affine one, pays the preparation once.
+/// Linear fits of one image pair on the GPU or the CPU engine (one `Rigid` or `Affine` stage on
+/// Mattes MI with regular sampling per fit). The images are converted, winsorized (`(lower, upper)`
+/// quantiles, rescaled to [0, 1] as ANTs does) and uploaded once; smoothed copies are kept between
+/// fits, so a multi-start, or a rigid fit followed by an affine one, pays the preparation once.
 /// `fixed_mask`: its non-zero voxels are where the metric samples, in fits that ask for it (a fit
 /// can bring its own mask instead). Holds the GPU until `close()` (or the `with` block ends).
 /// `engine` as for `register_syn`.
@@ -564,8 +564,8 @@ impl LinearSession {
     /// metric samples only inside `mask` (an image on any grid; `None` = the session's
     /// `fixed_mask`). Writes `<out_prefix>0GenericAffine.mat` when given. Returns the collapsed
     /// affine (`parameters`, `center`), the final MI value (`metric`, lower is better; `None` when
-    /// the last level ran no iteration or the stage was dropped), the start, iterations per level and the time. The GIL is
-    /// released while it runs.
+    /// the last level ran no iteration or the stage was dropped), the start, iterations per level
+    /// and the time. The GIL is released while it runs.
     #[pyo3(signature = (
         stage=None, initial=None, use_mask=true, out_prefix=None, cancel=None,
         transform="rigid", mask=None

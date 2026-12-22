@@ -85,6 +85,20 @@ uv run --frozen --only-group docs sphinx-build -W --keep-going -b html docs docs
 Update the documentation in the same pull request when you change the Python API, an
 environment variable, the recipe, or an output file.
 
+### Benchmark results
+
+To publish the results of a machine, run the
+[benchmark](https://fastwarp.readthedocs.io/latest/benchmarks.html#running-it) from a release
+tag; `report` writes `<work>/results/cohort/results_rows.csv`. Then:
+
+1. Check that its header equals the first line of `docs/_static/benchmarks/results.csv`.
+2. Delete that machine's earlier rows from `docs/_static/benchmarks/results.csv`.
+3. Append the new rows with bash,
+   `tail -n +2 <work>/results/cohort/results_rows.csv >> docs/_static/benchmarks/results.csv`,
+   or Python; not with PowerShell 5.1, whose `>>` writes UTF-16.
+4. Check the CPU name: older records on Windows hold only a generic CPU identifier.
+5. Add the machine to the results and time-per-step tables of `docs/benchmarks.md`.
+
 ## Commits
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) with a lowercase imperative
@@ -97,9 +111,9 @@ subject, for example `fix: reject a mask with a different grid` or
 - New behaviour comes with tests. A bug fix comes with a regression test that fails without
   the fix.
 - Add an entry under `## Unreleased` in `CHANGELOG.md` for any change a user can see.
-- CI must pass: lint, the Rust tests and the Python tests (`ci.yml`), and the documentation
-  build (`docs.yml`) when the change touches the documentation. `full.yml` runs on non-draft
-  pull requests.
+- CI must pass: lint, the wasm32 build check, the Rust tests, the Python tests and the installer
+  scripts (`ci.yml`), and the documentation build (`docs.yml`) when the change touches the
+  documentation. `full.yml` runs on non-draft pull requests.
 - Every file keeps an SPDX header (`Apache-2.0`); data and binaries are covered by `REUSE.toml`.
 
 ## Code ported from ANTs or ITK

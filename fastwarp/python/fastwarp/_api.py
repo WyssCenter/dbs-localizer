@@ -205,15 +205,17 @@ def register_syn(
         the other; empty without SyN), the same tuples grouped by SyN stage (``syn_stages``: one
         list per SyN stage), the combined affine
         (``affine_parameters``, ``affine_center``), the start (``initial_parameters``,
-        ``initial_center``), one dict per linear stage (``linear_stages``), what the check of
+        ``initial_center``), one dict per linear stage (``linear_stages``: ``transform``,
+        ``iterations``, ``metric``, ``dropped``), what the check of
         ``linear_check_mask`` found (``linear_check``: ``distance_mm`` between the plain and the
         masked result, and ``used_mask``, whether the masked result was used; ``None`` without
         that mask), whether a SyN stage ran
         (``deformable``), the paths written (``files``), ``peak_gpu_bytes``,
         ``memory_budget_bytes`` (both ``None`` on the CPU engine), the full ``recipe`` that ran,
         and ``warnings``: one message per
-        linear level that was skipped because its samples left the metric undefined (each is
-        also emitted as a ``UserWarning``).
+        linear level that was skipped because its samples left the metric undefined, and one per
+        linear stage that was dropped because an evaluation of the metric had no usable sample
+        (each is also emitted as a ``UserWarning``).
 
     Raises
     ------
@@ -685,14 +687,14 @@ def _initial(initial: tuple[Any, Any] | None) -> tuple[tuple[float, ...], tuple[
 
 
 class LinearSession:
-    """Rigid and affine fits of one image pair on the GPU.
+    """Rigid and affine fits of one image pair on the chosen engine (the GPU by default).
 
     Made by :func:`linear_session`. The two images are prepared once (converted, and winsorized
     when ``winsorize`` is given), and their smoothed copies are kept between fits. Several fits of
     the same pair, such as a search from several starting positions or a rigid fit followed by an
     affine one, then pay for this preparation only once.
 
-    Use the session in a ``with`` block, or call :meth:`close`, to free the GPU and the images.
+    Use the session in a ``with`` block, or call :meth:`close`, to free the engine and the images.
     """
 
     def __init__(
@@ -779,9 +781,11 @@ class LinearSession:
             ``parameters`` and ``center`` (start and fit combined, what ``0GenericAffine.mat``
             holds), ``initial_parameters`` and ``initial_center``, ``metric`` (the final value
             of the negative mutual information, lower is better; ``None`` when the last level ran no
-            iteration), ``iterations`` per level, ``total_s``, ``transform``, ``stage`` (the full
-            schedule), ``adapter``, and ``warnings``: one message per level that was skipped because
-            its samples left the metric undefined (each is also emitted as a ``UserWarning``).
+            iteration or the stage was dropped), ``iterations`` per level, ``total_s``,
+            ``transform``, ``stage`` (the full schedule), ``adapter``, and ``warnings``: one
+            message per level that was skipped because its samples left the metric undefined, and
+            one when the stage was dropped because an evaluation of the metric had no usable
+            sample (each is also emitted as a ``UserWarning``).
 
         Raises
         ------
@@ -825,9 +829,9 @@ def linear_session(
     adapter: str | None = None,
     engine: str | None = None,
 ) -> LinearSession:
-    """Prepare an image pair for rigid and affine fits on the GPU.
+    """Prepare an image pair for rigid and affine fits on the chosen engine.
 
-    Opens the GPU and prepares the images now; each :meth:`LinearSession.register` call then runs
+    Opens the engine and prepares the images now; each :meth:`LinearSession.register` call then runs
     one fit. Unlike :func:`register_syn`, the session registers the images on their own grids,
     without resampling them, and changes their intensities only when ``winsorize`` is given.
 
@@ -1183,13 +1187,13 @@ def register_atlases(
     :func:`joint_label_fusion`.
 
     Each atlas is registered to ``target`` with :func:`register_syn` (the default recipe unless
-    ``recipe`` is given) on the GPU; its images are then resampled onto the target's grid with
-    linear interpolation and its label image with nearest neighbour, as :func:`apply_transforms`
-    does. Up to four atlases are registered and resampled at the same time, as many as fit the
-    GPU's memory and the computer's free memory (one at a time on an integrated GPU, or when the
-    GPU reports no memory size); the files are the same as when they run one after the other. The
-    first failure, a cancelled ``cancel`` or an interrupt stops the atlases still running; the
-    files of the atlases that had finished remain in ``out_dir``.
+    ``recipe`` is given) on the GPU, or on the CPU engine with ``engine=``; its images are then
+    resampled onto the target's grid with linear interpolation and its label image with nearest
+    neighbour, as :func:`apply_transforms` does. Up to four atlases are registered and resampled at
+    the same time, as many as fit the GPU's memory and the computer's free memory (one at a time
+    on an integrated GPU, or when the GPU reports no memory size); the files are the same as when
+    they run one after the other. The first failure, a cancelled ``cancel`` or an interrupt stops
+    the atlases still running; the files of the atlases that had finished remain in ``out_dir``.
     Atlas ``i`` (from 1) writes ``atlasNN_Composite.h5`` (and the other files of
     :func:`register_syn`), ``atlasNN_Warped.nii.gz`` (one file per modality after the first:
     ``atlasNN_Warped2.nii.gz``, ...) and ``atlasNN_WarpedLabels.nii.gz`` in ``out_dir``.

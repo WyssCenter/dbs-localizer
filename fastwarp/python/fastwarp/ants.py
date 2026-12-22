@@ -9,7 +9,8 @@ of ANTsPy's ``ants.registration``, ``ants.apply_transforms`` and ``ants.joint_la
 ``antsApplyTransforms`` or ``antsJointFusion`` argument list ANTsPy would build and runs it with
 the ANTs compatibility mode of the ``fastwarp`` command line (``fastwarp ants-registration``,
 ``fastwarp ants-apply-transforms``, ``fastwarp ants-joint-fusion``), with the images held in
-memory. The registration runs on the GPU; resampling and label fusion run on the CPU.
+memory. The registration runs on the chosen engine (the GPU by default); resampling and label
+fusion run on the CPU.
 
 Anything that would change the result and that FastWarp does not support raises
 :class:`UnsupportedArgument` before any work. Arguments that ANTsPy itself ignores for the chosen
@@ -1022,7 +1023,7 @@ def registration(
     fallback: str | None = None,
     engine: str | None = None,
 ) -> dict[str, Any] | int:
-    """Register ``moving`` onto ``fixed`` on the GPU, as ``ants.registration`` does.
+    """Register ``moving`` onto ``fixed`` on the chosen engine, as ``ants.registration`` does.
 
     Takes the arguments of ANTsPy's ``ants.registration`` (ANTsPy 0.6.3), builds the
     ``antsRegistration`` argument list ANTsPy builds for them, and runs it with FastWarp's ANTs
@@ -1099,8 +1100,8 @@ def registration(
     smoothing_in_mm : bool, default False
         Sigmas of the linear types in millimetres.
     singleprecision : bool, default True
-        Field files in ``float32`` (``True``) or ``float64``; FastWarp computes in ``float32``
-        on the GPU either way.
+        Field files in ``float32`` (``True``) or ``float64``; the GPU engine computes in
+        ``float32`` and the CPU engine in ``float64`` either way.
     use_legacy_histogram_matching : bool, default False
         ``True`` matches the histogram of each moving image to its fixed image before the
         registration (``antsRegistration --use-histogram-matching 1``), as ANTs does after the

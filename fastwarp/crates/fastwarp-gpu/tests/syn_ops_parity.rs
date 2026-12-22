@@ -186,6 +186,35 @@ fn an_inversion_longer_than_one_submission_runs_every_step_and_matches_the_cpu()
 }
 
 #[test]
+fn an_error_at_the_tolerance_up_to_rounding_stops_the_inversion_on_both_backends() {
+    let Some(b) = backend() else { return };
+    let cpu = fastwarp_reg::cpu::CpuBackend;
+    let grid = Case::awkward([12, 10, 8], [1.0, 1.2, 1.5], false, 2)
+        .grid()
+        .unwrap();
+    let sp = grid.spacing();
+    for (excess, steps) in [(1e-6, Some(1)), (1e-4, None)] {
+        let peak = 0.1 * (1.0 + excess) * sp[0];
+        let f0 = VectorField::from_fn(grid, |_| [peak, 0.0, 0.0]);
+        let f = block_on(b.upload_field(&f0)).unwrap();
+        let (_, stats) = block_on(b.invert(
+            &f,
+            block_on(b.zero_field(&grid)).unwrap(),
+            &InvertParams::SYN,
+        ))
+        .unwrap();
+        let (_, cpu_stats) = cpu
+            .invert(&f0, cpu.zero_field(&grid).unwrap(), &InvertParams::SYN)
+            .unwrap();
+        assert_eq!(stats.iterations, cpu_stats.iterations, "excess {excess}");
+        match steps {
+            Some(n) => assert_eq!(stats.iterations, n, "excess {excess}"),
+            None => assert!(stats.iterations >= 2, "excess {excess}"),
+        }
+    }
+}
+
+#[test]
 fn an_inversion_dispatched_indirectly_matches_the_cpu() {
     let Some(b) = backend() else { return };
     let cpu = fastwarp_reg::cpu::CpuBackend;

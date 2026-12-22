@@ -99,7 +99,7 @@ then run it. The check needs the [GitHub CLI](https://cli.github.com/), signed i
 :sync: unix
 
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSfO https://github.com/WyssCenter/fastwarp/releases/download/v0.3.0/fastwarp-installer.sh
+curl --proto '=https' --tlsv1.2 -LsSfO https://github.com/WyssCenter/fastwarp/releases/download/v0.3.1/fastwarp-installer.sh
 gh attestation verify fastwarp-installer.sh --repo WyssCenter/fastwarp \
     --signer-workflow WyssCenter/fastwarp/.github/workflows/wheels.yml
 less fastwarp-installer.sh
@@ -111,7 +111,7 @@ sh fastwarp-installer.sh
 :sync: windows
 
 ```powershell
-Invoke-WebRequest -UseBasicParsing https://github.com/WyssCenter/fastwarp/releases/download/v0.3.0/fastwarp-installer.ps1 -OutFile fastwarp-installer.ps1
+Invoke-WebRequest -UseBasicParsing https://github.com/WyssCenter/fastwarp/releases/download/v0.3.1/fastwarp-installer.ps1 -OutFile fastwarp-installer.ps1
 gh attestation verify fastwarp-installer.ps1 --repo WyssCenter/fastwarp `
     --signer-workflow WyssCenter/fastwarp/.github/workflows/wheels.yml
 notepad fastwarp-installer.ps1
@@ -137,7 +137,7 @@ The one-line form trusts the download without reading or checking it first. Pref
 :sync: unix
 
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/WyssCenter/fastwarp/releases/download/v0.3.0/fastwarp-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/WyssCenter/fastwarp/releases/download/v0.3.1/fastwarp-installer.sh | sh
 ```
 :::
 
@@ -145,7 +145,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/WyssCenter/fastwarp/rel
 :sync: windows
 
 ```powershell
-powershell -ExecutionPolicy ByPass -c "irm https://github.com/WyssCenter/fastwarp/releases/download/v0.3.0/fastwarp-installer.ps1 | iex"
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/WyssCenter/fastwarp/releases/download/v0.3.1/fastwarp-installer.ps1 | iex"
 ```
 :::
 
@@ -252,7 +252,7 @@ or the folder `%LOCALAPPDATA%\Programs\fastwarp` and its user PATH entry (Window
 #### By hand
 
 ```bash
-gh release download v0.3.0 -R WyssCenter/fastwarp -p "fastwarp-x86_64-unknown-linux-gnu.tar.gz*"
+gh release download v0.3.1 -R WyssCenter/fastwarp -p "fastwarp-x86_64-unknown-linux-gnu.tar.gz*"
 sha256sum -c fastwarp-x86_64-unknown-linux-gnu.tar.gz.sha256
 gh attestation verify fastwarp-x86_64-unknown-linux-gnu.tar.gz --repo WyssCenter/fastwarp \
     --signer-workflow WyssCenter/fastwarp/.github/workflows/wheels.yml
@@ -294,7 +294,8 @@ check this (`tests/test_cli.py`).
 
 Output images are written as `float32` NIfTI files with both sform and qform set. An output
 whose name ends in `.gz` is compressed. The folder of an output file or prefix is created when
-it does not exist.
+it does not exist. This holds for the native commands; the `ants-*` commands refuse a missing
+folder (see [ants-registration](#ants-registration)).
 
 ## Commands
 
@@ -362,7 +363,7 @@ names. This is {func}`fastwarp.register_syn`; see [Normalization](guide/normaliz
   transform maps it inside the mask. A recipe that switches it off in every stage refuses it
   (exit status 2). This is `register_syn(moving_mask=...)`.
 
-  Since this version the mask also restricts the rigid and affine stages, as
+  Since 0.3.0 the mask also restricts the rigid and affine stages, as
   `antsRegistration -x [fixed,moving]` given once applies to every stage; before, only the SyN
   stages used it.
 - `--linear-check-mask MASK`: a fixed-image mask (NIfTI, any grid), usually the template's brain
@@ -429,9 +430,9 @@ fastwarp apply -r REFERENCE -i INPUT -o OUTPUT -t T1 [-t T2 ...]
 Resamples INPUT onto the grid of REFERENCE through the transforms, as `antsApplyTransforms`
 does. This is {func}`fastwarp.apply_transforms`; it runs on the CPU and needs no GPU.
 
-- `-t, --transform FILE`: a transform file: `.h5` composite, `.mat` or `.txt` affine, or a
-  `.nii`/`.nii.gz` displacement field. Repeat it for several. The order is that of
-  `antsApplyTransforms -t` and of the list `ants.apply_transforms` takes: a point of the
+- `-t, --transform FILE`: a transform file: `.h5`, `.hdf5` or `.hdf` composite, `.mat`, `.txt` or
+  `.tfm` affine, or a `.nii`/`.nii.gz` displacement field. Repeat it for several. The order is that
+  of `antsApplyTransforms -t` and of the list `ants.apply_transforms` takes: a point of the
   reference grid goes through the first transform given first, then through the next. For the
   output of `fastwarp register`, give `-t <PREFIX>Composite.h5` to bring MOVING onto FIXED, and
   `-t <PREFIX>InverseComposite.h5` to bring FIXED onto MOVING. `-t [FILE,1]` uses the inverse of
@@ -452,10 +453,10 @@ fastwarp compose -r REFERENCE -o FIELD -t T1 [-t T2 ...] [--compression-level N]
 ```
 
 Writes the transforms as one displacement field on the grid of REFERENCE, the file
-`antsApplyTransforms --compose` writes (`float32` vectors in LPS millimetres). This is
+`antsApplyTransforms -o [field.nii.gz,1]` writes (`float32` vectors in LPS millimetres). This is
 {func}`fastwarp.compose_field`; it needs no GPU. The order of `-t` is as for `apply`.
-`--compression-level` (0 to 9) sets the gzip level of a `.nii.gz` output; 0 stores the data
-without compressing it, which suits displacement fields.
+`--compression-level` (0 to 9, default 1) sets the gzip level of a `.nii.gz` output; 0 stores the
+data without compressing it, which suits displacement fields.
 
 ### recipe
 
@@ -488,12 +489,15 @@ Checks whether a registration of FIXED (and MOVING) at `--iso-mm` fits the GPU, 
 `register` (the Python function `fits_gpu` defaults to 1.0 mm). Only the image headers are
 read. Exit status 0 when it fits, 5 when it does not, 4 when there is no usable GPU. With
 `--engine cpu` it checks the computer's available memory instead (exit status 7 when the
-registration does not fit). Without
-MOVING, the moving grid is taken to be the fixed grid. `--recipe` checks the stages of that
-recipe (default: the default recipe); a chain without a SyN stage needs far less GPU memory. This
-is {func}`fastwarp.fits_gpu`; see [GPU and memory](guide/gpu.md#what-fits). It does not count
-masks: `fits_gpu(fixed_mask=..., moving_mask=...)` does, and `register` checks its masks before it
-runs.
+registration does not fit). `--channels N` is the number of channels of a multispectral SyN
+stage (default 1). Without MOVING, the moving grid is taken to be the fixed grid. `--recipe`
+checks the stages of that recipe (default: the default recipe); a chain without a SyN stage
+needs far less GPU memory. With `--json` it prints `engine` (`"gpu"` or `"cpu"`, the engine that
+was checked), `fits`, `grid` and `moving_grid` (voxels per axis of the registration grids),
+`channels`, `iso_mm` (the voxel size used) and `reason` (why it does not fit, `null` when it
+fits). This is {func}`fastwarp.fits_gpu`; see [GPU and memory](guide/gpu.md#what-fits). It does not
+count masks: `fits_gpu(fixed_mask=..., moving_mask=...)` does, and `register` checks its masks
+before it runs.
 
 ### bench
 
@@ -570,15 +574,28 @@ grids) right after they are read. The options this command accepts all take effe
 ANTs' defaults. From Python, [`fastwarp.ants`](guide/ants.md) runs the same code on the argument
 lists ANTsPy builds.
 
-**Levels without usable samples are skipped, where ANTs drops the whole stage.** When a level of a Rigid or Affine stage gets no sample point on the fixed image, or only points with one fixed value (typically a coarse level on a small image or inside a small mask: at a shrink factor of 6 a 32-voxel axis has 5 voxels, the regular sampling stride with 20 % of the voxels is 5 as well, and every candidate falls on the same mask edge), Mattes mutual information is undefined there. ANTs 2.6.5 then throws inside the stage, catches the exception, drops the whole stage and exits with status 0, so only the start transform remains (ANTsPy returns it without notice). FastWarp skips only that level, keeps the parameters, runs the finer levels and warns on standard error (`fastwarp: warning: ants-registration: linear stage 1
-(rigid): level 1 of 4 (shrink factors 6x6x6) was skipped: ...`). When every level of a stage is
-skipped, the command fails with exit status 1 and names the remedies (smaller shrink factors, a
-larger sampling percentage, a larger mask, a finer registration grid). `fastwarp register` and
-`fastwarp linear` skip and warn the same way.
+**Levels without usable samples are skipped, where ANTs drops the whole stage.** When a level of a
+Rigid or Affine stage gets no sample point on the fixed image, or only points with one fixed value
+(typically a coarse level on a small image or inside a small mask: at a shrink factor of 6 a
+32-voxel axis has 5 voxels, the regular sampling stride with 20 % of the voxels is 5 as well, and
+every candidate falls on the same mask edge), Mattes mutual information is undefined there. ANTs
+2.6.5 then throws inside the stage, catches the exception, drops the whole stage and exits with
+status 0, so only the start transform remains (ANTsPy returns it without notice). FastWarp skips
+only that level, keeps the parameters, runs the finer levels and warns on standard error (`fastwarp:
+warning: ants-registration: linear stage 1 (rigid): level 1 of 4 (shrink factors 6x6x6) was skipped:
+...`). When every level of a stage is skipped, the command fails with exit status 1 and names the
+remedies (smaller shrink factors, a larger sampling percentage, a larger mask, a finer registration
+grid). `fastwarp register` and `fastwarp linear` skip and warn the same way.
 
-**A stage whose metric loses every sample is dropped, as ANTs drops it.** When an evaluation of Mattes mutual information inside a Rigid or Affine stage has no usable sample (every sample point maps outside the moving image or its mask, typically after a line-search trial step of a diverging stage), ITK throws, and antsRegistration 2.6.5 catches the exception, drops that stage and goes on with the next stage from the transform before it. FastWarp does the same: the stage contributes the identity, the next stage starts where the dropped one started, and a warning names the stage, the level and the reason on standard error (`fastwarp: warning: ants-registration: linear stage 1 (rigid) was
-dropped: level 3 of 5 (shrink factors 4x4x4): mattes: all samples map outside the moving image
-buffer; ...`). The command then exits with status 0, as antsRegistration does.
+**A stage whose metric loses every sample is dropped, as ANTs drops it.** When an evaluation of
+Mattes mutual information inside a Rigid or Affine stage has no usable sample (every sample point
+maps outside the moving image or its mask, typically after a line-search trial step of a diverging
+stage), ITK throws, and antsRegistration 2.6.5 catches the exception, drops that stage and goes on
+with the next stage from the transform before it. FastWarp does the same: the stage contributes the
+identity, the next stage starts where the dropped one started, and a warning names the stage, the
+level and the reason on standard error (`fastwarp: warning: ants-registration: linear stage 1
+(rigid) was dropped: level 3 of 5 (shrink factors 4x4x4): mattes: all samples map outside the moving
+image buffer; ...`). The command then exits with status 0, as antsRegistration does.
 
 ```bash
 fastwarp ants-registration -d 3 -r [f.nii.gz,m.nii.gz,1] \
@@ -606,7 +623,7 @@ Supported:
 | --- | --- |
 | `-d` | `3` (may be left out) |
 | `-o` | `PREFIX` or `[PREFIX,warped,inverseWarped]`; the prefix is text, as in ANTs |
-| `-r` | `[fixed,moving,1]` (centres of intensity mass, on the images of the first metric), `Identity`, one affine file (`.mat`, `.txt`) or `[file,1]` for its inverse |
+| `-r` | `[fixed,moving,1]` (centres of intensity mass, on the images of the first metric), `Identity`, one affine file (`.mat`, `.txt` or an `.h5` holding one affine) or `[file,1]` for its inverse |
 | `-t` | `Rigid[step]` and `Affine[step]` stages, any number, then any number of `SyN[step,<3>,<0>]` stages ending with the same shrink factor; `SyN` alone is allowed |
 | `-m` | Rigid and Affine stages: one `MI[fixed,moving,weight,32,Regular,percentage]` (or `Mattes[...]`); SyN stages: one or more `CC[fixed,moving,weight,radius]` (radius 1 to 8) or `MI[fixed,moving,weight,bins]` (or `Mattes[...]`, 5 to 32 bins, dense: no sampling strategy or `None`), in any mix, all CC metrics with one radius and all MI metrics with one number of bins (each metric is a channel); every SyN stage has the same images in the same order |
 | `-c`, `-f`, `-s` | `MxN` or `[MxN,threshold,window]` (window at least 2), shrink factors, sigmas in `vox` (default) or `mm`; one value per level |
@@ -630,8 +647,8 @@ mass of other images than the first metric's; the transforms `Translation`, `Sim
 `BSplineDisplacementField`, `TimeVaryingVelocityField`, `TimeVaryingBSplineVelocityField`,
 `Exponential`, `BSplineExponential`; a linear stage after a SyN stage; SyN stages with
 other metric images than the first SyN stage's or that end with different shrink factors; two
-different fixed-mask files or two different moving-mask files across the SyN stages; CC in a Rigid or
-Affine stage, `MeanSquares`, `Demons`, `GC` and the point-set metrics; MI with bins other than
+different fixed-mask files or two different moving-mask files across the SyN stages; CC in a Rigid
+or Affine stage, `MeanSquares`, `Demons`, `GC` and the point-set metrics; MI with bins other than
 32, with dense sampling (no strategy or `None`, as in `MI[f,m,1,32]`) or `Random` sampling in a
 linear stage; in a SyN stage, a metric with `Regular` or `Random` sampling, CC with a radius above
 8 or different radii, MI with fewer than 5 or more than 32 bins or different numbers of bins;
@@ -655,10 +672,10 @@ image resampled onto the moving image's grid, from the images as read (not the r
 with `-n`; both are written for linear-only runs too. Warped images and warp fields are
 `float64`, or `float32` with `--float 1`, as ANTs writes them, with ANTs' header fields. The warp
 fields lie on the fixed image's grid, as in ANTs, also when the registration ran on a finer
-isotropic grid (N1). The output folders must exist: a missing one is refused with exit status 2
-before the GPU is opened, as the other `fastwarp` commands refuse invalid arguments (ANTs runs
-the registration and then fails to write). A mask file that does not exist is an error (ANTs
-silently registers without the mask). The `fastwarp` exit statuses apply
+isotropic grid (see the registration grid below). The output folders must exist: a missing one
+is refused with exit status 2 before the GPU is opened, as the other `fastwarp` commands refuse
+invalid arguments (ANTs runs the registration and then fails to write). A mask file that does not
+exist is an error (ANTs silently registers without the mask). The `fastwarp` exit statuses apply
 ([Exit status](#exit-status)); a capacity failure (5) or no GPU (4) can fall back to ANTs with
 the same arguments.
 
@@ -669,13 +686,13 @@ of the field of view and the forward map inside the object. With an isotropic fi
 affines agree to 0.06 to 0.5 mm at the corners (a run that does nothing: 5.6 to 7.5 mm) and the
 forward maps to an RMS of 0.03 to 0.06 mm (ANTs' affine without its warp: 0.9 mm); the warped
 images have a correlation of 1.000 with ANTs' (unregistered: 0.83). With a fixed image of 2 x 2 x
-3 mm voxels the corners differ by 1.1 mm and the forward map by 0.36 mm RMS (N1). A SyN stage
-with `-x [fixedMask,movingMask]` from the centres of mass, on a pair with a cavity in the moving
-image, agrees with ANTs to an RMS of 1e-4 mm, and the masks move both programs' maps by the same
-2.04 mm next to the cavity. Two SyN stages (the second with `-c [15,1e-6,10] -f 1 -s 0vox`) agree
-with ANTs to an RMS of 5e-6 mm without masks, the second stage moving both maps by the same
-0.226 mm. With masks the agreement is that of a masked single stage, which is looser when a mask
-edge is curved (a ball): a fixed mask on the second stage only (`-x [NULL,NULL] -x
+3 mm voxels the corners differ by 1.1 mm and the forward map by 0.36 mm RMS (see the registration
+grid below). A SyN stage with `-x [fixedMask,movingMask]` from the centres of mass, on a pair with a
+cavity in the moving image, agrees with ANTs to an RMS of 1e-4 mm, and the masks move both programs'
+maps by the same 2.04 mm next to the cavity. Two SyN stages (the second with `-c [15,1e-6,10] -f 1
+-s 0vox`) agree with ANTs to an RMS of 5e-6 mm without masks, the second stage moving both maps by
+the same 0.226 mm. With masks the agreement is that of a masked single stage, which is looser when a
+mask edge is curved (a ball): a fixed mask on the second stage only (`-x [NULL,NULL] -x
 [refineMask,NULL]`) gives 0.026 mm RMS, and moves FastWarp's map by 0.32 mm and ANTs' by
 0.35 mm inside the mask; with a lesion mask on both stages as well, 0.058 mm RMS, and 0.21 mm
 against 0.26 mm inside the refine mask. Far from the refine mask the second stage moves either
@@ -694,30 +711,29 @@ map by less than 0.006 mm.
   small test pair over two levels, the maps differed from ANTs' by an RMS of 0.01 mm with a fixed
   mask only, 0.002 mm with a moving mask only and 0.003 mm without masks.
 
-- N1, registration grid: FastWarp registers on an isotropic grid at the fixed image's smallest
+- Registration grid: FastWarp registers on an isotropic grid at the fixed image's smallest
   voxel spacing. For an isotropic fixed image this is the fixed grid itself, as in ANTs. For an
   anisotropic one the images are resampled to that grid (its extent may end up to one voxel short
   of the fixed image's along the coarse axes) and every axis gets the same shrink factor. The
   warp fields are then resampled (linearly) onto the fixed image's grid, where ANTs writes them;
   points of that grid beyond the registration grid get a zero displacement.
-- N2, moving image: it is resampled to that grid as well (without smoothing first); ANTs samples
+- Moving image: it is resampled to that grid as well (without smoothing first); ANTs samples
   the moving image on its own grid. A moving image much finer than the fixed one loses detail at
   the last level.
-- N3, precision: the GPU computes in `float32`, also without `--float`, where ANTs computes in
+- Precision: the GPU computes in `float32`, also without `--float`, where ANTs computes in
   `double`. The results differ in the last digits, more after many iterations.
-- N4, random sampling: the regular MI sampling uses ITK's random jitter with ITK's seed sequence;
+- Random sampling: the regular MI sampling uses ITK's random jitter with ITK's seed sequence;
   without `--random-seed` and `ANTS_RANDOM_SEED` FastWarp uses the fixed seed 20260910, where
   ANTs uses the clock. A FastWarp run repeats exactly on the same GPU.
-- N6, centres of mass: computed on the images resampled to the registration grid.
-- N7, voxel values: warped images and fields hold `float32` values even when written as
+- Centres of mass: computed on the images resampled to the registration grid.
+- Voxel values: warped images and fields hold `float32` values even when written as
   `float64`.
-- N8, transform types: `.mat` and `.h5` files name the `double` types
+- Transform types: `.mat` and `.h5` files name the `double` types
   (`AffineTransform_double_3_3`) also with `--float 1`, where ANTs writes `_float_3_3`; every
   reader accepts both.
 
-N5 (intensity preprocessing) and N9 (warped outputs) of the design list do not apply here: the
-intensity rescale (ANTs' `[0, 1]` window, or `-w`) and the warped outputs on the native grids
-are the same as in ANTs.
+Intensity preprocessing and the warped outputs are no deviation: the intensity rescale (ANTs'
+`[0, 1]` window, or `-w`) and the warped outputs on the native grids are the same as in ANTs.
 
 A few calls that ANTs runs are refused because they are almost always mistakes: an empty output
 prefix, a bare `-u` (its meaning in ANTs is unclear), `MI[...]` without the bin count, centres
@@ -806,10 +822,10 @@ them uninitialised); a missing `-o` is refused (ANTs runs and writes nothing); a
 twice is refused, except `-g`, `-l` and `-e`; a 4D target is refused like `-d 4`; label images
 and masks keep their integer values exactly; the Cholesky solve is taken when the exact
 reciprocal condition number exceeds `sqrt(eps)` (ANTs uses LINPACK's estimate), which matters
-only for nearly singular systems. Refused: `-d 2`, `-d 4`, a patch radius above 5 or a search radius above 10 voxels (larger
-windows would need gigabytes and hours; ANTs users take 1 to 4), atlas labels that are not whole
-numbers from 0 to 4294967295 (ANTs would wrap them into other labels), negative or larger mask
-and exclusion values, and a name format other than one integer conversion.
+only for nearly singular systems. Refused: `-d 2`, `-d 4`, a patch radius above 5 or a search radius
+above 10 voxels (larger windows would need gigabytes and hours; ANTs users take 1 to 4), atlas
+labels that are not whole numbers from 0 to 4294967295 (ANTs would wrap them into other labels),
+negative or larger mask and exclusion values, and a name format other than one integer conversion.
 
 Where the results can differ from ANTs: when two search positions at the same distance score
 exactly the same, FastWarp takes the one first in neighbourhood order. ANTs takes the first in the
@@ -834,8 +850,9 @@ votes and labels, can differ from those of a particular ANTs build.
 | 8 | `--adapter` or `FASTWARP_GPU_ADAPTER` names no GPU adapter, whatever the engine; the message lists the adapters found and suggests a close match (`AdapterNotFoundError` in Python). |
 
 Status 4 and 5 mean that the GPU cannot run this registration, and 7 that the CPU engine cannot,
-so a script can run ANTs instead ([Fall back to ANTs](guide/gpu.md#fall-back-to-ants)). Errors are printed as one line on
-standard error, starting with `fastwarp: error:`. Results go to standard output.
+so a script can run ANTs instead ([Fall back to ANTs](guide/gpu.md#fall-back-to-ants)). Errors are
+printed as one line on standard error, starting with `fastwarp: error:`. Results go to standard
+output.
 
 Ctrl-C stops the program at once, as for any other program; files that were being written may be
 incomplete. Status 6 is not produced by Ctrl-C in this version; it is reserved for a cancelled

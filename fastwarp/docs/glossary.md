@@ -17,8 +17,9 @@ ANTsImage
   origin and direction. FastWarp accepts it directly. See [Images](guide/images.md).
 
 Capacity check
-  The test, before a {term}`SyN` registration starts, of whether the {term}`registration grid`
-  fits the GPU's memory budget and the largest buffer the device allows. See [What fits](guide/gpu.md#what-fits).
+  The test, before each phase of a registration (the linear stages and {term}`SyN`) starts, of
+  whether the {term}`registration grid` fits the GPU's memory budget and the largest buffer the
+  device allows. See [What fits](guide/gpu.md#what-fits).
 
 Centre of mass
   The intensity-weighted mean position of an image. Translating the moving image's centre of
@@ -102,7 +103,8 @@ Template
 
 Winsorize
   Clip the darkest and brightest voxels to fixed quantiles of the intensity distribution (in
-  {func}`~fastwarp.register_syn` always the 0.005 and 0.995 quantiles; in
+  {func}`~fastwarp.register_syn` by default the 0.005 and 0.995 quantiles, which the recipe key
+  `winsorize` changes or switches off; in
   {func}`~fastwarp.linear_session` only when asked), then rescale the intensities to [0, 1], so
   that a few extreme voxels do not dominate the metric.
 ```

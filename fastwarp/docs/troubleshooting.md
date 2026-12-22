@@ -158,12 +158,12 @@ FastWarp follows the ANTs algorithms but does not reproduce ANTs' numbers digit 
 - The GPU computes in 32-bit floating point; ANTs computes in 64-bit floating point by default.
 - Sums over many voxels are added in a fixed order on the GPU and in a different order in ANTs.
 - ANTs with more than one thread is not repeatable even with a fixed random seed, because its
-  threads add their partial sums in any order ([Accuracy benchmark](benchmarks.md#recipe)).
+  threads add their partial sums in any order ([Speed and accuracy against ANTs](benchmarks.md#recipe)).
   FastWarp gives the same result on every run on one GPU.
 
 The tests check how close the results are; [Performance and validation](validation.md#what-the-tests-check-today)
-lists the tolerances. The [accuracy benchmark](benchmarks.md) compares both tools on public
-data; its comparison of the two is not published yet.
+lists the tolerances. The [benchmark](benchmarks.md#results) compares both tools on public
+data.
 
 ## The template ends up too small or too high
 

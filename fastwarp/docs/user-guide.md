@@ -101,7 +101,9 @@ Which GPU is used, the memory budget, what fits, and falling back to ANTs.
 :link: cli
 :link-type: doc
 
-The `fastwarp` command for NIfTI files: register, fit, apply, compose, benchmark.
+The `fastwarp` command for NIfTI files: register, fit, apply, compose, recipe, gpu-info, fits,
+benchmark, and the `ants-*` commands that run `antsRegistration`, `antsApplyTransforms` and
+`antsJointFusion` arguments.
 :::
 
 :::{grid-item-card} What FastWarp does not do
@@ -126,8 +128,9 @@ methods of these papers and programs:
 - **Files and conventions:** ITK's transform file formats, its {term}`LPS` coordinates, and the
   ANTs way of naming and chaining transform files.
 
-The engine works on the GPU in 32-bit floating point, where ANTs uses 64-bit numbers on the CPU,
-so results agree closely with ANTs but are not identical (see
+The GPU engine works in 32-bit floating point (the opt-in CPU engine in 64-bit), where
+`antsRegistration` computes in 64-bit numbers on the CPU unless it is given `--float 1` (ANTsPy
+defaults to 32-bit), so results agree closely with ANTs but are not identical (see
 [Troubleshooting](troubleshooting.md#results-differ-slightly-from-ants)). Before a
 normalization starts, FastWarp checks whether a GPU is present and has enough memory, so that a
 pipeline can fall back to ANTs when it does not. [Third-party ports](THIRD_PARTY_PORTS.md) lists

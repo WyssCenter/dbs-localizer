@@ -342,5 +342,5 @@ fn k_jlf_weights_tiled(
   for (var i = 0u; i < n; i = i + 1u) {
     wout[o + i] = select(0.0, w[i], flag == 0u);
   }
-  wout[o + n] = bitcast<f32>(flag);
+  wout[o + n] = f32(flag);
 }

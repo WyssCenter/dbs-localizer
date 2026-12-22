@@ -2,10 +2,8 @@
 
 ## Unreleased
 
-- Documentation: the recipes guide describes a research schedule for the masked affine stage of a
-  brain-shift correction: shrink factors 4, 2, 1, smoothing 2, 1, 1 voxels and iterations
-  `[250, 100, 0]`, with its `antsRegistration` arguments and the measured spread. It is a recipe
-  you write yourself; the defaults do not change.
+## 0.3.1 (2026-12-12)
+
 - Fixed: a Rigid or Affine stage no longer stops the whole registration when an evaluation of
   Mattes mutual information has no usable sample, for example when a line-search trial step of a
   diverging stage maps every sample point outside the moving image. ITK throws in that case and
@@ -14,9 +12,71 @@
   (`... was dropped: level 3 of 5 (shrink factors 4x4x4): mattes: all samples map outside the
   moving image buffer; ...`) instead of failing with that message. The `linear_stages` entries
   of the JSON summary, of the web results and of the Python result dictionaries have a new key
-  `dropped`, and the stage's `metric` is `None`. For Rust callers (breaking for struct literals), `LinearStageResult` has a new field `dropped`
-  with the reason, `final_metric` is `None` for a dropped stage, and
-  `fastwarp_reg::metric::mi::is_no_valid_sample` tells this error apart.
+  `dropped`, and the stage's `metric` is `None`. For Rust callers, `LinearStageResult` has a
+  new field `dropped` with the reason (breaking for struct literals), `final_metric` is `None`
+  for a dropped stage, and `fastwarp_reg::metric::mi::is_no_valid_sample` tells this error
+  apart.
+
+- Fixed: on DirectX 12 with the FXC shader compiler (used when no `dxcompiler.dll` is found),
+  joint label fusion on the GPU lost the flag that sends a centre with an unreliable weight solve
+  to the CPU, so those centres got weights of 0 and could change labels. The flag is now written
+  as 1.0 instead of the bit pattern of the integer 1, which FXC flushed to zero as a denormal.
+
+- Fixed: the inversion of a SyN field could stop one step earlier or later on the GPU than on the
+  CPU when its first error equalled the 0.1 voxel tolerance, which happens by construction with
+  the default gradient step of 0.1; whether `f32` rounding put it just above decided the result,
+  so masked SyN differed from the CPU reference on some GPUs and shader compilers. An error now
+  has to exceed a tolerance by a relative margin of 1e-5 for the iteration to go on, on the CPU
+  and the GPU alike. For Rust callers, `InvertParams::TOLERANCE_MARGIN`,
+  `InvertParams::max_error_limit` and `InvertParams::mean_error_limit` are new.
+
+- Fixed: N4 bias correction of the Rust API (`fastwarp_reg::n4` and `fastwarp_gpu::GpuN4`) could
+  leave the brightest voxel out of the histogram of its sharpening step when rounding put its bin
+  index just above the last bin, a rule copied from ITK. Whether it counted then depended on
+  `f64` or `f32` rounding, so the GPU and the CPU differed by up to about 1e-4 of the intensity
+  range and the GPU-against-CPU N4 test failed on some GPUs. That voxel now always counts fully in
+  the last bin; the GPU now stays within about 2e-6 of the CPU. N4 output changes slightly.
+
+- New: the accuracy benchmark's `report` also writes `results_rows.csv`, one row per machine,
+  dataset and measure, ready to append to the documentation's results table.
+
+- Fixed: the accuracy benchmark's command to install the pinned PyPI wheel
+  (`uv pip install --no-config --require-hashes --no-deps --only-binary :all: -r
+  benchmarks/fastwarp-pypi.txt`) failed with uv 0.13.7 because the repository's
+  `constraint-dependencies` (`scipy>=1.15`) is not pinned; `--no-config` skips it and the
+  `exclude-newer` cutoff, and the hashes are still required.
+
+- Fixed: the accuracy benchmark's `summary.png` draws only the panels that have data.
+
+- Fixed: the accuracy benchmark records the CPU name and the physical core count on Windows.
+
+- Documentation: the Accuracy benchmark page, now "Speed and accuracy against ANTs", starts with a
+  summary of the results per machine: FastWarp 0.3.0 against ANTs 2.6.5 on 50 registrations with
+  a 1 mm grid on an NVIDIA RTX 4090, an NVIDIA RTX PRO 6000 Blackwell Server Edition (Linux GPU
+  node) and an Intel Arc 140V integrated GPU (Windows laptop), with run details for each machine
+  and a second ANTs run on each for the ANTs vs ANTs agreement. No accuracy metric differs
+  significantly from ANTs, and a registration takes 1.6 to 8.8 s against 125.5 to 936.3 s. Every
+  measure of every machine is in an interactive table with filters and sorting, read from
+  `docs/_static/benchmarks/results.csv`; its machine column shortens GPU names by dropping (R),
+  (TM), a memory size such as (16GB) and a trailing GPU. The page is much shorter, and the
+  Performance page is merged into it as "Time per step", without the earlier measurements on
+  non-public data.
+
+- Documentation: corrections found in an audit of the documentation against the code. The CPU
+  engine now appears wherever the GPU was named as required (README, installation, the
+  normalization, linear, label-fusion and ANTs guides, and the Python docstrings), with the
+  `engine`, `linear_check` and CPU-engine result keys. `antsApplyTransforms --compose` is
+  replaced by the real option, `-o [field.nii.gz,1]`. The command-line page, the error page,
+  the testing page, the environment page, the GPU table and the glossary are corrected or
+  completed (for example the `fits` JSON keys, the `-r` and `-t` file types,
+  `--compression-level`, exit status 6, `UnsupportedArgument`, `FASTWARP_BIN` and the wasm
+  and installer CI jobs). `fastwarp ants-registration` now also names `.h5` among the start
+  files it takes in its refusal text.
+
+- Documentation: the recipes guide describes a research schedule for the masked affine stage of a
+  brain-shift correction: shrink factors 4, 2, 1, smoothing 2, 1, 1 voxels and iterations
+  `[250, 100, 0]`, with its `antsRegistration` arguments and the measured spread. It is a recipe
+  you write yourself; the defaults do not change.
 
 ## 0.3.0 (2026-12-07)
 

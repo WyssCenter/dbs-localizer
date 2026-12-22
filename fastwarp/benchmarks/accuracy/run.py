@@ -19,6 +19,7 @@ threads in the ANTs process's environment only, FastWarp's ``RAYON_NUM_THREADS``
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import json
 import math
 import os
@@ -28,7 +29,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -282,7 +283,46 @@ def _cpu_name() -> str:
             ).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             pass
+    if sys.platform == "win32":
+        name = _windows_cpu()[0]
+        if name:
+            return name
     return platform.processor() or platform.machine()
+
+
+def parse_windows_cpus(text: str) -> tuple[str | None, int | None]:
+    """The name and the number of physical cores over all sockets from lines ``name|cores`` (one
+    per processor), as the PowerShell query in ``_windows_cpu`` prints them."""
+    names: list[str] = []
+    cores = 0
+    for line in text.splitlines():
+        name, sep, count = line.rpartition("|")
+        if not sep:
+            continue
+        name = " ".join(name.split())
+        if name and name not in names:
+            names.append(name)
+        with suppress(ValueError):
+            cores += int(count.strip())
+    return (" / ".join(names) or None), (cores or None)
+
+
+@functools.cache
+def _windows_cpu() -> tuple[str | None, int | None]:
+    script = "Get-CimInstance Win32_Processor | ForEach-Object { $_.Name + '|' + $_.NumberOfCores }"
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+            timeout=30,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    return parse_windows_cpus(out)
 
 
 def physical_cores_in_cpuinfo(text: str) -> int | None:
@@ -322,6 +362,8 @@ def _physical_cores() -> int | None:
             return int(out.stdout.strip())
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
+    if sys.platform == "win32":
+        return _windows_cpu()[1]
     return None
 
 

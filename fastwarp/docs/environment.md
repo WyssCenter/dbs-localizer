@@ -40,6 +40,7 @@ installed package. See [Testing](testing.md).
 | `FASTWARP_REG_AB_DIR` | Folder of a real subject with ANTs outputs, for the ignored A/B tests in `fastwarp-gpu`. |
 | `FASTWARP_REG_PROTO_DIR` | Folder of prototype composite transforms for a `fastwarp-reg` test. Unset skips it. |
 | `FASTWARP_REG_ANTS_COMPOSITE` | Path of a real ANTs composite `.h5` file for a `fastwarp-reg` test. Unset skips it. |
+| `FASTWARP_BIN` | Path of the standalone `fastwarp` program, which `tests/test_cli.py` compares with `python -m fastwarp`. Unset, those comparisons skip. |
 | `FASTWARP_GPU_BENCH` | Set to any value, enables the ignored GPU benchmarks in `crates/fastwarp-gpu/tests/syn_bench.rs`. |
 
 The Python tests also set `ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=1` for ITK inside ANTsPy, so that

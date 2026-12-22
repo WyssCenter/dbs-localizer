@@ -2510,8 +2510,8 @@ impl WgpuBackend {
         let l = [row4(&ifo, 0, 0.0), row4(&ifo, 1, 0.0), row4(&ifo, 2, 0.0)];
         let sp = spacing4(&grid);
         let dims = dims4(&grid);
-        let max_tol = params.max_error_tolerance;
-        let mean_tol = params.mean_error_tolerance;
+        let max_tol = params.max_error_limit();
+        let mean_tol = params.mean_error_limit();
         let mut first = 0u32;
         while first < params.max_iterations {
             let take = INVERT_BODIES_PER_SUBMIT.min(params.max_iterations - first);

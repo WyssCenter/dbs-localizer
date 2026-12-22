@@ -171,7 +171,9 @@ def _plot(pairs: list[dict[str, str]], path: Path) -> bool:
     for dataset in sorted({r["dataset"] for r in pairs}):
         sel = [r for r in pairs if r["dataset"] == dataset]
         for metric in _metrics(list(sel[0])):
-            if metric.startswith("dice_") or metric == "landmark_mean_mm":
+            if (metric.startswith("dice_") or metric == "landmark_mean_mm") and any(
+                not math.isnan(_float(r.get(metric))) for r in sel
+            ):
                 panels.append((dataset, metric, sel))
     if not panels:
         return False
@@ -199,7 +201,7 @@ LINEAR_FITS = ("prepare", "rigid_affine", "rigid", "affine", "multistart")
 POST_STEPS = ("forward_field", "inverse_field", "lanczos_warp")
 _FIT_NAMES = {
     "prepare": "session preparation",
-    "rigid_affine": "rigid + affine (FastWarp with its preparation)",
+    "rigid_affine": "rigid + affine, with set-up",
     "rigid": "rigid",
     "affine": "affine (from the rigid fit)",
     "multistart": "rigid multi-start",
@@ -435,6 +437,305 @@ def machine_table(fingerprints: list[tuple[dict[str, Any], int]]) -> list[dict[s
     return [{**fp, "records": n} for fp, n in fingerprints]
 
 
+RESULT_COLUMNS = (
+    "date",
+    "gpu",
+    "backend",
+    "cpu",
+    "cpu_cores",
+    "cpu_threads",
+    "os",
+    "threads",
+    "fastwarp_version",
+    "ants_version",
+    "ants_build",
+    "recipe",
+    "grid_mm",
+    "dataset",
+    "group",
+    "measure",
+    "unit",
+    "better",
+    "statistic",
+    "pairs",
+    "fastwarp",
+    "ants",
+    "ants_vs_ants",
+    "difference",
+    "ci_low",
+    "ci_high",
+    "p",
+    "speedup",
+)
+_FIXED_MEASURES = {
+    "landmark_mean_mm": ("landmark error, mean", "mm"),
+    "landmark_median_mm": ("landmark error, median", "mm"),
+    "jac_nonpositive_frac": ("folding fraction (Jacobian ≤ 0)", ""),
+}
+_MEASURES = (
+    ("dice_", "Dice", ""),
+    ("hd95_mm_", "HD95", "mm"),
+    ("assd_mm_", "ASSD", "mm"),
+    ("agreement_dice_", "Dice of the warped labels", ""),
+    ("field_diff_", "field difference", "mm"),
+)
+
+
+def measure_name(metric: str) -> tuple[str, str]:
+    """The readable name and the unit of a per-pair or agreement metric column."""
+    if metric in _FIXED_MEASURES:
+        return _FIXED_MEASURES[metric]
+    for prefix, name, unit in _MEASURES:
+        if metric.startswith(prefix):
+            rest = metric[len(prefix) :].removesuffix("_mm").replace("_", " ")
+            return f"{name}, {'RMS' if rest == 'rms' else rest}", unit
+    return metric, ""
+
+
+def os_name(platform_text: Any) -> str:
+    """System and release, the first two fields of ``platform.platform()`` on every platform:
+    ``Windows 11``, ``Linux 6.8.0``, ``macOS 15.1``."""
+    return " ".join(str(platform_text or "").split("-")[:2])
+
+
+def machine_fields(env: dict[str, Any]) -> dict[str, Any]:
+    """The machine and software columns of ``results_rows.csv`` from an ``environment`` record."""
+    gpu = env.get("gpu") or {}
+    cpu = str(env.get("cpu") or "")
+    for mark in ("(R)", "(TM)", "(tm)"):
+        cpu = cpu.replace(mark, "")
+    ants_version, _, ants_build = str(env.get("ants_version") or "").partition("-")
+    return {
+        "date": str(env.get("recorded") or "")[:10],
+        "gpu": gpu.get("name"),
+        "backend": gpu.get("backend"),
+        "cpu": " ".join(cpu.split()),
+        "cpu_cores": env.get("cpu_count_physical"),
+        "cpu_threads": env.get("cpu_count"),
+        "os": os_name(env.get("platform")),
+        "threads": timing.thread_label(env),
+        "fastwarp_version": env.get("fastwarp"),
+        "ants_version": ants_version,
+        "ants_build": ants_build,
+    }
+
+
+def _of_machine(rows: list[dict[str, Any]], env: dict[str, Any]) -> list[dict[str, Any]]:
+    fp = _machine(timing.fingerprint(env))
+    return [r for r in rows if _machine(r) == fp]
+
+
+def _pairs(ratio: dict[str, Any], *stats: dict[str, Any]) -> int:
+    return ratio["n"] or max((s.get("n") or 0 for s in stats), default=0)
+
+
+def _timed_rows(
+    rows: list[dict[str, Any]],
+    keys: tuple[str, ...],
+    measures: list[tuple[str, str, str, str, str]],
+) -> list[dict[str, Any]]:
+    """Per group of ``keys`` (dataset, grid, threads, then step keys, with the engine last when
+    rows are per engine): one row per measure ``(label, unit, fastwarp field, ants field,
+    ratio)`` with the medians over pairs and the median per-pair ANTs / FastWarp when
+    ``ratio`` is set."""
+    per_engine = keys[-1] == "engine"
+    fields = tuple(dict.fromkeys(f for m in measures for f in m[2:4] if f))
+    s = _summaries(rows, keys, fields)
+    out = []
+    for group in sorted({k[:-1] if per_engine else k for k in s}, key=lambda g: str(g)):
+        fw = s.get((*group, "fastwarp")) if per_engine else s.get(group)
+        an = s.get((*group, "ants")) if per_engine else s.get(group)
+        sel = [r for r in rows if tuple(r.get(k) for k in keys[: len(group)]) == group]
+        for label, unit, f_fw, f_an, ratio_field in measures:
+            a = timing.stats_of(fw, f_fw) if fw and f_fw else {"n": 0, "median": math.nan}
+            b = timing.stats_of(an, f_an) if an and f_an else {"n": 0, "median": math.nan}
+            if math.isnan(a["median"]) and math.isnan(b["median"]):
+                continue
+            if not ratio_field:
+                ratio = {"n": 0, "median": math.nan}
+            elif per_engine:
+                ratio = engine_ratios(sel, ratio_field)
+            else:
+                ratio = timing.describe(
+                    timing.ratio(_float(x.get("ants_s")), _float(x.get("fastwarp_s"))) for x in sel
+                )
+            out.append(
+                {
+                    "group_key": group,
+                    "measure": label,
+                    "unit": unit,
+                    "better": "lower",
+                    "statistic": "median",
+                    "pairs": _pairs(ratio, a, b),
+                    "fastwarp": a["median"],
+                    "ants": b["median"],
+                    "speedup": ratio["median"],
+                }
+            )
+    return out
+
+
+def result_rows(
+    *,
+    recipe_name: str,
+    envs: dict[str, dict[str, Any]],
+    paired: list[dict[str, Any]] | None = None,
+    agreement: list[dict[str, Any]] | None = None,
+    structures: list[dict[str, Any]] | None = None,
+    reg: list[dict[str, Any]] | None = None,
+    lin: list[dict[str, Any]] | None = None,
+    pst: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """The long-format rows of ``results_rows.csv`` (columns :data:`RESULT_COLUMNS`): one row
+    per dataset and measure, with the machine and software of the command that produced it
+    (``envs``: ``run``, ``linear``, ``post``). Groups: ``accuracy`` (mean over pairs,
+    difference FastWarp minus ANTs with CI and p), ``agreement`` and ``Dice per structure``
+    (means; non-cortical structures), ``registration time``, ``linear fit`` and
+    ``post-processing`` (medians over pairs, ``speedup`` the median per-pair ANTs / FastWarp).
+    Values that compare FastWarp with ANTs (agreement, distances, differences of outputs) are in
+    the ``fastwarp`` column, the same comparison between two ANTs runs in ``ants_vs_ants``.
+    Timings are taken only from the records of the machine of the command's environment."""
+    run_env = envs.get("run", {})
+    reg = _of_machine(reg or [], run_env)
+    grids: dict[str, set] = defaultdict(set)
+    for r in reg:
+        grids[r["dataset"]].add(r.get("iso_mm"))
+    out: list[dict[str, Any]] = []
+
+    def add(env: dict[str, Any], dataset: str, group: str, grid: Any = None, **row: Any) -> None:
+        if grid is None and len(grids.get(dataset, ())) == 1:
+            grid = next(iter(grids[dataset]))
+        out.append(
+            {
+                **machine_fields(env),
+                "recipe": recipe_name,
+                "grid_mm": grid,
+                "dataset": dataset,
+                "group": group,
+                **row,
+            }
+        )
+
+    for r in paired or []:
+        if r["metric"] == "wall_s":
+            continue
+        name, unit = measure_name(r["metric"])
+        add(
+            run_env,
+            r["dataset"],
+            "accuracy",
+            measure=name,
+            unit=unit,
+            better=r["better"],
+            statistic="mean",
+            pairs=r["n"],
+            fastwarp=r["mean_a"],
+            ants=r["mean_b"],
+            difference=r["mean_diff"],
+            ci_low=r["ci_low"],
+            ci_high=r["ci_high"],
+            p=r["wilcoxon_p"],
+        )
+    by = {(r["dataset"], r["metric"]): r for r in agreement or []}
+    for (dataset, metric), r in by.items():
+        if metric.startswith("ants_vs_ants_"):
+            continue
+        name, unit = measure_name(metric)
+        other = by.get((dataset, f"ants_vs_ants_{metric}"), {})
+        add(
+            run_env,
+            dataset,
+            "agreement",
+            measure=name,
+            unit=unit,
+            statistic="mean",
+            pairs=r["n"],
+            fastwarp=r["mean"],
+            ants_vs_ants=other.get("mean"),
+        )
+    for r in structures or []:
+        if r.get("group") == "cortical":
+            continue
+        add(
+            run_env,
+            r["dataset"],
+            "Dice per structure",
+            measure=r.get("name") or f"label {r['label']}",
+            better="higher",
+            statistic="mean",
+            pairs=max(r.get("dice_fastwarp_n") or 0, r.get("dice_ants_n") or 0),
+            fastwarp=r.get("dice_fastwarp_mean"),
+            ants=r.get("dice_ants_mean"),
+        )
+    registration = [
+        (name, "s", f, f, f)
+        for f, name in (
+            ("linear_s", "linear stages"),
+            ("syn_s", "SyN stage"),
+            ("total_s", "engine total"),
+            ("wall_s", "wall time"),
+        )
+    ]
+    for row in _timed_rows(reg, ("dataset", "iso_mm", "threads", "engine"), registration):
+        dataset, iso, _ = row.pop("group_key")
+        add(run_env, dataset, "registration time", iso, **row)
+    lin_env = envs.get("linear", run_env)
+    for fit in LINEAR_FITS:
+        fit_rows = [r for r in _of_machine(lin or [], lin_env) if r.get("fit") == fit]
+        name = _FIT_NAMES.get(fit, fit)
+        measures = [
+            (f"{name}: time", "s", "seconds", "seconds", "seconds"),
+            (f"{name}: landmark error", "mm", "landmark_mean_mm", "landmark_mean_mm", ""),
+            (f"{name}: distance to the ANTs fit, mean", "mm", "agreement_mean_mm", "", ""),
+            (f"{name}: distance to the ANTs fit, max", "mm", "agreement_max_mm", "", ""),
+        ]
+        for row in _timed_rows(fit_rows, ("dataset", "iso_mm", "threads", "engine"), measures):
+            dataset, iso, _ = row.pop("group_key")
+            add(lin_env, dataset, "linear fit", iso, **row)
+    post_env = envs.get("post", run_env)
+    for step in POST_STEPS:
+        for fmt in post.FORMATS:
+            step_rows = [
+                r
+                for r in _of_machine(pst or [], post_env)
+                if r.get("step") == step and r.get("format") == fmt
+            ]
+            name = f"{_STEP_NAMES[step]}, .{fmt}"
+            diff = "image_diff_rms_relative" if step == "lanczos_warp" else "field_diff_max_mm"
+            measures = [
+                (f"{name}: time", "s", "fastwarp_s", "ants_s", "ants_s"),
+                (
+                    f"{name}: relative RMS difference"
+                    if step == "lanczos_warp"
+                    else f"{name}: max field difference",
+                    "" if step == "lanczos_warp" else "mm",
+                    diff,
+                    "",
+                    "",
+                ),
+            ]
+            for row in _timed_rows(step_rows, ("dataset", "iso_mm", "threads"), measures):
+                dataset, iso, _ = row.pop("group_key")
+                add(post_env, dataset, "post-processing", iso, **row)
+    return out
+
+
+def _result_value(v: Any) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, float):
+        return "" if math.isnan(v) else f"{v:.6g}"
+    return str(v)
+
+
+def write_result_rows(path: Path, rows: list[dict[str, Any]]) -> None:
+    """Write :func:`result_rows` with the header :data:`RESULT_COLUMNS`."""
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(RESULT_COLUMNS)
+        w.writerows([_result_value(r.get(c)) for c in RESULT_COLUMNS] for r in rows)
+
+
 def _timing_sections(reg: list, lin: list, pst: list) -> list[str]:
     lines: list[str] = []
     if reg:
@@ -575,10 +876,11 @@ def _environments(work: Path) -> dict[str, dict[str, Any]]:
 def report(*, work: Path, recipe_name: str, plot: bool = True, iso_mm: float | None = None) -> Path:
     """Write ``summary.md`` with the accuracy tables (when ``evaluate`` has run) and the timing
     tables, and the CSVs behind them (``paired.csv``, ``agreement_summary.csv``,
-    ``structures.csv``, ``timings.csv``, ``linear.csv``, ``post.csv``; with matplotlib
-    ``summary.png``) under ``<work>/results/<recipe>/``; returns the Markdown path. Timings are
-    taken only from records of the recipe as it is defined now, grouped by registration grid
-    (only ``iso_mm``, if given)."""
+    ``structures.csv``, ``timings.csv``, ``linear.csv``, ``post.csv``, the long-format
+    ``results_rows.csv`` of :func:`result_rows`; with matplotlib ``summary.png``) under
+    ``<work>/results/<recipe>/``; returns the Markdown path. Timings are taken only from records
+    of the recipe as it is defined now, grouped by registration grid (only ``iso_mm``, if
+    given)."""
     folder = work / "results" / recipe_name
     pairs = _read_csv(folder / "pairs.csv")
     rec = recipes.recipe(recipe_name)
@@ -609,6 +911,9 @@ def report(*, work: Path, recipe_name: str, plot: bool = True, iso_mm: float | N
         "",
         *thread_lines(envs),
     ]
+    paired: list[dict[str, Any]] = []
+    agreement: list[dict[str, Any]] = []
+    structures: list[dict[str, Any]] = []
     if pairs:
         paired = paired_table(pairs)
         agreement = agreement_table(_read_csv(folder / "agreement.csv"))
@@ -680,6 +985,19 @@ def report(*, work: Path, recipe_name: str, plot: bool = True, iso_mm: float | N
     _write_csv(folder / "timings.csv", reg)
     _write_csv(folder / "linear.csv", lin)
     _write_csv(folder / "post.csv", pst)
+    write_result_rows(
+        folder / "results_rows.csv",
+        result_rows(
+            recipe_name=recipe_name,
+            envs=envs,
+            paired=paired,
+            agreement=agreement,
+            structures=structures,
+            reg=reg,
+            lin=lin,
+            pst=pst,
+        ),
+    )
     lines += _timing_sections(reg, lin, pst)
     if pairs and plot and _plot(pairs, folder / "summary.png"):
         lines += ["", "![per-pair results](summary.png)"]

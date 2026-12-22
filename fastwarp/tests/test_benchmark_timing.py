@@ -6,6 +6,7 @@ steps with the engines replaced by stubs, and the report's timing tables. No GPU
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 import os
@@ -573,7 +574,7 @@ def test_report_tabulates_the_timings_without_an_evaluation(tmp_path, monkeypatc
     assert "| mindboggle | 2 mm | all cores | fastwarp | 1 |" in md
     lin = "| snsx | 1 mm | not recorded | rigid | 2 / 2 | 1.50 (1.25–1.75) | 20.00 (20.00–20.00) |"
     assert lin + " 15.0x (2 pairs) | 4.00 (4.00–4.00) | 4.20 (4.20–4.20) | 0.30 (0.30–0.30) |" in md
-    both = "| snsx | 1 mm | not recorded | rigid + affine (FastWarp with its preparation) | 2 / 2 |"
+    both = "| snsx | 1 mm | not recorded | rigid + affine, with set-up | 2 / 2 |"
     assert both + " 3.50 (3.25–3.75) | 50.50 (50.25–50.75) | 14.7x (2 pairs) |" in md
     assert (
         "| snsx | 1 mm | not recorded | session preparation | 2 / 0 | 0.50 (0.50–0.50) | n/a |"
@@ -595,10 +596,167 @@ def test_report_tabulates_the_timings_without_an_evaluation(tmp_path, monkeypatc
     out = work / "results" / "cohort"
     assert (out / "timings.csv").is_file() and (out / "linear.csv").is_file()
     assert (out / "post.csv").read_text().startswith("dataset,iso_mm,pair,step,format")
+    header = (out / "results_rows.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert header == ",".join(report.RESULT_COLUMNS)
     only = report.report(work=work, recipe_name="cohort", plot=False, iso_mm=2.0).read_text(
         encoding="utf-8"
     )
     assert "| mindboggle | 2 mm | all cores | fastwarp | 1 |" in only and "| 1 mm |" not in only
+
+
+def test_result_rows_are_one_row_per_dataset_and_measure(tmp_path):
+    env = {
+        "recorded": "2026-12-10T08:52:48+00:00",
+        "platform": "Windows-11-10.0.26300-SP0",
+        "cpu": "13th Gen Intel(R) Core(TM) i9-13900K",
+        "cpu_count": 32,
+        "cpu_count_physical": 24,
+        "threads": "all cores",
+        "fastwarp": "0.3.0",
+        "ants_version": "2.6.5-gfdce4d2",
+        "gpu": {"name": "GPU X", "backend": "Vulkan", "driver": "D"},
+    }
+
+    def reg(pair, engine, wall, **other):
+        fields = {"linear_s": None, "syn_s": None, "total_s": None, "wall_s": wall}
+        row = {"dataset": "snsx", "iso_mm": 1.0, "pair": pair, "engine": engine, **fields}
+        return {**row, **timing.fingerprint(env), **other}
+
+    regs = [
+        reg("a", "fastwarp", 2.0),
+        reg("a", "ants", 200.0),
+        reg("b", "fastwarp", 4.0),
+        reg("b", "ants", 200.0),
+        reg("c", "ants", 999.0, cpu="another cpu"),
+    ]
+    stats = {"better": "lower", "n": 2, "ci_low": -0.2, "ci_high": 0.0, "wilcoxon_p": 0.5}
+    paired = [
+        {"dataset": "snsx", "metric": m, "mean_a": 1.7, "mean_b": 1.8, "mean_diff": -0.1, **stats}
+        for m in ("landmark_mean_mm", "wall_s")
+    ]
+    agreement = [
+        {"dataset": "snsx", "metric": "field_diff_rms_mm", "n": 2, "mean": 0.1},
+        {"dataset": "snsx", "metric": "ants_vs_ants_field_diff_rms_mm", "n": 2, "mean": 0.3},
+    ]
+    structures = [
+        {
+            "dataset": d,
+            "group": g,
+            "label": 1,
+            "name": n,
+            "dice_fastwarp_mean": 0.6,
+            "dice_fastwarp_n": 2,
+            "dice_ants_mean": 0.61,
+            "dice_ants_n": 2,
+        }
+        for d, g, n in (("deep7t", "deep_nuclei", "STN_L"), ("mindboggle", "cortical", ""))
+    ]
+    path = tmp_path / "results_rows.csv"
+    report.write_result_rows(
+        path,
+        report.result_rows(
+            recipe_name="cohort",
+            envs={"run": env},
+            paired=paired,
+            agreement=agreement,
+            structures=structures,
+            reg=regs,
+        ),
+    )
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        rows = {r["measure"]: r for r in reader}
+    assert reader.fieldnames == list(report.RESULT_COLUMNS)
+    assert set(rows) == {"landmark error, mean", "field difference, RMS", "STN_L", "wall time"}
+    acc = rows["landmark error, mean"]
+    assert acc["group"] == "accuracy" and acc["unit"] == "mm" and acc["grid_mm"] == "1"
+    assert (acc["fastwarp"], acc["ants"], acc["difference"], acc["p"]) == (
+        "1.7",
+        "1.8",
+        "-0.1",
+        "0.5",
+    )
+    assert acc["cpu"] == "13th Gen Intel Core i9-13900K" and acc["cpu_cores"] == "24"
+    assert (acc["os"], acc["date"], acc["ants_version"]) == ("Windows 11", "2026-12-10", "2.6.5")
+    assert acc["ants_build"] == "gfdce4d2"
+    agr = rows["field difference, RMS"]
+    assert (agr["group"], agr["fastwarp"], agr["ants"], agr["ants_vs_ants"]) == (
+        "agreement",
+        "0.1",
+        "",
+        "0.3",
+    )
+    stn = rows["STN_L"]
+    assert stn["group"] == "Dice per structure" and stn["grid_mm"] == "" and stn["ants"] == "0.61"
+    wall = rows["wall time"]
+    assert (wall["group"], wall["statistic"], wall["pairs"]) == ("registration time", "median", "2")
+    assert (wall["fastwarp"], wall["ants"], wall["speedup"]) == ("3", "200", "75")
+
+
+def test_result_rows_of_linear_fits_and_post_processing(tmp_path):
+    env = {"cpu": "test cpu", "threads": "all cores", "fastwarp": "0.3.0", "gpu": {"name": "G"}}
+    fp = timing.fingerprint(env)
+    base = {"dataset": "snsx", "iso_mm": 1.0, **fp}
+    lin = [
+        {**base, "pair": p, "engine": "fastwarp", "fit": "rigid", "seconds": s}
+        | {"landmark_mean_mm": 4.0, "agreement_mean_mm": 0.3, "agreement_max_mm": 0.9}
+        for p, s in (("a", 1.0), ("b", 2.0))
+    ]
+    lin += [
+        {**base, "pair": p, "engine": "ants", "fit": "rigid", "seconds": 20.0}
+        | {"landmark_mean_mm": 4.2}
+        for p in ("a", "b")
+    ]
+    lin.append({**base, "pair": "a", "engine": "fastwarp", "fit": "multistart", "seconds": 4.0})
+    lin.append(
+        {**base, "pair": "c", "engine": "ants", "fit": "rigid", "seconds": 999.0} | {"cpu": "x"}
+    )
+    post_base = {**base, "dataset": "mindboggle", "format": "nii", "fastwarp_s": 0.5}
+    pst = [
+        {**post_base, "pair": p, "step": "forward_field", "ants_s": a, "field_diff_max_mm": 0.01}
+        for p, a in (("a", 5.0), ("b", 2.5))
+    ]
+    pst.append(
+        {**post_base, "pair": "a", "step": "lanczos_warp", "ants_s": 2.0}
+        | {"image_diff_rms_relative": 1e-6}
+    )
+    path = tmp_path / "results_rows.csv"
+    rows = report.result_rows(recipe_name="cohort", envs={"run": env}, lin=lin, pst=pst)
+    report.write_result_rows(path, rows)
+    with open(path, newline="", encoding="utf-8") as f:
+        got = {r["measure"]: r for r in csv.DictReader(f)}
+    rigid = got["rigid: time"]
+    assert (rigid["group"], rigid["unit"], rigid["statistic"]) == ("linear fit", "s", "median")
+    assert (rigid["fastwarp"], rigid["ants"], rigid["speedup"], rigid["pairs"]) == (
+        "1.5",
+        "20",
+        "15",
+        "2",
+    )
+    landmarks = got["rigid: landmark error"]
+    assert (landmarks["fastwarp"], landmarks["ants"], landmarks["speedup"]) == ("4", "4.2", "")
+    assert got["rigid: distance to the ANTs fit, mean"]["fastwarp"] == "0.3"
+    assert got["rigid: distance to the ANTs fit, max"]["fastwarp"] == "0.9"
+    multi = got["rigid multi-start: time"]
+    assert (multi["fastwarp"], multi["ants"], multi["speedup"], multi["pairs"]) == (
+        "4",
+        "",
+        "",
+        "1",
+    )
+    fwd = got["forward field (compose), .nii: time"]
+    assert (fwd["group"], fwd["dataset"], fwd["grid_mm"]) == ("post-processing", "mindboggle", "1")
+    assert (fwd["fastwarp"], fwd["ants"], fwd["speedup"]) == ("0.5", "3.75", "7.5")
+    assert got["forward field (compose), .nii: max field difference"]["fastwarp"] == "0.01"
+    lanczos = got["Lanczos re-warp, .nii: relative RMS difference"]
+    assert (lanczos["fastwarp"], lanczos["unit"]) == ("1e-06", "")
+
+
+def test_os_name_is_system_and_release():
+    assert report.os_name("Windows-11-10.0.26300-SP0") == "Windows 11"
+    assert report.os_name("Linux-6.8.0-45-generic-x86_64-with-glibc2.39") == "Linux 6.8.0"
+    assert report.os_name("macOS-15.1-arm64-arm-64bit") == "macOS 15.1"
+    assert report.os_name(None) == ""
 
 
 def test_report_refuses_an_empty_work_folder(tmp_path):
@@ -821,6 +979,35 @@ def test_physical_cores_from_cpuinfo():
     text = "".join(block.format(i, i // 4, i % 2) for i in range(8))
     assert run.physical_cores_in_cpuinfo(text) == 4
     assert run.physical_cores_in_cpuinfo("processor : 0\n") is None
+
+
+def test_windows_cpu_parsing():
+    text = "Intel(R) Core(TM) Ultra 7 265K|20\r\n"
+    assert run.parse_windows_cpus(text) == ("Intel(R) Core(TM) Ultra 7 265K", 20)
+    two = "AMD EPYC 7763  64-Core Processor |64\nAMD EPYC 7763  64-Core Processor |64\n"
+    assert run.parse_windows_cpus(two) == ("AMD EPYC 7763 64-Core Processor", 128)
+    assert run.parse_windows_cpus("") == (None, None)
+    assert run.parse_windows_cpus("garbage\nname|x\n") == ("name", None)
+
+
+def test_plot_draws_only_panels_with_data(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    import matplotlib.pyplot as plt
+
+    seen = []
+    real = plt.subplots
+
+    def spy(*args, **kwargs):
+        fig, axes = real(*args, **kwargs)
+        seen.append(axes.size)
+        return fig, axes
+
+    pairs = [
+        {"dataset": "a", "engine": e, "dice_x": "0.5", "dice_y": ""} for e in ("fastwarp", "ants")
+    ] + [{"dataset": "b", "engine": e, "dice_x": "", "dice_y": "0.7"} for e in ("fastwarp", "ants")]
+    monkeypatch.setattr(plt, "subplots", spy)
+    assert report._plot(pairs, tmp_path / "s.png")
+    assert seen == [2]
 
 
 def test_timings_of_different_thread_settings_stay_apart():
