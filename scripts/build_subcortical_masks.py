@@ -17,8 +17,10 @@ import hashlib
 import http.client
 import io
 import os
+import ssl
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -46,6 +48,8 @@ MASSP_ARTICLE = "doi:10.21942/uva.27291579.v2"
 MASSP_URL = "https://ndownloader.figshare.com/files/{id}"
 ALLOWED_HOSTS = ("figshare.com", "scw.cloud", "amazonaws.com")
 MAX_DOWNLOAD = 16 * 1024 * 1024
+RETRY_DELAYS_S = (2, 10, 30)
+RETRY_STATUS = (408, 429)
 MASSP_FILES = {
     "tha_hem-l": (
         50077743,
@@ -129,21 +133,42 @@ def allowed(url: str) -> bool:
     )
 
 
+class UnexpectedHost(urllib.error.URLError):
+    pass
+
+
 class PinnedRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not allowed(newurl):
-            raise urllib.error.URLError(f"redirect to an unexpected host: {newurl}")
+            raise UnexpectedHost(f"redirect to an unexpected host: {newurl}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def transient(e: Exception) -> bool:
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500 or e.code in RETRY_STATUS
+    reason = getattr(e, "reason", None)
+    return not isinstance(e, UnexpectedHost) and not isinstance(
+        reason, ssl.SSLCertVerificationError
+    )
+
+
 def download(url: str) -> bytes:
-    print(f"downloading {url}", file=sys.stderr)
     opener = urllib.request.build_opener(PinnedRedirects)
-    try:
-        with opener.open(url, timeout=120) as r:
-            raw = r.read(MAX_DOWNLOAD + 1)
-    except (OSError, http.client.HTTPException) as e:
-        raise SystemExit(f"error: download failed: {url}: {e}") from e
+    for delay in (*RETRY_DELAYS_S, None):
+        print(f"downloading {url}", file=sys.stderr)
+        try:
+            with opener.open(url, timeout=120) as r:
+                raw = r.read(MAX_DOWNLOAD + 1)
+                size = r.headers.get("Content-Length")
+            if size is not None and len(raw) < min(int(size), MAX_DOWNLOAD + 1):
+                raise http.client.IncompleteRead(raw, int(size) - len(raw))
+            break
+        except (OSError, http.client.HTTPException) as e:
+            if delay is None or not transient(e):
+                raise SystemExit(f"error: download failed: {url}: {e}") from e
+            print(f"retrying in {delay} s: {e}", file=sys.stderr)
+            time.sleep(delay)
     if len(raw) > MAX_DOWNLOAD:
         raise SystemExit(
             f"error: download failed: {url}: larger than {MAX_DOWNLOAD} bytes"

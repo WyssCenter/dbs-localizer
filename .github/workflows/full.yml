@@ -279,12 +279,33 @@ jobs:
           DBSLOC_GPU_ALLOW_SOFTWARE: "1"
         run: ./target/release/dbsloc gpu probe --json || true
 
+      - name: Restore the MASSP atlas files
+        id: massp
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/dbsloc/cache/massp2
+          key: massp2-${{ hashFiles('scripts/build_subcortical_masks.py') }}
+
       - name: Pytest
         env:
           DBSLOC_REQUIRE_MASSP: "1"
         run: >-
           uv run pytest --durations=20 --ignore=tests/test_e2e_synthetic.py --ignore=tests/test_e2e_synthetic_wgpu.py
           --ignore=tests/test_e2e_brainshift_synthetic.py --ignore=tests/test_e2e_refine_synthetic.py
+
+      - name: Check that all MASSP atlas files were downloaded
+        id: massp-files
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.massp.outputs.cache-hit != 'true' }}
+        run: |
+          count=$(find ~/.cache/dbsloc/cache/massp2 -name '*.nii.gz' 2>/dev/null | wc -l) || true
+          if [ "$count" -eq 8 ]; then echo "complete=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Save the MASSP atlas files
+        if: ${{ !cancelled() && steps.massp-files.outputs.complete == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/dbsloc/cache/massp2
+          key: ${{ steps.massp.outputs.cache-primary-key }}
 
       - name: Upload the recorded values
         if: ${{ !cancelled() }}
