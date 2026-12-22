@@ -1,24 +1,12 @@
 # Project
 
-Wyss DBS Localizer is developed in the open on
-[GitHub](https://github.com/WyssCenter/dbs-localizer).
-
-Its registration engine, [FastWarp](https://github.com/WyssCenter/fastwarp) ([documentation](https://fastwarp.readthedocs.io)), is a separate Apache-2.0 project that runs the ANTs rigid, affine and SyN registration on the GPU. It lives in this repository under `fastwarp/` and is also published on its own as a Python package and command line interface.
-
-```{include} ../README.md
-:start-after: <!-- docs:ack -->
-:end-before: <!-- /docs:ack -->
-```
+FastWarp is developed in the open on [GitHub](https://github.com/WyssCenter/fastwarp). It is
+maintained by Richard Köhler ([@richardkoehler](https://github.com/richardkoehler)) and Jan
+Philipp Payonk ([@JPPayonk](https://github.com/JPPayonk)). Support is given on a best-effort
+basis through [GitHub issues](https://github.com/WyssCenter/fastwarp/issues).
 
 ::::{grid} 1 2 3 3
 :gutter: 3
-
-:::{grid-item-card} {fas}`life-ring` Getting help
-:link: support
-:link-type: doc
-
-Questions, bug reports and the session log.
-:::
 
 :::{grid-item-card} {fas}`clock-rotate-left` Changelog
 :link: changelog
@@ -27,25 +15,32 @@ Questions, bug reports and the session log.
 What changed in each release.
 :::
 
-:::{grid-item-card} {fas}`quote-left` Citing
-:link: citing
-:link-type: doc
-
-How to cite the software and the methods it builds on.
-:::
-
-:::{grid-item-card} {fas}`scale-balanced` Licences and notices
-:link: licence
-:link-type: doc
-
-GPL-3.0-only, the parts under other licences, and the third-party notices.
-:::
-
 :::{grid-item-card} {fas}`code-pull-request` Contributing
 :link: contributing
 :link-type: doc
 
-Building from source, tests, checks and proposing a change.
+Asking questions, reporting bugs, and submitting changes.
+:::
+
+:::{grid-item-card} {fas}`quote-left` Citing FastWarp
+:link: citing
+:link-type: doc
+
+How to cite the software in a paper.
+:::
+
+:::{grid-item-card} {fas}`scale-balanced` Licence
+:link: licence
+:link-type: doc
+
+Apache License 2.0, the notices of ANTs and ITK, and the record of ported files.
+:::
+
+:::{grid-item-card} {fas}`shield-halved` Security policy
+:link: security
+:link-type: doc
+
+How to report a vulnerability privately.
 :::
 
 :::{grid-item-card} {fas}`handshake` Code of conduct
@@ -55,23 +50,23 @@ Building from source, tests, checks and proposing a change.
 The rules for taking part.
 :::
 
-:::{grid-item-card} {fas}`tag` Releasing
-:link: RELEASING
+:::{grid-item-card} {fas}`diagram-project` Related projects
+:link: related
 :link-type: doc
 
-How the maintainers cut a release and what each release asset is.
+ANTs, ANTsPy, ITK, wgpu, Lead-DBS and Wyss DBS Localizer.
 :::
 ::::
 
 ```{toctree}
 :hidden:
 
-support
 changelog
+contributing
 citing
 licence
-LICENSING
-contributing
+THIRD_PARTY_PORTS
+security
 code-of-conduct
-RELEASING
+related
 ```

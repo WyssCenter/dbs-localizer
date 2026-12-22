@@ -1,59 +1,39 @@
 # Builds the Sphinx documentation the way Read the Docs does (.readthedocs.yaml), warnings as
-# errors, after checking docs/conf.py with the locked ruff and that docs/requirements.txt is the
-# export of uv.lock. The link check depends on every linked site, so it runs weekly and on demand only.
-name: Docs
+# errors. The link check depends on every linked site, so it runs weekly and on demand only.
+name: docs
 
 on:
   push:
     branches: [main]
     paths:
       - "docs/**"
-      - "README.md"
+      - "python/fastwarp/**"
       - "CHANGELOG.md"
       - "CODE_OF_CONDUCT.md"
       - "CONTRIBUTING.md"
+      - "SECURITY.md"
       - "LICENSE"
       - "NOTICE"
       - "Cargo.toml"
       - "pyproject.toml"
-      - "uv.lock"
-      - "crates/dbsloc-viz/assets/**"
-      - "specs/**"
-      - ".github/**"
-      - "AGENTS.md"
-      - "TRADEMARKS.md"
-      - "REUSE.toml"
-      - "LICENSES/**"
-      - "deny.toml"
-      - "rust-toolchain.toml"
       - ".readthedocs.yaml"
       - ".github/workflows/docs.yml"
   pull_request:
-    branches: [main]
     paths:
       - "docs/**"
-      - "README.md"
+      - "python/fastwarp/**"
       - "CHANGELOG.md"
       - "CODE_OF_CONDUCT.md"
       - "CONTRIBUTING.md"
+      - "SECURITY.md"
       - "LICENSE"
       - "NOTICE"
       - "Cargo.toml"
       - "pyproject.toml"
-      - "uv.lock"
-      - "crates/dbsloc-viz/assets/**"
-      - "specs/**"
-      - ".github/**"
-      - "AGENTS.md"
-      - "TRADEMARKS.md"
-      - "REUSE.toml"
-      - "LICENSES/**"
-      - "deny.toml"
-      - "rust-toolchain.toml"
       - ".readthedocs.yaml"
       - ".github/workflows/docs.yml"
   schedule:
-    - cron: "17 5 * * 1"
+    - cron: "41 4 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -65,53 +45,33 @@ concurrency:
 
 jobs:
   html:
-    name: HTML build
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          version: "0.13.6"
-
-      - name: Ruff on docs/conf.py
-        run: |
-          uv run --locked --only-group dev ruff check docs/conf.py
-          uv run --locked --only-group dev ruff format --check docs/conf.py
-
-      - name: docs/requirements.txt matches uv.lock
-        run: |
-          uv export --locked --only-group docs --no-emit-project --format requirements-txt -o docs/requirements.txt
-          git diff --exit-code docs/requirements.txt
-
+          python-version: "3.13"
       - name: Install the pinned documentation requirements
         run: |
-          uv venv --python 3.14 "$RUNNER_TEMP/docs-venv"
-          uv pip install --python "$RUNNER_TEMP/docs-venv" --require-hashes --only-binary :all: -r docs/requirements.txt
-
-      - run: '"$RUNNER_TEMP/docs-venv/bin/python" -m sphinx -W --keep-going -b html docs "$RUNNER_TEMP/html"'
+          python -m pip install --require-hashes --only-binary :all: -r docs/requirements.txt
+      - run: python -m sphinx -W --keep-going -b html docs "$RUNNER_TEMP/html"
 
   linkcheck:
-    name: Link check
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          version: "0.13.6"
-
+          python-version: "3.13"
       - name: Install the pinned documentation requirements
         run: |
-          uv venv --python 3.14 "$RUNNER_TEMP/docs-venv"
-          uv pip install --python "$RUNNER_TEMP/docs-venv" --require-hashes --only-binary :all: -r docs/requirements.txt
-
-      - run: '"$RUNNER_TEMP/docs-venv/bin/python" -m sphinx -W --keep-going -b linkcheck docs "$RUNNER_TEMP/linkcheck"'
+          python -m pip install --require-hashes --only-binary :all: -r docs/requirements.txt
+      - run: python -m sphinx -W --keep-going -b linkcheck docs "$RUNNER_TEMP/linkcheck"

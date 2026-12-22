@@ -1,409 +1,592 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # SPDX-FileCopyrightText: 2026 Wyss Center for Bio and Neuroengineering
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
+#
+# Installs the fastwarp command line from a GitHub release (Linux and macOS). See --help.
 
-# Wyss DBS Localizer installer script (Linux, macOS)
-# Installs the release under
-#   $INSTALL_DIR/lib/dbsloc/{bin,resources}
-# with launchers for every executable in $INSTALL_DIR/bin. The executables locate
-# resources/ next to their own directory, so the release layout is kept intact.
-# Run from an extracted release archive it installs that folder (no download);
-# otherwise it downloads the latest release archive. -u removes an installation.
+set -eu
 
-set -euo pipefail
+INSTALLER_VERSION="@FASTWARP_VERSION@"
+SHA256_X86_64_LINUX="@FASTWARP_SHA256_x86_64-unknown-linux-gnu@"
+SHA256_AARCH64_LINUX="@FASTWARP_SHA256_aarch64-unknown-linux-gnu@"
+SHA256_AARCH64_MACOS="@FASTWARP_SHA256_aarch64-apple-darwin@"
+SHA256_X86_64_MACOS="@FASTWARP_SHA256_x86_64-apple-darwin@"
+REPO_URL="https://github.com/WyssCenter/fastwarp"
+MARKER="# fastwarp-installer"
+MIN_GLIBC="2.28"
+MIN_MACOS="11.0"
+NL='
+'
 
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+usage() {
+    cat <<EOF
+fastwarp installer ${INSTALLER_VERSION}
 
-# Defaults
-INSTALL_DIR="${DBSLOC_INSTALL_DIR:-$HOME/.local}"
+Downloads the fastwarp command line from ${REPO_URL}/releases, checks its
+SHA-256 and installs it without administrator rights. The installer of a
+release holds the SHA-256 of that release's archives and checks the download
+against it; for another version it uses the release's .sha256 file.
 
-RELEASE_TAG="${DBSLOC_RELEASE_TAG:-}"
-LOCAL_ARCHIVE=""
-UNINSTALL=0
-EXPLICIT_SOURCE=0
+Usage: fastwarp-installer.sh [options]
 
-# Parse arguments
-while getopts ":d:v:a:u" opt; do
-  case $opt in
-    d) INSTALL_DIR="$OPTARG" ;;
-    v) RELEASE_TAG="$OPTARG"; EXPLICIT_SOURCE=1 ;;
-    a) LOCAL_ARCHIVE="$OPTARG"; EXPLICIT_SOURCE=1 ;;
-    u) UNINSTALL=1 ;;
-    *) echo "Usage: $0 [-d install_dir] [-v tag] [-a archive] [-u]" >&2; exit 1 ;;
-  esac
-done
+Options:
+  --version VERSION  release to install, for example 0.2.0
+                     (default: ${INSTALLER_VERSION}, the release this script belongs to)
+  --dir DIR          install into DIR (default: \$XDG_BIN_HOME, else ~/.local/bin)
+  --no-modify-path   do not add DIR to PATH in your shell profiles
+  --uninstall        remove fastwarp from DIR and the PATH lines this installer added
+                     (it writes DIR/.fastwarp-installer to know what it added)
+  -h, --help         show this help
 
-case "$INSTALL_DIR" in
-  /*) ;;
-  *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;;
-esac
+Environment:
+  FASTWARP_VERSION         same as --version
+  FASTWARP_INSTALL_DIR     same as --dir
+  FASTWARP_NO_MODIFY_PATH  set to 1 for --no-modify-path
+  FASTWARP_DOWNLOAD_URL    download from this folder instead of the GitHub
+                           release (https:// or file://; http:// only with the
+                           checksum held in the installer, or from localhost)
 
-BIN_DIR="$INSTALL_DIR/bin"
-LIB_DIR="$INSTALL_DIR/lib/dbsloc"
-RESOURCES_DIR="$LIB_DIR/resources"
-EXECUTABLES="dbs-localizer dbsloc"
-STALE_EXECUTABLES="dbsloc_scene3d dbsloc_checkreg dbsloc_gencheckregpair"
-DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
-DESKTOP_FILE="$DATA_HOME/applications/dbs-localizer.desktop"
-ICON_FILE="$DATA_HOME/icons/hicolor/256x256/apps/dbs-localizer.png"
-
-# Folder holding this script when it is run from a file (not piped into bash)
-SCRIPT_DIR=""
-if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
-  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-fi
-
-remove_launchers() {
-  for exe in "$@"; do
-    launcher="$BIN_DIR/$exe"
-    if [ -L "$launcher" ]; then
-      case "$(readlink "$launcher")" in
-        "$LIB_DIR"/*) rm -f "$launcher"; echo "Removed $launcher" ;;
-      esac
-    elif [ -f "$launcher" ] && grep -qF "exec \"$LIB_DIR/" "$launcher" 2>/dev/null; then
-      rm -f "$launcher"
-      echo "Removed $launcher"
-    fi
-  done
+Unless DIR is on PATH already or --no-modify-path is given, the installer adds
+DIR to PATH in ~/.profile and in the profile of your shell (~/.bashrc,
+~/.bash_profile, ~/.zshrc, fish conf.d). Each line it adds ends in
+'${MARKER}'; --uninstall removes them.
+EOF
 }
 
-# Uninstall: remove the installed release, our launchers, the menu entry and the icon
-if [ "$UNINSTALL" = 1 ]; then
-  remove_launchers $EXECUTABLES $STALE_EXECUTABLES
-  if [ -e "$LIB_DIR" ]; then
-    rm -rf "$LIB_DIR"
-    echo "Removed $LIB_DIR"
-  fi
-  if [ -f "$DESKTOP_FILE" ] && grep -qF "$BIN_DIR/dbs-localizer" "$DESKTOP_FILE"; then
-    for f in "$DESKTOP_FILE" "$ICON_FILE"; do
-      if [ -e "$f" ]; then
-        rm -f "$f"
-        echo "Removed $f"
-      fi
-    done
-  fi
-  if command -v update-desktop-database >/dev/null 2>&1 && [ -d "$(dirname "$DESKTOP_FILE")" ]; then
-    update-desktop-database "$(dirname "$DESKTOP_FILE")" >/dev/null 2>&1 || true
-  fi
-  if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d "$DATA_HOME/icons/hicolor" ]; then
-    gtk-update-icon-cache -q -t "$DATA_HOME/icons/hicolor" >/dev/null 2>&1 || true
-  fi
-  echo -e "${GREEN}Uninstalled.${NC}"
-  exit 0
-fi
-
-# Detect platform and CPU architecture
-PLATFORM="unknown"
-ARCH="$(uname -m)"
-case "$(uname -s)" in
-  Linux*)
-    PLATFORM="linux"
-    case "$ARCH" in
-      x86_64|amd64) ;;
-      *)
-        echo -e "${RED}Unsupported CPU architecture on Linux: $ARCH (the release is built for x86_64 only).${NC}" >&2
-        exit 1 ;;
-    esac ;;
-  Darwin*)
-    PLATFORM="mac"
-    case "$ARCH" in
-      arm64|aarch64) ;;
-      *)
-        if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" != "1" ]; then
-          echo -e "${RED}Unsupported CPU architecture on macOS: $ARCH (the release is built for Apple silicon, arm64, only).${NC}" >&2
-          exit 1
-        fi ;;
-    esac ;;
-  CYGWIN*|MINGW*|MSYS*)
-    echo -e "${RED}Windows is not installed with this script.${NC}" >&2
-    echo "Download dbs-localizer-setup.exe from https://github.com/WyssCenter/dbs-localizer/releases" >&2
-    echo "and run it; no administrator rights needed." >&2
-    exit 1 ;;
-  *) echo -e "${RED}Unsupported platform: $(uname -s)${NC}" >&2; exit 1 ;;
-esac
-
-echo -e "${GREEN}Detected platform: $PLATFORM ($ARCH)${NC}"
-
-# Download, verify and extract Wyss DBS Localizer
-ARCHIVE_NAME="dbsloc-$PLATFORM.tar.gz"
-REPO="WyssCenter/dbs-localizer"
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dbsloc-install.XXXXXX")"
-STAGE_DIR=""
-cleanup() {
-  rm -rf "$WORK_DIR"
-  if [ -n "$STAGE_DIR" ]; then
-    rm -rf "$STAGE_DIR"
-  fi
+say() {
+    printf '%s\n' "$*"
 }
-trap cleanup EXIT
+
+err() {
+    printf 'fastwarp-installer: error: %s\n' "$*" >&2
+    exit 1
+}
+
+version_ge() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        na = split(a, x, "."); nb = split(b, y, ".");
+        n = (na > nb) ? na : nb;
+        for (i = 1; i <= n; i++) {
+            p = (i <= na) ? x[i] + 0 : 0; q = (i <= nb) ? y[i] + 0 : 0;
+            if (p > q) exit 0;
+            if (p < q) exit 1;
+        }
+        exit 0
+    }'
+}
+
+detect_target() {
+    os=$(uname -s)
+    arch=$(uname -m)
+    case "$os" in
+        Linux)
+            if ldd --version 2>&1 | grep -qi musl; then
+                err "musl-based Linux (for example Alpine) is not supported; the release is built for glibc ${MIN_GLIBC} or later"
+            fi
+            glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}') || glibc=
+            [ -n "$glibc" ] || err "could not find the glibc version (getconf GNU_LIBC_VERSION); the release needs glibc ${MIN_GLIBC} or later"
+            version_ge "$glibc" "$MIN_GLIBC" || err "glibc $glibc is too old; the release needs glibc ${MIN_GLIBC} or later"
+            case "$arch" in
+                x86_64 | amd64) target=x86_64-unknown-linux-gnu ;;
+                aarch64 | arm64) target=aarch64-unknown-linux-gnu ;;
+                *) err "unsupported CPU architecture on Linux: $arch (supported: x86_64, aarch64)" ;;
+            esac
+            ;;
+        Darwin)
+            macos=$(sw_vers -productVersion 2>/dev/null) || macos=
+            if [ -n "$macos" ]; then
+                version_ge "$macos" "$MIN_MACOS" || err "macOS $macos is too old; the release needs macOS ${MIN_MACOS} or later"
+            fi
+            if [ "$arch" = x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
+                arch=arm64
+            fi
+            case "$arch" in
+                arm64 | aarch64) target=aarch64-apple-darwin ;;
+                x86_64) target=x86_64-apple-darwin ;;
+                *) err "unsupported CPU architecture on macOS: $arch (supported: arm64, x86_64)" ;;
+            esac
+            ;;
+        MINGW* | MSYS* | CYGWIN* | Windows_NT)
+            err "this installer is for Linux and macOS; on Windows use fastwarp-installer.ps1"
+            ;;
+        *)
+            err "unsupported operating system: $os (supported: Linux, macOS)"
+            ;;
+    esac
+}
+
+have() {
+    command -v "$1" >/dev/null 2>&1
+}
 
 download() {
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$1" -o "$2"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$2" "$1"
-  else
-    echo -e "${RED}Neither curl nor wget found. Cannot download.${NC}" >&2
-    exit 1
-  fi
-}
-
-# Prints the API URL of the release asset called $2 found in the release JSON file $1
-asset_api_url() {
-  tr -d '\n' < "$1" \
-    | grep -oE '"(url|name)": *"[^"]*"' \
-    | awk -v want="$2" '
-        /^"url"/ { u = $0; sub(/^"url": *"/, "", u); sub(/"$/, "", u); cur = (u ~ /\/releases\/assets\/[0-9]+$/) ? u : ""; next }
-        /^"name"/ { n = $0; sub(/^"name": *"/, "", n); sub(/"$/, "", n); if (cur != "" && n == want) { print cur; exit } cur = "" }'
-}
-
-# curl with the token passed through stdin so it never shows up in a process list
-api_curl() {
-  printf 'header = "Authorization: Bearer %s"\n' "$API_TOKEN" | curl -fsSL -K - \
-    -H "X-GitHub-Api-Version: 2022-11-28" "$@"
-}
-
-download_with_gh() {
-  gh release download ${RELEASE_TAG:+"$RELEASE_TAG"} --repo "$REPO" \
-    --pattern "$ARCHIVE_NAME" --pattern "$ARCHIVE_NAME.sha256" --dir "$WORK_DIR"
-}
-
-download_with_token() {
-  local api="https://api.github.com/repos/$REPO/releases"
-  if [ -n "$RELEASE_TAG" ]; then api="$api/tags/$RELEASE_TAG"; else api="$api/latest"; fi
-  api_curl -H "Accept: application/vnd.github+json" "$api" -o "$WORK_DIR/release.json" || return 1
-  local name url
-  for name in "$ARCHIVE_NAME" "$ARCHIVE_NAME.sha256"; do
-    url="$(asset_api_url "$WORK_DIR/release.json" "$name")"
-    [ -n "$url" ] || return 1
-    api_curl -H "Accept: application/octet-stream" "$url" -o "$WORK_DIR/$name" || return 1
-  done
-}
-
-download_anonymously() {
-  local base="https://github.com/$REPO/releases/latest/download"
-  if [ -n "$RELEASE_TAG" ]; then base="https://github.com/$REPO/releases/download/$RELEASE_TAG"; fi
-  download "$base/$ARCHIVE_NAME" "$WORK_DIR/$ARCHIVE_NAME" \
-    && download "$base/$ARCHIVE_NAME.sha256" "$WORK_DIR/$ARCHIVE_NAME.sha256"
-}
-
-USE_LOCAL_DIR=0
-if [ "$EXPLICIT_SOURCE" = 0 ] && [ -n "$SCRIPT_DIR" ] \
-   && [ -f "$SCRIPT_DIR/bin/dbsloc" ] && [ -d "$SCRIPT_DIR/resources" ]; then
-  USE_LOCAL_DIR=1
-fi
-
-if [ "$USE_LOCAL_DIR" = 1 ]; then
-  echo -e "${YELLOW}Installing from $SCRIPT_DIR${NC}"
-elif [ -n "$LOCAL_ARCHIVE" ]; then
-  if [ ! -f "$LOCAL_ARCHIVE" ] || [ ! -f "$LOCAL_ARCHIVE.sha256" ]; then
-    echo -e "${RED}Archive or checksum file not found: $LOCAL_ARCHIVE and $LOCAL_ARCHIVE.sha256 must both exist.${NC}" >&2
-    exit 1
-  fi
-  cp "$LOCAL_ARCHIVE" "$WORK_DIR/$ARCHIVE_NAME"
-  cp "$LOCAL_ARCHIVE.sha256" "$WORK_DIR/$ARCHIVE_NAME.sha256"
-else
-  echo -e "${YELLOW}Downloading Wyss DBS Localizer for $PLATFORM...${NC}"
-  API_TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
-  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    DOWNLOAD_FUNCTION=download_with_gh
-  elif [ -n "$API_TOKEN" ] && command -v curl >/dev/null 2>&1; then
-    DOWNLOAD_FUNCTION=download_with_token
-  else
-    DOWNLOAD_FUNCTION=download_anonymously
-  fi
-  if ! "$DOWNLOAD_FUNCTION"; then
-    echo -e "${RED}Download failed. Check the network connection, or download $ARCHIVE_NAME from${NC}" >&2
-    echo "  https://github.com/$REPO/releases in a web browser, then:" >&2
-    echo "  tar -xzf $ARCHIVE_NAME && ./dbsloc-$PLATFORM/install.sh" >&2
-    exit 1
-  fi
-fi
-
-if [ "$USE_LOCAL_DIR" = 0 ]; then
-  echo -e "${YELLOW}Verifying the checksum...${NC}"
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$WORK_DIR" && sha256sum -c "$ARCHIVE_NAME.sha256")
-  elif command -v shasum >/dev/null 2>&1; then
-    (cd "$WORK_DIR" && shasum -a 256 -c "$ARCHIVE_NAME.sha256")
-  else
-    echo -e "${RED}Neither sha256sum nor shasum found. Cannot verify the download.${NC}" >&2
-    exit 1
-  fi
-fi
-
-mkdir -p "$INSTALL_DIR/lib" "$BIN_DIR"
-STAGE_DIR="$(mktemp -d "$INSTALL_DIR/lib/.dbsloc-new.XXXXXX")"
-NEW_DIR="$STAGE_DIR/dbsloc-$PLATFORM"
-if [ "$USE_LOCAL_DIR" = 1 ]; then
-  echo -e "${YELLOW}Copying...${NC}"
-  cp -a "$SCRIPT_DIR" "$NEW_DIR"
-else
-  echo -e "${YELLOW}Extracting...${NC}"
-  tar -xzf "$WORK_DIR/$ARCHIVE_NAME" -C "$STAGE_DIR"
-fi
-if [ ! -d "$NEW_DIR/bin" ] || [ ! -d "$NEW_DIR/resources" ]; then
-  echo -e "${RED}Unexpected archive layout: expected dbsloc-$PLATFORM/{bin,resources}${NC}" >&2
-  exit 1
-fi
-chmod +x "$NEW_DIR/bin/"* || true
-chmod +x "$NEW_DIR/resources/ants/$PLATFORM/"* "$NEW_DIR/resources/dcm2niix/$PLATFORM/"* 2>/dev/null || true
-if [ "$PLATFORM" = "mac" ] && command -v xattr >/dev/null 2>&1; then
-  xattr -dr com.apple.quarantine "$NEW_DIR" >/dev/null 2>&1 || true
-fi
-
-# Verify the new release before replacing the installed one
-echo -e "${YELLOW}Verifying the new release...${NC}"
-for exe in dbsloc dbs-localizer; do
-  if [ ! -x "$NEW_DIR/bin/$exe" ]; then
-    echo -e "${RED}❌ $exe missing from the release archive${NC}" >&2
-    exit 1
-  fi
-done
-if ! "$NEW_DIR/bin/dbsloc" --version; then
-  echo -e "${RED}❌ dbsloc from the release archive does not run on this machine${NC}" >&2
-  exit 1
-fi
-if [ "$PLATFORM" = "linux" ] && command -v ldd >/dev/null 2>&1; then
-  MISSING="$(ldd "$NEW_DIR/bin/dbs-localizer" 2>/dev/null | awk '/not found/ {print $1}' | sort -u | tr '\n' ' ' || true)"
-  if [ -n "$MISSING" ]; then
-    echo -e "${YELLOW}⚠ dbs-localizer (the GUI) needs shared libraries this system does not have: $MISSING${NC}" >&2
-    if command -v pacman >/dev/null 2>&1; then
-      echo -e "${YELLOW}  Arch Linux: sudo pacman -S --needed gtk3 vulkan-icd-loader libxkbcommon fontconfig${NC}" >&2
-    elif command -v apt-get >/dev/null 2>&1; then
-      echo -e "${YELLOW}  Debian / Ubuntu: sudo apt-get install libgtk-3-0 libvulkan1 libxkbcommon0 fontconfig${NC}" >&2
-    elif command -v dnf >/dev/null 2>&1; then
-      echo -e "${YELLOW}  Fedora: sudo dnf install gtk3 vulkan-loader libxkbcommon fontconfig${NC}" >&2
-    fi
-    echo -e "${YELLOW}  The command line tool dbsloc works without them; the GUI will not start until they are installed.${NC}" >&2
-  fi
-fi
-NEW_ANT_REG="$NEW_DIR/resources/ants/$PLATFORM/antsRegistration"
-if [ ! -x "$NEW_ANT_REG" ] || ! "$NEW_ANT_REG" --version >/dev/null 2>&1; then
-  echo -e "${RED}❌ Bundled ANTs missing or not runnable: $NEW_ANT_REG${NC}" >&2
-  exit 1
-fi
-NEW_TEMPLATES="$("$NEW_DIR/bin/dbsloc" template list 2>/dev/null || true)"
-if ! grep -q bundled <<<"$NEW_TEMPLATES"; then
-  echo -e "${RED}❌ The shipped template was not found in the release archive${NC}" >&2
-  exit 1
-fi
-
-# Replace the installed release layout as a whole
-echo -e "${YELLOW}Installing to $LIB_DIR...${NC}"
-OLD_DIR=""
-if [ -e "$LIB_DIR" ]; then
-  OLD_DIR="$STAGE_DIR/previous"
-  mv "$LIB_DIR" "$OLD_DIR"
-fi
-if ! mv "$NEW_DIR" "$LIB_DIR"; then
-  if [ -n "$OLD_DIR" ]; then
-    mv "$OLD_DIR" "$LIB_DIR"
-  fi
-  echo -e "${RED}❌ Could not move the new release into $LIB_DIR${NC}" >&2
-  exit 1
-fi
-
-# Launchers in $BIN_DIR. On Linux std::env::current_exe() reads /proc/self/exe, so a
-# symlink resolves to the real file and resources/ is found. On macOS it returns the
-# path the process was started with (symlinks unresolved), so a wrapper script that
-# execs the real binary is installed instead.
-echo -e "${YELLOW}Linking executables into $BIN_DIR...${NC}"
-remove_launchers $STALE_EXECUTABLES
-for exe in $EXECUTABLES; do
-  target="$LIB_DIR/bin/$exe"
-  if [ ! -f "$target" ]; then
-    echo -e "${YELLOW}⚠ $exe not in this release; skipped${NC}"
-    continue
-  fi
-  rm -f "$BIN_DIR/$exe"
-  if [ "$PLATFORM" = "linux" ]; then
-    ln -s "$target" "$BIN_DIR/$exe"
-  else
-    printf '#!/bin/sh\nexec "%s" "$@"\n' "$target" > "$BIN_DIR/$exe"
-    chmod +x "$BIN_DIR/$exe"
-  fi
-done
-
-# Verify installation
-echo -e "${YELLOW}Verifying installation...${NC}"
-for exe in dbsloc dbs-localizer; do
-  if [ -x "$BIN_DIR/$exe" ]; then
-    echo -e "${GREEN}✅ $exe installed: $BIN_DIR/$exe${NC}"
-  else
-    echo -e "${RED}❌ $exe not installed${NC}" >&2
-    exit 1
-  fi
-done
-"$BIN_DIR/dbsloc" --version
-
-# Verify bundled ANTs
-ANT_REG="$RESOURCES_DIR/ants/$PLATFORM/antsRegistration"
-if [ -f "$ANT_REG" ] && [ -x "$ANT_REG" ]; then
-  echo -e "${GREEN}✅ Bundled ANTs found: $ANT_REG${NC}"
-  ANT_VERSION="$("$ANT_REG" --version 2>/dev/null || true)"
-  echo "${ANT_VERSION%%$'\n'*}"
-else
-  echo -e "${RED}❌ Bundled ANTs not found${NC}" >&2
-  exit 1
-fi
-
-# Verify bundled dcm2niix (DICOM import)
-DCM2NIIX="$RESOURCES_DIR/dcm2niix/$PLATFORM/dcm2niix"
-if [ -f "$DCM2NIIX" ]; then
-  echo -e "${GREEN}✅ Bundled dcm2niix found: $DCM2NIIX${NC}"
-  "$DCM2NIIX" -v 2>/dev/null | tail -1 || true
-else
-  echo -e "${YELLOW}⚠ Bundled dcm2niix not found; DICOM import needs dcm2niix on PATH${NC}"
-fi
-
-# Verify the shipped template is found from the installed location
-INSTALLED_TEMPLATES="$("$BIN_DIR/dbsloc" template list 2>/dev/null || true)"
-if grep -q bundled <<<"$INSTALLED_TEMPLATES"; then
-  echo -e "${GREEN}✅ Shipped template found${NC}"
-else
-  echo -e "${RED}❌ The shipped template was not found from $BIN_DIR/dbsloc${NC}" >&2
-  exit 1
-fi
-
-# Desktop integration
-if [ "$PLATFORM" = "linux" ]; then
-  TEMPLATE="$LIB_DIR/dbs-localizer.desktop.in"
-  ICON_SRC="$LIB_DIR/dbs-localizer.png"
-  if [ -f "$TEMPLATE" ] && [ -f "$ICON_SRC" ]; then
-    mkdir -p "$(dirname "$DESKTOP_FILE")" "$(dirname "$ICON_FILE")"
-    EXEC_PATH="$BIN_DIR/dbs-localizer"
-    case "$EXEC_PATH" in
-      *" "*) EXEC_PATH="\"$EXEC_PATH\"" ;;
+    url=$1
+    out=$2
+    case "$url" in
+        file://*)
+            cp "${url#file://}" "$out"
+            ;;
+        https://*)
+            if have curl; then
+                curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 -o "$out" "$url"
+            elif have wget; then
+                wget --secure-protocol=TLSv1_2 -q -O "$out" "$url"
+            else
+                err "neither curl nor wget is installed"
+            fi
+            ;;
+        http://*)
+            if have curl; then
+                curl -fsSL -o "$out" "$url"
+            elif have wget; then
+                wget -q -O "$out" "$url"
+            else
+                err "neither curl nor wget is installed"
+            fi
+            ;;
+        *)
+            err "unsupported download URL: $url"
+            ;;
     esac
-    ENTRY="$(cat "$TEMPLATE")"
-    printf '%s\n' "${ENTRY//@EXEC@/"$EXEC_PATH"}" > "$DESKTOP_FILE"
-    cp "$ICON_SRC" "$ICON_FILE"
-    chmod 644 "$ICON_FILE"
-    if command -v update-desktop-database >/dev/null 2>&1; then
-      update-desktop-database "$(dirname "$DESKTOP_FILE")" >/dev/null 2>&1 || true
-    fi
-    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-      gtk-update-icon-cache -q -t "$DATA_HOME/icons/hicolor" >/dev/null 2>&1 || true
-    fi
-    echo -e "${GREEN}✅ Menu entry installed: $DESKTOP_FILE${NC}"
-  else
-    echo -e "${YELLOW}⚠ Menu entry skipped: icon or desktop template not in this release${NC}"
-  fi
-fi
+}
 
-echo -e "\n${GREEN}Installation complete!${NC}"
-case ":$PATH:" in
-  *":$BIN_DIR:"*) ;;
-  *)
-    echo -e "${YELLOW}$BIN_DIR is not in your PATH. Add it with:${NC}"
-    echo "  export PATH=\"$BIN_DIR:\$PATH\"   (put this line in ~/.profile or your shell's rc file)" ;;
+sha256_of() {
+    if have sha256sum; then
+        sha256sum "$1" | awk '{print $1}'
+    elif have shasum; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif have openssl; then
+        openssl dgst -sha256 -r "$1" | awk '{print $1}'
+    else
+        err "no SHA-256 tool found (sha256sum, shasum or openssl); refusing to install an unchecked download"
+    fi
+}
+
+path_has() {
+    case ":${PATH}:" in
+        *":$1:"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+shell_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+profile_files() {
+    shell_name=$(basename "${SHELL:-sh}")
+    printf '%s\n' "$HOME/.profile"
+    if [ "$shell_name" = bash ] || [ -f "$HOME/.bashrc" ]; then
+        printf '%s\n' "$HOME/.bashrc"
+    fi
+    if [ -f "$HOME/.bash_profile" ]; then
+        printf '%s\n' "$HOME/.bash_profile"
+    fi
+    zdot=${ZDOTDIR:-$HOME}
+    if { [ "$shell_name" = zsh ] && [ -d "$zdot" ]; } || [ -f "$zdot/.zshrc" ]; then
+        printf '%s\n' "$zdot/.zshrc"
+    fi
+}
+
+fish_file() {
+    printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/fastwarp-installer.fish"
+}
+
+wants_fish() {
+    [ "$(basename "${SHELL:-sh}")" = fish ] || [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/fish" ]
+}
+
+posix_line() {
+    q=$(shell_quote "$1")
+    # shellcheck disable=SC2016
+    printf 'case ":${PATH}:" in *:%s:*) ;; *) export PATH=%s":$PATH" ;; esac %s\n' "$q" "$q" "$MARKER"
+}
+
+fish_line() {
+    q=$(shell_quote "$1")
+    # shellcheck disable=SC2016
+    printf 'contains -- %s $PATH; or set -gx PATH %s $PATH %s\n' "$q" "$q" "$MARKER"
+}
+
+has_line() {
+    [ -f "$1" ] && grep -Fxq -- "$2" "$1"
+}
+
+append_line() {
+    if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then
+        printf '\n' >>"$1" 2>/dev/null || return 1
+    fi
+    printf '%s\n' "$2" >>"$1" 2>/dev/null
+}
+
+remove_line() {
+    has_line "$1" "$2" || return 1
+    kept="$1.fastwarp-installer.tmp"
+    if ! printf '' >"$kept"; then
+        err "could not create $kept; $1 was left unchanged"
+    fi
+    grep_status=0
+    grep -Fxv -- "$2" "$1" >"$kept" || grep_status=$?
+    if [ "$grep_status" -gt 1 ]; then
+        rm -f "$kept"
+        err "could not edit $1; it was left unchanged"
+    fi
+    if ! cat "$kept" >"$1"; then
+        err "could not write $1; its content without the PATH line is in $kept"
+    fi
+    rm -f "$kept"
+}
+
+receipt_sha256s() {
+    [ -f "$receipt" ] || return 0
+    awk '$1 == "sha256" {print $2}' "$receipt"
+}
+
+receipt_dir() {
+    [ -f "$receipt" ] || return 0
+    sed -n 's/^dir //p' "$receipt" | head -n 1
+}
+
+receipt_entries() {
+    [ -f "$receipt" ] || return 0
+    grep -E '^(posix|fish):' "$receipt" || true
+}
+
+canonical() {
+    (cd "$1" 2>/dev/null && pwd -P)
+}
+
+is_owned() {
+    [ -L "$bin" ] && return 1
+    [ -d "$bin" ] && return 1
+    owned=$(receipt_sha256s)
+    [ -n "$owned" ] || return 1
+    current=$(sha256_of "$bin" | tr 'A-F' 'a-f')
+    printf '%s\n' "$owned" | grep -Fxq -- "$current"
+}
+
+check_owned() {
+    if [ -d "$bin" ] && [ ! -L "$bin" ]; then
+        err "$bin is a folder, not a program; remove it or choose another folder with --dir"
+    fi
+    if { [ -e "$bin" ] || [ -L "$bin" ]; } && ! is_owned; then
+        err "$bin was not installed by this installer (for example a link from 'uv tool install', a pip script or a program you built); $1"
+    fi
+}
+
+modify_path() {
+    added=
+    if [ -z "${HOME:-}" ]; then
+        say "HOME is not set, so no shell profile was changed."
+        print_path_help
+        return
+    fi
+    if path_has "$dir"; then
+        say "$dir is already on PATH; no shell profile was changed."
+        return
+    fi
+    line=$(posix_line "$dir")
+    files=$(profile_files)
+    old_ifs=$IFS
+    IFS=$NL
+    set -f
+    for f in $files; do
+        has_line "$f" "$line" && continue
+        entry="posix:$dir:$f"
+        write_receipt "$installed_sha" "$previous$NL$added$NL$entry"
+        if append_line "$f" "$line"; then
+            added="$added$entry$NL"
+        else
+            say "warning: could not write $f" >&2
+        fi
+    done
+    set +f
+    IFS=$old_ifs
+    if wants_fish; then
+        ff=$(fish_file)
+        fl=$(fish_line "$dir")
+        if ! has_line "$ff" "$fl"; then
+            entry="fish:$dir:$ff"
+            write_receipt "$installed_sha" "$previous$NL$added$NL$entry"
+            if mkdir -p "$(dirname "$ff")" 2>/dev/null && append_line "$ff" "$fl"; then
+                added="$added$entry$NL"
+            else
+                say "warning: could not write $ff" >&2
+            fi
+        fi
+    fi
+    if [ -n "$added" ]; then
+        say "Added $dir to PATH with a line ending in '$MARKER' in:"
+        printf '%s' "$added" | sed 's/^[a-z]*:[^:]*:/  /'
+        say "Open a new terminal to use fastwarp, or run: . \"$HOME/.profile\""
+        say "To undo: run the installer with --uninstall, or delete those lines."
+    else
+        say "The PATH line for $dir is already in your shell profiles; open a new terminal to use fastwarp."
+    fi
+}
+
+print_path_help() {
+    path_has "$dir" && return
+    say "$dir is not on PATH, and the shell profiles were left unchanged."
+    say "To use fastwarp, add it to PATH, for example:"
+    say "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.bashrc   (bash; use ~/.zshrc for zsh)"
+    say "  fish_add_path '$dir'   (fish)"
+}
+
+write_receipt() {
+    new_receipt=$dir/.fastwarp-installer.new.$$
+    if ! {
+        printf '# Written by the fastwarp installer; --uninstall reads it.\n'
+        printf 'dir %s\n' "$dir"
+        printf '%s\n' "$1" | awk 'NF {print "sha256 " $0}'
+        printf '%s' "$2" | awk 'NF && !seen[$0]++'
+    } >"$new_receipt" || ! mv -f "$new_receipt" "$receipt"; then
+        rm -f "$new_receipt"
+        err "could not write $receipt"
+    fi
+}
+
+resolve_dir() {
+    if [ -n "$opt_dir" ]; then
+        dir=$opt_dir
+    elif [ -n "${FASTWARP_INSTALL_DIR:-}" ]; then
+        dir=$FASTWARP_INSTALL_DIR
+    elif [ -n "${XDG_BIN_HOME:-}" ]; then
+        dir=$XDG_BIN_HOME
+    else
+        [ -n "${HOME:-}" ] || err "HOME is not set; give the folder with --dir"
+        dir=$HOME/.local/bin
+    fi
+    case "$dir" in
+        /*) ;;
+        *) dir=$(pwd)/$dir ;;
+    esac
+    while [ "${dir%/}" != "$dir" ] && [ "$dir" != / ]; do
+        dir=${dir%/}
+    done
+    case "$dir" in
+        *:* | *"$NL"* | *\\*) err "the install folder must not contain ':', '\\' or a line break: $dir" ;;
+    esac
+    [ "$dir" != / ] || err "the install folder must not be /"
+    bin=$dir/fastwarp
+    receipt=$dir/.fastwarp-installer
+}
+
+expected_sha256() {
+    [ "$version" = "$INSTALLER_VERSION" ] || return 0
+    case "$target" in
+        x86_64-unknown-linux-gnu) h=$SHA256_X86_64_LINUX ;;
+        aarch64-unknown-linux-gnu) h=$SHA256_AARCH64_LINUX ;;
+        aarch64-apple-darwin) h=$SHA256_AARCH64_MACOS ;;
+        x86_64-apple-darwin) h=$SHA256_X86_64_MACOS ;;
+        *) h= ;;
+    esac
+    case "$h" in
+        *@*) ;;
+        *) printf '%s\n' "$h" ;;
+    esac
+}
+
+do_uninstall() {
+    resolve_dir
+    found=
+    [ -f "$receipt" ] && found=1
+    foreign=
+    if [ -e "$bin" ] || [ -L "$bin" ]; then
+        if is_owned; then
+            rm -f "$bin"
+            say "Removed $bin"
+            found=1
+        elif [ -n "$found" ]; then
+            foreign=1
+            say "warning: $bin was replaced since the install (for example by 'uv tool install'); it was left in place" >&2
+        else
+            err "$bin was not installed by this installer (for example a link from 'uv tool install', a pip script or a program you built); remove it with the tool that installed it"
+        fi
+    elif [ -z "$found" ]; then
+        say "No fastwarp installed by this installer in $dir"
+    fi
+    removed=
+    entries=$(receipt_entries)
+    recorded=$(receipt_dir)
+    if [ -n "$entries" ] && [ "$(canonical "$recorded")" != "$(canonical "$dir")" ]; then
+        say "warning: the receipt in $dir was written for ${recorded:-another folder}; its PATH lines were left alone" >&2
+        entries=
+    fi
+    old_ifs=$IFS
+    IFS=$NL
+    set -f
+    for entry in $entries; do
+        kind=${entry%%:*}
+        rest=${entry#*:}
+        line_dir=${rest%%:*}
+        f=${rest#*:}
+        case "$kind" in
+            fish) line=$(fish_line "$line_dir") ;;
+            *) line=$(posix_line "$line_dir") ;;
+        esac
+        if remove_line "$f" "$line"; then
+            removed="$removed  $f$NL"
+            [ "$kind" != fish ] || [ -s "$f" ] || rm -f "$f"
+            if path_has "$line_dir"; then
+                say "note: this terminal still has $line_dir on PATH; open a new terminal before installing again."
+            fi
+        fi
+    done
+    set +f
+    IFS=$old_ifs
+    rm -f "$receipt"
+    for staged in "$dir"/.fastwarp.new.* "$dir"/.fastwarp-installer.new.*; do
+        [ -f "$staged" ] && rm -f "$staged"
+    done
+    if [ -n "$removed" ]; then
+        say "Removed the PATH lines for $dir from:"
+        printf '%s' "$removed"
+    fi
+    if [ -n "$found" ] && [ -z "$foreign" ] && [ -d "$dir" ] && [ ! -L "$dir" ] && [ -z "$(ls -A "$dir" 2>/dev/null)" ]; then
+        rmdir "$dir" 2>/dev/null || true
+    fi
+    if [ -n "$removed" ] && [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+        say "note: $dir still holds other files; the lines this installer wrote no longer put it on PATH."
+    fi
+}
+
+do_install() {
+    detect_target
+    version=${opt_version:-${FASTWARP_VERSION:-$INSTALLER_VERSION}}
+    version=${version#v}
+    case "$version" in
+        *@*) err "no version given, and this copy of the installer is not from a release; pass --version or set FASTWARP_VERSION" ;;
+        *"$NL"*) err "invalid version: $version" ;;
+    esac
+    printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$' || err "invalid version: $version"
+    resolve_dir
+    check_owned "remove it first or choose another folder with --dir"
+
+    archive=fastwarp-$target.tar.gz
+    base=${FASTWARP_DOWNLOAD_URL:-$REPO_URL/releases/download/v$version}
+    base=${base%/}
+    pinned=$(expected_sha256)
+    case "$base" in
+        http://*@*) local_http=0 ;;
+        http://127.0.0.1:* | http://127.0.0.1/* | http://localhost:* | http://localhost/*) local_http=1 ;;
+        *) local_http=0 ;;
+    esac
+    case "$base" in
+        http://*)
+            if [ "$local_http" = 0 ]; then
+                [ -n "$pinned" ] || err "refusing to download over plain HTTP without a checksum held in the installer: $base"
+                say "warning: downloading over plain HTTP from $base" >&2
+            fi
+            ;;
+        https://*)
+            if ! have curl && [ -z "$pinned" ]; then
+                err "curl is needed to install a version other than this installer's own: wget may follow a redirect from HTTPS to plain HTTP for the .sha256 file"
+            fi
+            ;;
+    esac
+
+    tmp=$(mktemp -d 2>/dev/null || mktemp -d -t fastwarp)
+    staged=
+    trap 'rm -rf "$tmp"; [ -z "$staged" ] || rm -f "$staged"' EXIT
+    trap 'rm -rf "$tmp"; [ -z "$staged" ] || rm -f "$staged"; exit 130' INT TERM
+
+    say "Downloading fastwarp $version for $target from $base/$archive"
+    download "$base/$archive" "$tmp/$archive" || err "download failed: $base/$archive"
+    if [ -n "$pinned" ]; then
+        expected=$pinned
+        source_of_sum="the checksum held in this installer"
+    else
+        download "$base/$archive.sha256" "$tmp/$archive.sha256" || err "download failed: $base/$archive.sha256"
+        expected=$(awk 'NR == 1 {print tolower($1)}' "$tmp/$archive.sha256")
+        source_of_sum="$archive.sha256"
+    fi
+    printf '%s\n' "$expected" | grep -Eqx '[0-9a-f]{64}' || err "$source_of_sum is not a SHA-256 checksum"
+    actual=$(sha256_of "$tmp/$archive" | tr 'A-F' 'a-f')
+    if [ "$actual" != "$expected" ]; then
+        err "SHA-256 checksum mismatch for $archive (expected $expected from $source_of_sum, got $actual); nothing was installed"
+    fi
+    say "Checksum OK ($source_of_sum): $actual"
+
+    mkdir "$tmp/x"
+    tar -xzf "$tmp/$archive" -C "$tmp/x" || err "could not extract $archive"
+    src=$tmp/x/fastwarp-$target/fastwarp
+    [ -f "$src" ] || err "$archive does not contain fastwarp-$target/fastwarp"
+
+    mkdir -p "$dir" || err "could not create $dir"
+    previous=$(receipt_entries)
+    staged=$dir/.fastwarp.new.$$
+    cp "$src" "$staged" || err "could not write to $dir"
+    chmod 755 "$staged"
+    if ! out=$("$staged" --version 2>&1); then
+        rm -f "$staged"
+        err "the downloaded fastwarp does not run on this system: $out"
+    fi
+    installed_sha=$(sha256_of "$staged" | tr 'A-F' 'a-f')
+    old_shas=$(receipt_sha256s)
+    write_receipt "$old_shas$NL$installed_sha" "$previous"
+    mv -f "$staged" "$bin" || err "could not replace $bin"
+    staged=
+    write_receipt "$installed_sha" "$previous"
+    say "Installed $out to $bin"
+
+    added=
+    if [ "$opt_no_modify_path" = 1 ]; then
+        print_path_help
+    else
+        modify_path
+    fi
+    write_receipt "$installed_sha" "$previous$NL$added"
+
+    other=$(command -v fastwarp 2>/dev/null || true)
+    if [ -n "$other" ] && [ "$other" != "$bin" ]; then
+        say "note: another fastwarp comes first on PATH: $other"
+    fi
+}
+
+opt_version=
+opt_dir=
+case "${FASTWARP_NO_MODIFY_PATH:-}" in
+    "" | 0) opt_no_modify_path=0 ;;
+    *) opt_no_modify_path=1 ;;
 esac
-echo -e "\n${YELLOW}Run GUI:${NC}"
-echo "  dbs-localizer"
-echo -e "${YELLOW}Run CLI:${NC}"
-echo "  dbsloc --help"
+action=do_install
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --version)
+            [ $# -ge 2 ] || err "--version needs a value"
+            opt_version=$2
+            shift 2
+            ;;
+        --version=*)
+            opt_version=${1#*=}
+            shift
+            ;;
+        --dir)
+            [ $# -ge 2 ] || err "--dir needs a value"
+            opt_dir=$2
+            shift 2
+            ;;
+        --dir=*)
+            opt_dir=${1#*=}
+            shift
+            ;;
+        --no-modify-path)
+            opt_no_modify_path=1
+            shift
+            ;;
+        --uninstall)
+            action=do_uninstall
+            shift
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            err "unknown option: $1 (see --help)"
+            ;;
+    esac
+done
+
+"$action"
