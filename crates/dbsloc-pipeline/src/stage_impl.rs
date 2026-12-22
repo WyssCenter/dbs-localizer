@@ -1155,7 +1155,7 @@ fn coregister_mr_ants(
             fixed.display()
         ),
     );
-    let argv = build_ants_mr_coreg_argv(&ants, moving, fixed, tmp_prefix, &opts.ants_extra);
+    let argv = build_ants_mr_coreg_argv(&ants, moving, fixed, tmp_prefix, None, &opts.ants_extra);
     exec(&argv)?;
     if !tmp_warped.is_file() {
         return Err(PipelineError::Message(format!(
@@ -2117,6 +2117,9 @@ pub struct NormT2 {
     pub transform: PathBuf,
     pub warped: PathBuf,
     pub work_prefix: PathBuf,
+    /// The start rotation when the anchor is the precoreg image: precoreg turned the anchor's
+    /// header, not the T2w's (`specs/04` §5.2 step 2). `None` = no start rotation.
+    pub start_rotation: Option<Box<fastwarp_reg::Mat3>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2156,7 +2159,16 @@ pub fn plan_norm_channels(sub: &Subject, opts: &RunOptions) -> PipelineResult<No
         transform: derivatives::coreg_t2_affine(sub),
         warped: derivatives::coreg_t2_image(sub),
         work_prefix: coreg_work_prefix(sub, NORM_T2_CHANNEL),
+        start_rotation: t2_start_rotation(sub).map(Box::new),
     }))
+}
+
+fn t2_start_rotation(sub: &Subject) -> Option<fastwarp_reg::Mat3> {
+    let precoreg = derivatives::precoreg_image(sub);
+    if !precoreg.is_file() {
+        return None;
+    }
+    crate::precoreg::rotation_to_acquired(&precoreg, sub.anchor_best()?)
 }
 
 pub(crate) struct NormTools<'a> {
@@ -2393,6 +2405,22 @@ fn resample_for_ants(src: &Path, out: &Path, mm: f64) -> PipelineResult<PathBuf>
         .map_err(|e| PipelineError::Message(format!("normalize: resample for ANTs: {e}")))
 }
 
+fn write_t2_start(
+    work: &Path,
+    anchor: &Path,
+    t2: &Path,
+    rotation: &fastwarp_reg::Mat3,
+) -> PipelineResult<PathBuf> {
+    let (anchor, t2) =
+        load_reg_volume_pair((anchor, "anchor image"), (t2, "T2w image"), "normalize")?;
+    let start = crate::norm_native::t2_start(&anchor, &t2, rotation)?;
+    std::fs::create_dir_all(work)?;
+    let prefix = work.join("t2_start_");
+    write_linear_output(&prefix, &start)
+        .map_err(|e| PipelineError::Message(format!("normalize: {e}")))?;
+    Ok(suffixed(&prefix, ANTS_AFFINE_SUFFIX))
+}
+
 fn path_json(p: &Path) -> Value {
     json!(absolute(p).to_string_lossy())
 }
@@ -2438,6 +2466,13 @@ fn norm_channels_json(
             m.insert("t2_source".into(), path_json(&t2.source));
             m.insert("t2_coreg_transform".into(), path_json(&t2.transform));
             m.insert("t2_coreg_warped".into(), path_json(&t2.warped));
+            m.insert(
+                "t2_coreg_start_rotation_deg".into(),
+                json!(t2
+                    .start_rotation
+                    .as_deref()
+                    .map(crate::precoreg::rotation_angle_deg)),
+            );
         }
         NormChannels::T1Only(reason) => {
             m.insert("channels".into(), json!([sub.anchor_modality]));
@@ -2447,6 +2482,7 @@ fn norm_channels_json(
             m.insert("t2_source".into(), Value::Null);
             m.insert("t2_coreg_transform".into(), Value::Null);
             m.insert("t2_coreg_warped".into(), Value::Null);
+            m.insert("t2_coreg_start_rotation_deg".into(), Value::Null);
             m.insert("note".into(), json!(reason));
         }
     }
@@ -3200,7 +3236,25 @@ pub(crate) fn normalize_with(
         let tmp = crate::outputs::partial_of(&t);
         pairs.push((t, tmp));
     }
-    if let NormChannels::Multispectral(_) = &channels {
+    if let NormChannels::Multispectral(t2) = &channels {
+        if let Some(rotation) = &t2.start_rotation {
+            log(
+                tx,
+                format!(
+                    "[normalize] {NORM_T2_CHANNEL} registration starts from the precoreg rotation \
+                     ({:.1} degrees)",
+                    crate::precoreg::rotation_angle_deg(rotation)
+                ),
+            );
+        } else if derivatives::precoreg_image(sub).is_file() {
+            log(
+                tx,
+                format!(
+                    "dbsloc: note: normalize: the precoreg image does not match its source image; \
+                     the {NORM_T2_CHANNEL} registration starts from the centres of mass only"
+                ),
+            );
+        }
         std::fs::create_dir_all(&sub.coreg_dir)?;
         std::fs::create_dir_all(derivatives::coreg_transform_dir(sub))?;
     }
@@ -3277,11 +3331,18 @@ pub(crate) fn normalize_with(
                         moving.display()
                     ),
                 );
+                let start = match &t2.start_rotation {
+                    Some(rotation) => {
+                        Some(write_t2_start(&resample_dir, moving, &t2.source, rotation)?)
+                    }
+                    None => None,
+                };
                 let argv = build_ants_mr_coreg_argv(
                     ants,
                     &t2.source,
                     moving,
                     &t2.work_prefix,
+                    start.as_deref(),
                     &opts.ants_extra,
                 );
                 exec(&argv).map_err(with_oom_hint)?;
@@ -5404,7 +5465,14 @@ mod tests {
         assert_eq!(calls.len(), 3, "{calls:#?}");
         assert_eq!(
             calls[0],
-            build_ants_mr_coreg_argv(Path::new("antsRegistration"), t2_src, anchor, &t2_pfx, &[],)
+            build_ants_mr_coreg_argv(
+                Path::new("antsRegistration"),
+                t2_src,
+                anchor,
+                &t2_pfx,
+                None,
+                &[],
+            )
         );
         assert_eq!(
             calls[1],
@@ -8291,6 +8359,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(&case.root);
     }
 
+    fn turned_precoreg_case(name: &str, degrees: f64) -> (NormCase, fastwarp_reg::Mat3) {
+        let case = norm_case_with(name, true, false, blob);
+        let (s, c) = degrees.to_radians().sin_cos();
+        let turn = [
+            [1.0, 0.0, 0.0, 4.0],
+            [0.0, c, -s, -3.0],
+            [0.0, s, c, 2.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let raw = case.sub.anchor_best().unwrap();
+        let before = fastwarp_reg::nifti_io::read_grid(raw).unwrap();
+        let precoreg = derivatives::precoreg_image(&case.sub);
+        std::fs::create_dir_all(precoreg.parent().unwrap()).unwrap();
+        crate::precoreg::write_reheadered(
+            raw,
+            &crate::precoreg::reheadered_affine(&before.ras_affine(), &turn),
+            &precoreg,
+        )
+        .unwrap();
+        let back = [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]];
+        (case, back)
+    }
+
+    #[test]
+    fn the_t2_starts_from_the_rotation_that_precoreg_gave_the_anchor() {
+        let (case, back) = turned_precoreg_case("t2_start_ants", 25.0);
+        let sub = &case.sub;
+        let precoreg = sub.anchor_in_use().unwrap();
+        let mut calls = Vec::new();
+        let mut start = None;
+        {
+            let mut fake = fake_ants(&mut calls, precoreg.clone(), false);
+            let mut exec = |argv: &[String]| {
+                if start.is_none() {
+                    let path = arg_after(argv, "--initial-moving-transform");
+                    start = Some(read_transform_file(Path::new(&path)).unwrap());
+                }
+                fake(argv)
+            };
+            normalize_with(sub, &case.opts, &tools(), &mut exec, None).unwrap();
+        }
+        let chain = start.unwrap();
+        let [TransformElem::Affine(got)] = chain.queue() else {
+            panic!("the start is not one affine");
+        };
+        assert!(
+            fastwarp_reg::linalg::mat3_max_abs_diff(&got.matrix, &back) < 1e-6,
+            "{got:?}"
+        );
+        let anchor = load_reg_volume(&precoreg, "anchor", "test").unwrap();
+        let t2 = load_reg_volume(sub.preop_t2_nonanchor().unwrap(), "T2w", "test").unwrap();
+        let com = fastwarp_reg::init::initial_transform(
+            &anchor,
+            &t2,
+            fastwarp_reg::init::InitFeature::CentreOfMass,
+        )
+        .unwrap();
+        let (a, b) = (got.apply(com.center), com.apply(com.center));
+        assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-6));
+        let rec = read_norm_channels(sub).unwrap();
+        assert!((rec["t2_coreg_start_rotation_deg"].as_f64().unwrap() - 25.0).abs() < 1e-3);
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn the_native_t2_registration_recovers_a_large_precoreg_rotation() {
+        let (mut case, back) = turned_precoreg_case("t2_start_native", 60.0);
+        case.opts.norm_isotropic_mm = NormGrid::Mm(1.5);
+        let t2 = case.sub.preop_t2_nonanchor().unwrap().to_path_buf();
+        let (s, c) = 5.0_f64.to_radians().sin_cos();
+        let moved = [
+            [c, -s, 0.0, 1.0],
+            [s, c, 0.0, -1.5],
+            [0.0, 0.0, 1.0, 0.5],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let grid = fastwarp_reg::nifti_io::read_grid(&t2).unwrap();
+        let affine = crate::precoreg::reheadered_affine(&grid.ras_affine(), &moved);
+        crate::precoreg::write_reheadered(&t2.clone(), &affine, &t2).unwrap();
+        let want =
+            fastwarp_reg::linalg::mat3_mul(&[[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], &back);
+
+        let anchor = load_reg_volume(&case.sub.anchor_in_use().unwrap(), "anchor", "test").unwrap();
+        let moving = load_reg_volume(&t2, "T2w", "test").unwrap();
+        let recipe = fastwarp_reg::linear::LinearRecipe::cohort_rigid();
+        let centred = crate::reg_backend::CpuReferenceEngine
+            .rigid(&recipe, &anchor, &moving)
+            .unwrap()
+            .total;
+        let miss = fastwarp_reg::linalg::mat3_max_abs_diff(&centred.matrix, &want);
+        assert!(miss > 0.2, "the centre-of-mass start already works: {miss}");
+
+        let tools = native_tools(Box::new(crate::reg_backend::CpuReferenceEngine));
+        let mut exec = never_exec;
+        normalize_with(&case.sub, &case.opts, &tools, &mut exec, None).unwrap();
+        let chain = read_transform_file(&derivatives::coreg_t2_affine(&case.sub)).unwrap();
+        let [TransformElem::Affine(got)] = chain.queue() else {
+            panic!("the T2w transform is not one affine");
+        };
+        let diff = fastwarp_reg::linalg::mat3_max_abs_diff(&got.matrix, &want);
+        assert!(diff < 0.03, "{diff}: {got:?}");
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn a_precoreg_image_on_another_grid_gives_no_t2_start_rotation() {
+        let (case, _) = turned_precoreg_case("t2_start_grid", 25.0);
+        assert!(t2_start_rotation(&case.sub).is_some());
+        nii(&derivatives::precoreg_image(&case.sub));
+        assert!(t2_start_rotation(&case.sub).is_none());
+        std::fs::remove_file(derivatives::precoreg_image(&case.sub)).unwrap();
+        assert!(t2_start_rotation(&case.sub).is_none());
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
     #[test]
     fn precoreg_without_a_template_fails_and_writes_nothing() {
         let mut case = norm_case_with("precoreg_notpl", false, false, blob);
@@ -8383,6 +8566,7 @@ mod tests {
                 &moving,
                 &precoreg,
                 &coreg_work_prefix(sub, "ax_MRI"),
+                None,
                 &[],
             )
         );
@@ -8677,6 +8861,7 @@ mod tests {
                 &moving,
                 &fixed,
                 &coreg_work_prefix(sub, "ax_MRI"),
+                None,
                 &[],
             )
         );
