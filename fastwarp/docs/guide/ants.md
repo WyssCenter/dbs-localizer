@@ -41,10 +41,11 @@ Three rules hold for every argument:
 - **No silent fallback.** Unknown keyword arguments raise `TypeError` (ANTsPy swallows them).
   With `fallback="ants"`, a refused argument, a machine without a usable GPU, or a registration
   that does not fit the GPU runs ANTsPy's own function with the same arguments instead, with a
-  `UserWarning`; the result then has an `"engine"` key, `"fastwarp"` or `"ants"`. Without it,
-  {class}`~fastwarp.GpuUnavailableError` and {class}`~fastwarp.GpuCapacityError` are raised. An
-  `adapter` that matches no GPU adapter raises {class}`~fastwarp.AdapterNotFoundError` even with
-  `fallback="ants"`.
+  `UserWarning` (with `engine="auto"`, a machine without a usable GPU tries the
+  [CPU engine](cpu.md) first); the result then has an `"engine"` key, `"fastwarp"` or `"ants"`.
+  Without it, {class}`~fastwarp.GpuUnavailableError` and {class}`~fastwarp.GpuCapacityError` are
+  raised. An `adapter` that matches no GPU adapter raises {class}`~fastwarp.AdapterNotFoundError`
+  even with `fallback="ants"`.
 - **The engine that ran.** When FastWarp ran, the result of `registration` also has a
   `"fastwarp_engine"` key, `"gpu"` or `"cpu"` (see [CPU engine](cpu.md); `engine=` and
   `FASTWARP_ENGINE` choose it).
@@ -96,9 +97,9 @@ SyN followed by one restricted to a region of the template, use a stage-list rec
 | `use_legacy_histogram_matching` | `True` matches the histogram of each moving image to its fixed image before the registration (`antsRegistration --use-histogram-matching 1`). The `antsRegistrationSyN[...]` types ignore it, as in ANTsPy. |
 | `ants.set_ants_deterministic(seed_value=...)` | The seed of the linear stages' sampling, as in ANTsPy; without it `ANTS_RANDOM_SEED`, else FastWarp's fixed seed. |
 
-FastWarp adds four keyword-only arguments: `iso_mm` (the voxel size of the
+FastWarp adds five keyword-only arguments: `iso_mm` (the voxel size of the
 {term}`registration grid`, by default the fixed image's smallest spacing), `adapter` (the GPU),
-`cancel` (a {class}`~fastwarp.CancelToken`) and `fallback`.
+`cancel` (a {class}`~fastwarp.CancelToken`), `fallback` and `engine` (see [CPU engine](cpu.md)).
 
 ## What `registration` returns
 
@@ -143,7 +144,8 @@ probability images, as ANTsPy computes it), `intensity`, `probabilityimages` and
 `segmentation_numbers`, in ANTsPy's order. Where ANTsPy is installed (as in CI), the test suite
 compares all of them with ANTsPy's, voxel for voxel, on textured test images.
 `max_lab_plus_one=True` is refused. Unlike ANTsPy, `no_zeroes=True` does not change the mask
-passed in (the result is the same), and the probability images are written to disk only with `output_prefix`.
+passed in (the result is the same), and the probability images are written to disk only with
+`output_prefix`.
 
 ## Argument lists
 
@@ -168,12 +170,26 @@ The results agree closely with ANTs but are not identical. The main reasons, whi
 - The sampling of the linear stages follows ITK's random generator but starts from a fixed seed,
   so two runs on the same GPU give the same result; ANTs uses the clock unless a seed is set.
 - Transform files carry the type names `*_double_3_3`, which every ANTs reader accepts.
-- **Levels without usable samples are skipped, where ANTs drops the whole stage.** When a level of a Rigid or Affine stage gets no sample point on the fixed image, or only points with one fixed value (typically a coarse level on a small image or inside a small mask: at a shrink factor of 6 a 32-voxel axis has 5 voxels, the regular sampling stride with 20 % of the voxels is 5 as well, and every candidate falls on the same mask edge), Mattes mutual information is undefined there. ANTs 2.6.5 then throws inside the stage, catches the exception, drops the whole stage and exits with status 0, so only the start transform remains (ANTsPy returns it without notice). FastWarp skips only that level, keeps the parameters, runs the finer levels and warns (a `UserWarning` naming the stage, the level, its shrink factors and
-  the number of candidate points). When every level of a stage is skipped, the call fails with
-  {class}`~fastwarp.RegistrationError` and names the remedies: smaller shrink factors, a larger
-  `aff_random_sampling_rate`, a larger mask, or a smaller `iso_mm`. This is better than ANTs,
-  but a masked result on a small image can then differ from ANTsPy's by the whole stage.
-- **A stage whose metric loses every sample is dropped, as ANTs drops it.** When an evaluation of Mattes mutual information inside a Rigid or Affine stage has no usable sample (every sample point maps outside the moving image or its mask, typically after a line-search trial step of a diverging stage), ITK throws, and antsRegistration 2.6.5 catches the exception, drops that stage and goes on with the next stage from the transform before it. FastWarp does the same: the stage contributes the identity, the next stage starts where the dropped one started, and a warning names the stage, the level and the reason (a `UserWarning`).
+- **Levels without usable samples are skipped, where ANTs drops the whole stage.** When a level of a
+  Rigid or Affine stage gets no sample point on the fixed image, or only points with one fixed value
+  (typically a coarse level on a small image or inside a small mask: at a shrink factor of 6 a
+  32-voxel axis has 5 voxels, the regular sampling stride with 20 % of the voxels is 5 as well, and
+  every candidate falls on the same mask edge), Mattes mutual information is undefined there. ANTs
+  2.6.5 then throws inside the stage, catches the exception, drops the whole stage and exits with
+  status 0, so only the start transform remains (ANTsPy returns it without notice). FastWarp skips
+  only that level, keeps the parameters, runs the finer levels and warns (a `UserWarning` naming the
+  stage, the level, its shrink factors and the number of candidate points). When every level of a
+  stage is skipped, the call fails with {class}`~fastwarp.RegistrationError` and names the remedies:
+  smaller shrink factors, a larger `aff_random_sampling_rate`, a larger mask, or a smaller `iso_mm`.
+  This is better than ANTs, but a masked result on a small image can then differ from ANTsPy's by
+  the whole stage.
+- **A stage whose metric loses every sample is dropped, as ANTs drops it.** When an evaluation of
+  Mattes mutual information inside a Rigid or Affine stage has no usable sample (every sample point
+  maps outside the moving image or its mask, typically after a line-search trial step of a diverging
+  stage), ITK throws, and antsRegistration 2.6.5 catches the exception, drops that stage and goes on
+  with the next stage from the transform before it. FastWarp does the same: the stage contributes
+  the identity, the next stage starts where the dropped one started, and a warning names the stage,
+  the level and the reason (a `UserWarning`).
 - A few corner cases are handled more strictly than ANTsPy: `compose=""` raises `ValueError`
   (ANTsPy writes a field called `NA`); `None` entries of a raw argument list are left out
   (ANTsPy's `process_arguments` repeats the entry before it, or fails on a leading `None`), and an

@@ -13,7 +13,8 @@ affine one, then pay for that preparation only once. All parameters:
 | `fixed`, `moving` | required | One [image](images.md) each. |
 | `fixed_mask` | `None` | An image whose non-zero voxels mark where the metric samples the fixed image, in every fit that asks for a mask (see [Masks](#masks)). |
 | `winsorize` | `None` | `(lower, upper)` quantiles, as `antsRegistration --winsorize-image-intensities [lower,upper]`: intensities are clipped to these quantiles and rescaled to [0, 1]. `None` leaves the intensities as they are. |
-| `adapter` | `None` | Use the GPU whose name contains this text. |
+| `adapter` | `None` | Use the GPU whose name contains this text. Refused with `engine="cpu"`. |
+| `engine` | `None` | `"gpu"`, `"cpu"` or `"auto"`. `None` uses `FASTWARP_ENGINE` if it is set, and otherwise the GPU. See [CPU engine](cpu.md). |
 
 Unlike {func}`~fastwarp.register_syn`, a session registers the images on their own grids,
 without resampling them to an isotropic grid, and does not winsorize unless you ask for it.
@@ -54,7 +55,7 @@ The fit returns a dictionary:
 | `total_s` | `float` | Seconds the fit took. |
 | `transform` | `str` | `"rigid"` or `"affine"`. |
 | `stage` | `dict` | The full schedule that ran. |
-| `adapter` | `str` | The GPU used. |
+| `adapter` | `str` | The GPU used, or `"cpu (f64, N threads)"` on the CPU engine. |
 | `warnings` | `list[str]` | One entry per level skipped because its sample points leave mutual information undefined, and one when the stage was dropped because an evaluation of the metric had no usable sample; each is also emitted as a `UserWarning`. Empty when every level ran. |
 
 ## A rigid fit, then an affine one
@@ -110,8 +111,8 @@ print(f"best coarse metric {best['metric']:.4f}, final {final['metric']:.4f}")
 
 A mask limits the samples of the metric to part of the fixed image, as
 `antsRegistration --masks [fixed_mask,NULL]` does. It is an image on any grid; its non-zero
-voxels are inside. A linear fit has no mask for the moving image; the SyN stage of
-{func}`~fastwarp.register_syn` takes one (see [Masks](normalization.md#masks)).
+voxels are inside. A linear fit has no mask for the moving image; {func}`~fastwarp.register_syn`
+takes one, which every stage uses (see [Masks](normalization.md#masks)).
 
 - `fixed_mask` on the session applies to every fit with `use_mask=True` (the default) that
   brings no `mask` of its own.

@@ -1,0 +1,118 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wyss Center for Bio and Neuroengineering
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+.fw-results-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.5rem;
+  margin: 0.5rem 0;
+}
+
+.fw-results-filters label {
+  display: flex;
+  flex: 1 1 5rem;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 5rem;
+  font-size: 0.7rem;
+  color: var(--pst-color-text-muted);
+}
+
+.fw-results-filters label:last-child {
+  flex-grow: 2;
+}
+
+.fw-results-filters select {
+  width: 100%;
+  padding: 0.1rem 0.2rem;
+  font-size: 0.75rem;
+  color: var(--pst-color-text-base);
+  background: var(--pst-color-surface);
+  border: 1px solid var(--pst-color-border);
+  border-radius: 0.25rem;
+}
+
+.fw-results-scroll {
+  max-height: 70vh;
+  overflow: auto;
+  border: 1px solid var(--pst-color-border);
+  border-radius: 0.25rem;
+}
+
+table.fw-results-table {
+  width: 100%;
+  margin: 0;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+.fw-results-table th,
+.fw-results-table td {
+  padding: 0.25rem;
+  border-bottom: 1px solid var(--pst-color-border);
+  vertical-align: top;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.fw-results-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--pst-color-surface);
+  white-space: normal;
+  vertical-align: bottom;
+}
+
+.fw-results-table th button {
+  padding: 0;
+  text-align: inherit;
+  white-space: normal;
+  font: inherit;
+  font-weight: 600;
+  color: var(--pst-color-text-base);
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.fw-results-table th button:focus-visible {
+  outline: 2px solid var(--pst-color-primary);
+  outline-offset: 2px;
+}
+
+.fw-results-table th[aria-sort="ascending"] button::after {
+  content: " \25B2" / "";
+}
+
+.fw-results-table th[aria-sort="descending"] button::after {
+  content: " \25BC" / "";
+}
+
+.fw-results-table .fw-wrap {
+  min-width: 6rem;
+  white-space: normal;
+}
+
+.fw-results-table .fw-num {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.fw-results-table tbody tr:hover {
+  background: var(--pst-color-primary-bg);
+}
+
+.fw-results-scroll:focus-visible {
+  outline: 2px solid var(--pst-color-primary);
+  outline-offset: 2px;
+}
+
+.fw-results-count {
+  margin: 0.3rem 0 0.5rem;
+  font-size: 0.75rem;
+  color: var(--pst-color-text-muted);
+}

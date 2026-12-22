@@ -19,7 +19,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// Portions derived from `antsApplyTransforms --compose` (the displacement `T(x) - x` sampled at
+// Portions derived from `antsApplyTransforms -o [field.nii.gz,1]` (the displacement `T(x) - x` sampled at
 // every reference voxel) and from ITK `itkInvertDisplacementFieldImageFilter.hxx` (the update of
 // `DynamicThreadedGenerateData`: step 0.75 on the first iteration and 0.5 afterwards, each
 // update clamped to the step times the largest error). See `docs/THIRD_PARTY_PORTS.md`.
@@ -43,7 +43,7 @@ use crate::transform::{DisplacementField, TransformChain};
 use crate::volume::Volume;
 
 /// `T(x) - x` at every voxel centre `x` of `reference` (LPS mm), as `antsApplyTransforms
-/// --compose` writes it (`f32` values).
+/// -o [field.nii.gz,1]` writes it (`f32` values).
 pub fn compose_field(chain: &TransformChain, reference: &Grid) -> Result<DisplacementField> {
     let mut data = vec![0f32; reference.num_voxels() * 3];
     data.par_chunks_mut(3).enumerate().for_each(|(idx, out)| {

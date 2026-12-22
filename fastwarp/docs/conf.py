@@ -131,5 +131,12 @@ def _public_name(app, env, node, contnode):
     return resolved
 
 
+def _benchmark_table(app, pagename, templatename, context, doctree):
+    if pagename == "benchmarks":
+        app.add_css_file("benchmarks/results-table.css")
+        app.add_js_file("benchmarks/results-table.js", loading_method="defer")
+
+
 def setup(app):
     app.connect("missing-reference", _public_name)
+    app.connect("html-page-context", _benchmark_table)

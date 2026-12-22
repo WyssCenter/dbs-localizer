@@ -9,7 +9,8 @@ FastWarp runs it as ANTs' `antsJointFusion` does, on the CPU and in parallel, or
 the work on the GPU ([below](#running-on-the-gpu)).
 
 {func}`~fastwarp.register_atlases` registers each atlas to the target with
-{func}`~fastwarp.register_syn` on the GPU and writes its images (linear interpolation) and its
+{func}`~fastwarp.register_syn` on the GPU, or on the CPU engine with `engine=` (see
+[CPU engine](cpu.md)), and writes its images (linear interpolation) and its
 label image (nearest neighbour) on the target's grid, up to four atlases at the same time on one
 GPU (as many as fit its memory and the computer's free memory, one at a time on an integrated GPU;
 the files are the same as one at a time);

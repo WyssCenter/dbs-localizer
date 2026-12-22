@@ -1,6 +1,6 @@
 # Errors
 
-FastWarp raises six exceptions of its own, and the standard `ValueError` and
+FastWarp raises seven exceptions of its own, and the standard `ValueError` and
 `FileNotFoundError` for mistakes in the arguments. [Troubleshooting](troubleshooting.md) says
 what to do about the most common ones.
 
@@ -12,10 +12,11 @@ what to do about the most common ones.
 | {class}`~fastwarp.HostMemoryError` | `RuntimeError` | On the CPU engine, the registration does not fit the computer's available memory. Raised before any work. |
 | {class}`~fastwarp.RegistrationError` | `RuntimeError` | The engine failed while it worked. |
 | {class}`~fastwarp.RegistrationCancelled` | `Exception` | The run was stopped through its {class}`~fastwarp.CancelToken`. |
+| `fastwarp.ants.UnsupportedArgument` | `ValueError` | An argument of {mod}`fastwarp.ants` that would change the result and that FastWarp does not support. Raised before any work. |
 | `ValueError` | | An argument or the recipe is wrong. Raised before any work. |
 | `FileNotFoundError` | | A transform file does not exist. Raised before any work. |
 
-All six FastWarp exceptions can be pickled, so they also cross process boundaries, for example
+All seven FastWarp exceptions can be pickled, so they also cross process boundaries, for example
 out of a {class}`concurrent.futures.ProcessPoolExecutor` worker.
 
 ## GpuUnavailableError
@@ -92,11 +93,12 @@ Raised while the engine works, for example when:
 
 An internal error of the engine (a Rust panic) is also raised as `RegistrationError`, not as
 PyO3's `PanicException`. So `except RuntimeError` catches `GpuUnavailableError`,
-`GpuCapacityError` and `RegistrationError`, but not a cancellation.
+`GpuCapacityError`, `HostMemoryError` and `RegistrationError`, but not a cancellation.
 
 ## RegistrationCancelled
 
-Raised by {func}`~fastwarp.register_syn` and {meth}`~fastwarp.LinearSession.register` when the
+Raised by {func}`~fastwarp.register_syn`, {meth}`~fastwarp.LinearSession.register`,
+{func}`~fastwarp.joint_label_fusion` and {func}`~fastwarp.register_atlases` when the
 {class}`~fastwarp.CancelToken` passed as `cancel=` is cancelled, before or during the run. No
 files are written. It derives from `Exception`, not from `RuntimeError`, so that a handler for
 failures does not catch a cancellation by accident.
@@ -124,5 +126,5 @@ The message names the argument or the recipe field, for example
 The [command line](cli.md) reports the same errors as exit status: 2 for invalid arguments, 3
 for a file error, 4 for {class}`~fastwarp.GpuUnavailableError`, 5 for
 {class}`~fastwarp.GpuCapacityError`, 7 for {class}`~fastwarp.HostMemoryError`, 8 for
-{class}`~fastwarp.AdapterNotFoundError`, 1 for other failures. See
+{class}`~fastwarp.AdapterNotFoundError`, 6 for a cancelled run, 1 for other failures. See
 [Exit status](cli.md#exit-status).

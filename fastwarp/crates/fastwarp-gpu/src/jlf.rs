@@ -430,8 +430,8 @@ impl GpuJlfSearch {
     }
 
     /// [`Self::search_async`] followed, on the device, by the weights of every centre: for centre
-    /// `c`, `atlases + 1` values at `c * (atlases + 1)`, the normalised weights and then a flag (the
-    /// bits of a `u32`, 1 where the `f32` solve was not reliable and the weights are 0). At most
+    /// `c`, `atlases + 1` values at `c * (atlases + 1)`, the normalised weights and then a flag (1.0
+    /// where the `f32` solve was not reliable and the weights are 0, else 0.0). At most
     /// [`MAX_GPU_ATLASES`] atlases.
     pub async fn search_and_weigh_async(
         &mut self,

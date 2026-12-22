@@ -276,9 +276,11 @@ pub fn compose_displacement_fields(
 pub struct InvertParams {
     /// `SetMaximumNumberOfIterations` (SyN: 20).
     pub max_iterations: u32,
-    /// `SetMeanErrorToleranceThreshold` (SyN: 0.001), in voxels.
+    /// `SetMeanErrorToleranceThreshold` (SyN: 0.001), in voxels; compared with a relative margin,
+    /// see [`Self::mean_error_limit`].
     pub mean_error_tolerance: f64,
-    /// `SetMaxErrorToleranceThreshold` (SyN: 0.1), in voxels.
+    /// `SetMaxErrorToleranceThreshold` (SyN: 0.1), in voxels; compared with a relative margin,
+    /// see [`Self::max_error_limit`].
     pub max_error_tolerance: f64,
     /// `EnforceBoundaryCondition` (ITK default and SyN: true): boundary voxels of the
     /// inverse are set to zero after every update.
@@ -293,6 +295,22 @@ impl InvertParams {
         max_error_tolerance: 0.1,
         enforce_boundary_condition: true,
     };
+
+    /// The relative margin by which an error must exceed its tolerance for the iteration to go on.
+    /// SyN scales each update so that its largest voxel norm is the gradient step, so with the
+    /// default step of 0.1 the first error of an inversion can equal the 0.1 tolerance; with the
+    /// margin that tie stops the iteration in `f64` on the CPU and in `f32` on the GPU alike.
+    pub const TOLERANCE_MARGIN: f64 = 1e-5;
+
+    /// `max_error_tolerance` widened by [`Self::TOLERANCE_MARGIN`].
+    pub fn max_error_limit(&self) -> f64 {
+        self.max_error_tolerance * (1.0 + Self::TOLERANCE_MARGIN)
+    }
+
+    /// `mean_error_tolerance` widened by [`Self::TOLERANCE_MARGIN`].
+    pub fn mean_error_limit(&self) -> f64 {
+        self.mean_error_tolerance * (1.0 + Self::TOLERANCE_MARGIN)
+    }
 }
 
 /// What ITK's inversion filter reports after a run.
@@ -309,7 +327,8 @@ pub struct InvertStats {
 /// ITK `InvertDisplacementFieldImageFilter`: fixed-point iteration for the inverse of `field`
 /// starting from `initial` (zero when `None`). The loop runs while
 /// `iteration < max_iterations && max_error > max_tolerance && mean_error > mean_tolerance`
-/// where the errors are those measured in the previous body; every body measures
+/// where the errors are those measured in the previous body and each tolerance is widened by
+/// [`InvertParams::TOLERANCE_MARGIN`]; every body measures
 /// `e = psi + field(x + psi)` (scaled by the inverse spacing), then updates
 /// `psi += eps * clamp(-e)` with `eps = 0.75` on the first body and `0.5` afterwards.
 pub fn invert_displacement_field(
@@ -337,8 +356,8 @@ pub fn invert_displacement_field(
         let current = iteration;
         iteration += 1;
         if !(current < params.max_iterations
-            && max_error > params.max_error_tolerance
-            && mean_error > params.mean_error_tolerance)
+            && max_error > params.max_error_limit()
+            && mean_error > params.mean_error_limit())
         {
             break;
         }
@@ -843,6 +862,21 @@ mod tests {
         let (inv, s) = invert_displacement_field(&zero, None, &InvertParams::SYN).unwrap();
         assert_eq!(s.iterations, 1);
         assert!(inv.data().iter().all(|v| *v == [0.0; 3]));
+    }
+
+    #[test]
+    fn an_error_at_the_tolerance_up_to_rounding_stops_the_inversion() {
+        let g = grid([8, 8, 8], [1.0; 3]);
+        let run = |peak: f64| {
+            let u = VectorField::from_fn(g, |_| [peak, 0.0, 0.0]);
+            invert_displacement_field(&u, None, &InvertParams::SYN)
+                .unwrap()
+                .1
+        };
+        let tie = run(0.1 * (1.0 + 1e-6));
+        assert_eq!(tie.iterations, 1);
+        assert!(tie.max_error_norm > 0.1);
+        assert!(run(0.1 * (1.0 + 1e-4)).iterations >= 2);
     }
 
     #[test]

@@ -58,12 +58,12 @@ benchmark = [
     "scipy>=1.15",
 ]
 docs = [
-    "myst-parser>=5.1.0; python_full_version >= '3.11.5'",
-    "pydata-sphinx-theme>=0.24.0; python_full_version >= '3.11.5'",
-    "sphinx>=9.0.4; python_full_version >= '3.11.5'",
-    "sphinx-autoapi>=3.9.0; python_full_version >= '3.11.5'",
-    "sphinx-copybutton>=0.5.2; python_full_version >= '3.11.5'",
-    "sphinx-design>=0.7.0; python_full_version >= '3.11.5'",
+    "myst-parser>=5.1.0; python_full_version >= '3.13'",
+    "pydata-sphinx-theme>=0.24.0; python_full_version >= '3.13'",
+    "sphinx>=9.0.4; python_full_version >= '3.13'",
+    "sphinx-autoapi>=3.9.0; python_full_version >= '3.13'",
+    "sphinx-copybutton>=0.5.2; python_full_version >= '3.13'",
+    "sphinx-design>=0.7.0; python_full_version >= '3.13'",
 ]
 
 [tool.uv]

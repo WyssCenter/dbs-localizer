@@ -12,7 +12,8 @@ another start and other stages, for example only the linear ones. All parameters
 | `out_prefix` | required | Where the files go: a file-name prefix, or a folder when it ends in `/` (see [Output prefix](#output-prefix)). |
 | `iso_mm` | `1.0` | Voxel size of the {term}`registration grid`, in millimetres. |
 | `write_warped` | `False` | Also write the warped moving image. |
-| `adapter` | `None` | Use the GPU whose name contains this text (case-insensitive). `None` uses `FASTWARP_GPU_ADAPTER` if it is set, and otherwise lets FastWarp choose. |
+| `adapter` | `None` | Use the GPU whose name contains this text (case-insensitive). `None` uses `FASTWARP_GPU_ADAPTER` if it is set, and otherwise lets FastWarp choose. Refused with `engine="cpu"`. |
+| `engine` | `None` | `"gpu"`, `"cpu"` or `"auto"`. `None` uses `FASTWARP_ENGINE` if it is set, and otherwise the GPU. See [CPU engine](cpu.md). |
 | `cancel` | `None` | A {class}`~fastwarp.CancelToken` to stop the run from another thread. |
 | `recipe` | `None` | The registration schedule; `None` uses the default. See [Recipes](recipes.md). |
 | `outputs` | `"composite"` | Which transform files to write: `"composite"`, `"split"` or `"both"`, one of {data}`~fastwarp.OUTPUT_LAYOUTS`. See [Output files](outputs.md). |
@@ -114,9 +115,10 @@ direction it maps; the result's `files` lists the paths written.
 
 | Key | Type | Content |
 | --- | --- | --- |
-| `adapter` | `str` | The GPU, its graphics API and type, for example `"Intel(R) Arc(TM) 140V GPU (16GB) (Vulkan, IntegratedGpu)"`. |
+| `engine` | `str` | The engine that ran, `"gpu"` or `"cpu"` (see [CPU engine](cpu.md)). |
+| `adapter` | `str` | The GPU, its graphics API and type, for example `"Intel(R) Arc(TM) 140V GPU (16GB) (Vulkan, IntegratedGpu)"`; on the CPU engine `"cpu (f64, N threads)"`. |
 | `grid` | `list[int]` | Voxels per axis of the registration grid. |
-| `total_s` | `float` | Seconds from opening the GPU to the end of writing the files, including preparing and uploading the images. |
+| `total_s` | `float` | Seconds from opening the GPU or the CPU engine to the end of writing the files, including preparing and uploading the images. |
 | `resample_s` | `float` | Seconds to resample the images to the registration grid. |
 | `preprocess_s` | `float` | Seconds to winsorize and rescale the images. |
 | `linear_s` | `float` | Seconds for the centre-of-mass start and the Rigid and Affine stages. |
@@ -128,11 +130,12 @@ direction it maps; the result's `files` lists the paths written.
 | `affine_parameters` | `list[float]` | The 12 parameters of the affine (the 3 × 3 matrix row by row, then the translation in millimetres): the start and every linear stage combined, as in `0GenericAffine.mat`. |
 | `affine_center` | `list[float]` | The centre of rotation of that affine, in LPS millimetres. |
 | `initial_parameters`, `initial_center` | `list[float]` | The start of the chain: the centre-of-mass translation, the identity, or the given affine. |
-| `linear_stages` | `list[dict]` | One dict per linear stage, in order: `transform` (`"rigid"` or `"affine"`), `iterations` per level, `metric`, the final negative mutual information (`None` when the last level ran no iteration or the stage was dropped), and `dropped`, whether the stage was dropped because an evaluation of its metric had no usable sample. |
+| `linear_stages` | `list[dict]` | One dict per linear stage, in order: `transform` (`"rigid"` or `"affine"`), `iterations` per level, `metric`, the final negative mutual information (`None` when the last level ran no iteration or the stage was dropped), and `dropped`, the reason (`str`) when the stage was dropped because an evaluation of its metric had no usable sample, and `None` when the stage ran. |
+| `linear_check` | `dict` or `None` | What the check of `linear_check_mask` found: `distance_mm` between the plain and the masked result, and `used_mask`, whether the masked result was used. `None` without that mask (see [Scans that reach below the brain](#scans-that-reach-below-the-brain)). |
 | `deformable` | `bool` | Whether a SyN stage ran. |
 | `files` | `list[str]` | The paths written, in the order composites, `0GenericAffine.mat`, warps, warped image. |
-| `peak_gpu_bytes` | `int` | The most GPU memory the engine's buffers held at one time during the run. |
-| `memory_budget_bytes` | `int` | The memory budget the capacity check used. |
+| `peak_gpu_bytes` | `int` or `None` | The most GPU memory the engine's buffers held at one time during the run. `None` on the CPU engine. |
+| `memory_budget_bytes` | `int` or `None` | The memory budget the capacity check used. `None` on the CPU engine. |
 | `recipe` | `dict` | The full recipe that ran, every field present. |
 | `warnings` | `list[str]` | One entry per linear level skipped because its sample points leave mutual information undefined, and one per linear stage dropped because an evaluation of the metric had no usable sample; each is also emitted as a `UserWarning`. Empty when every level ran. |
 

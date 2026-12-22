@@ -25,7 +25,7 @@
 // reading zero (measured against ANTsPy's antsApplyTransforms). See `docs/THIRD_PARTY_PORTS.md`.
 
 //! What a caller does with the transforms after the registration, in parallel Rust instead of
-//! single-threaded ITK: the composed displacement field written as `antsApplyTransforms --compose`
+//! single-threaded ITK: the composed displacement field written as `antsApplyTransforms -o [field.nii.gz,1]`
 //! writes it (the field itself comes from [`fastwarp_reg::dense_field::compose_field`]), and an
 //! image resampled through the transforms with the linear, nearest or Lanczos windowed-sinc
 //! interpolator (`antsApplyTransforms -n ...`).

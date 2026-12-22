@@ -904,7 +904,7 @@ fn parse_initial(o: &Opt) -> Result<InitialArg, Refusal> {
         if name.ends_with(".nii") || name.ends_with(".nii.gz") {
             return unsupported(
                 format!("{} with a displacement field", o.spelled),
-                "FastWarp starts from one affine transform (.mat, .txt).",
+                "FastWarp starts from one affine transform (.mat, .txt, or an .h5 holding one affine).",
             );
         }
         Ok(InitialArg::File { path: p, invert })
@@ -1856,7 +1856,7 @@ mod tests {
             (format!("-r [f.nii.gz,m.nii.gz,2] {SYN} -o o_"), "-r [f.nii.gz,m.nii.gz,2] is not supported: FastWarp initialises by the centres of intensity mass (feature 1) only."),
             (format!("-r [f.nii.gz,m.nii.gz,1] -r a.mat {SYN} -o o_"), "-r given 2 times is not supported: FastWarp starts from one initial transform."),
             (format!("-r [x.nii.gz,m.nii.gz,1] {SYN} -o o_"), "-r [x.nii.gz,m.nii.gz,1] with images other than the first metric's is not supported: FastWarp computes the centres of mass on the images of the first metric."),
-            (format!("-r warp.nii.gz {SYN} -o o_"), "-r with a displacement field is not supported: FastWarp starts from one affine transform (.mat, .txt)."),
+            (format!("-r warp.nii.gz {SYN} -o o_"), "-r with a displacement field is not supported: FastWarp starts from one affine transform (.mat, .txt, or an .h5 holding one affine)."),
             (full("-u"), "-u needs a value, 0 or 1"),
             (full("--minc 1"), "--minc 1 is not supported: FastWarp writes ITK transform files."),
             (full("--foo 1"), "unknown option --foo"),

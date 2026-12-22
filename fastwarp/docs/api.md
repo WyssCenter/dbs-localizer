@@ -428,7 +428,7 @@ write_transform_file(Path::new("backward.h5"), &backward)?;
 ```
 
 - `compose_field(chain, reference)`: `T(x) − x` at every voxel of `reference`, as
-  `antsApplyTransforms --compose` (moved here from the command-line crate).
+  `antsApplyTransforms -o [field.nii.gz,1]` (moved here from the command-line crate).
 - `invert_field(field, initial, options)`: the inverse `v` of `x ↦ x + u(x)`. The update is the
   fixed-point step of ITK's `InvertDisplacementFieldImageFilter`, but the residual
   `‖v(y) + u(y + v(y))‖` is measured in millimetres, the iteration stops when the largest residual

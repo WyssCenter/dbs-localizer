@@ -49,8 +49,8 @@ resampling around it. If you need something on this list, use ANTs or ANTsPy for
   different fixed or moving mask files across its SyN stages.
 - **One stage per linear fit.** A {class}`~fastwarp.LinearSession` fit runs one rigid or one
   affine stage; chain several fits yourself.
-- **No bias-field correction.** Run N4 (for example `ants.n4_bias_field_correction`) before
-  FastWarp if your images need it.
+- **No bias-field correction in Python and the command line.** Run N4 (for example
+  `ants.n4_bias_field_correction`) before FastWarp if your images need it.
 - **Not bit-identical to ANTs.** The results agree closely with ANTs but differ in the last
   digits; see [Troubleshooting](../troubleshooting.md#results-differ-slightly-from-ants).
 
@@ -71,5 +71,6 @@ resampling around it. If you need something on this list, use ANTs or ANTsPy for
   ([Label fusion](label-fusion.md#running-on-the-gpu)). For many atlases and large search windows
   it takes minutes, so restrict it with a mask. `fastwarp ants-joint-fusion` always runs on the
   CPU.
-- **No point transforms.** To move points, use `antsApplyTransformsToPoints` or
-  `ants.apply_transforms_to_points` with the [right file](outputs.md).
+- **No point transforms in Python and the command line.** To move points, use
+  `antsApplyTransformsToPoints` or `ants.apply_transforms_to_points` with the [right
+  file](outputs.md).

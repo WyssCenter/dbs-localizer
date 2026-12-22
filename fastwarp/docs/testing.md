@@ -40,9 +40,16 @@ uv run --no-sync pytest -rs
 | `test_recipe.py` | The recipe as data, checked before any work. |
 | `test_rigid.py`, `test_linear.py` | Rigid and affine fits, masks, and agreement with ANTs fits. |
 | `test_post.py` | {func}`~fastwarp.compose_field` and {func}`~fastwarp.apply_transforms` against ANTsPy. |
+| `test_stages.py` | {func}`~fastwarp.register_syn` with a stage-list recipe: start and stages, winsorizing, output layouts, masks per stage and the linear check mask. |
+| `test_ants_compat.py` | The ANTsPy-compatible layer {mod}`fastwarp.ants` against ANTsPy: argument lists, refusals, warnings, the fallback and the return dict. |
+| `test_cpu_engine.py` | The opt-in [CPU engine](guide/cpu.md) on a small phantom: `engine`, `FASTWARP_ENGINE`, the `"auto"` fallback and its warning, and the refusals. Needs no GPU. |
+| `test_joint_fusion.py` | {func}`~fastwarp.joint_label_fusion` and `fastwarp.ants.joint_label_fusion` (against ANTsPy), and {func}`~fastwarp.register_atlases`. |
 | `test_namespace.py` | The public names of the package. |
 | `test_cli.py` | The [command line](cli.md): every command, its exit status, and that it gives the same results as the Python functions. With `FASTWARP_BIN` set to the standalone `fastwarp` program it also checks that the program behaves like `python -m fastwarp`; unset, those checks skip. |
 | `test_benchmark_metrics.py`, `test_benchmark_fetch.py`, `test_benchmark_recipes.py` | The [accuracy benchmark](benchmarks.md): its metrics, hash-pinned downloads, safe extraction, recipes and pair selection, on tiny synthetic data (no GPU, no network). |
+| `test_benchmark_run_engine.py` | How the benchmark runner picks and records the engine (GPU, CPU or automatic) and skips a pair when there is no GPU, with the engines replaced by stubs. |
+| `test_benchmark_timing.py` | The benchmark's timings (ANTs log parsing, summaries), its linear and post-processing steps and the report's timing tables, with stubs for the engines. No GPU, no ANTs. |
+| `test_release_script.py` | `scripts/release.py`: the file edits and checks of a release, without git or network. |
 | `test_benchmark_smoke.py` | The accuracy benchmark end to end on a synthetic phantom with FastWarp and ANTs. Needs a GPU and ANTsPy; about 30 s on a laptop GPU. |
 
 Details that matter when you change a test:
@@ -64,14 +71,14 @@ Details that matter when you change a test:
 ## Rust tests
 
 ```bash
-PYO3_PYTHON=.venv/bin/python cargo nextest run --locked --workspace --features fastwarp-gpu/dev-tools
+PYO3_PYTHON="$PWD/.venv/bin/python" cargo nextest run --locked --workspace --features fastwarp-gpu/dev-tools
 cargo clippy --locked --workspace --all-targets --features fastwarp-gpu/dev-tools -- -D warnings
 ```
 
-On Windows, `PYO3_PYTHON` is `.venv/Scripts/python.exe`. It is the Python the binding's Rust
-tests are built against. The tests run under [cargo-nextest](https://nexte.st) because it runs
-each test in its own process; the `fastwarp-niftiio` tests share scratch folders by name, which
-races under the threads of `cargo test` (`.config/nextest.toml`).
+On Windows, `PYO3_PYTHON` is the full path to `.venv\Scripts\python.exe`. It is the Python the
+binding's Rust tests are built against. The tests run under [cargo-nextest](https://nexte.st)
+because it runs each test in its own process; the `fastwarp-niftiio` tests share scratch folders by
+name, which races under the threads of `cargo test` (`.config/nextest.toml`).
 
 ## Tests that need a GPU
 
@@ -145,8 +152,8 @@ packages to install; Node.js 20 or later and Chrome). It has two suites:
   `?fault_at=` names the step at which the fault happens (default `rigid`). The case `public`
   opens the page under another host name and checks that it ignores the test parameters there.
 
-The page honours the test parameters (`fault`, `fault_at`, `limits`, `stall`, `plan`) only when it is
-served from `127.0.0.1`, `localhost` or `[::1]`; on Read the Docs and any other site it ignores
+The page honours the test parameters (`fault`, `fault_at`, `limits`, `stall`, `plan`) only when it
+is served from `127.0.0.1`, `localhost` or `[::1]`; on Read the Docs and any other site it ignores
 them, so a link with them cannot trigger a fault on a visitor's device.
 
 ```bash
@@ -164,8 +171,8 @@ drivers, their memory limits or the watchdogs of phones.
 
 | Workflow | When | What |
 | --- | --- | --- |
-| `ci.yml` | Every push to `main` and every pull request | Lint (`cargo fmt`, `clippy`, `ruff`), the Rust tests and the Python tests on Linux x86_64 with Python 3.13, on lavapipe, with a missing adapter or ANTsPy counted as a failure. The Python tests also compare the standalone `fastwarp` program (`FASTWARP_BIN`) with `python -m fastwarp`. |
-| `full.yml` | Non-draft pull requests that change more than documentation (changes to the browser demo's scripts and page count), nightly when `main` has changed, and by hand | The tests against the ANTs programs, with the three programs of the official ANTs 2.6.5 Ubuntu 24.04 release, checked against the SHA-256 sums in `.github/ants-2.6.5-ubuntu-24.04.sha256` and cached; the command-line test against `antsApplyTransforms` runs on lavapipe. Also the `faults` suite of `ci/web-faults.mjs`. |
+| `ci.yml` | Every push to `main` and every pull request | Lint (`cargo fmt`, `clippy`, `ruff`), a clippy check of the engine crates for wasm32, the Rust tests, the Python tests and checks of the installer scripts (ShellCheck, an end-to-end test of `install.sh`, PSScriptAnalyzer for `install.ps1`) on Linux x86_64. The tests run with Python 3.13 on lavapipe, with a missing adapter or ANTsPy counted as a failure. The Python tests also compare the standalone `fastwarp` program (`FASTWARP_BIN`) with `python -m fastwarp`. |
+| `full.yml` | Non-draft pull requests that change more than documentation (changes to the browser demo's scripts and page count), nightly when `main` has changed, and by hand | The tests against the ANTs programs, with the three programs of the official ANTs 2.6.5 Ubuntu 24.04 release, checked against the SHA-256 sums in `.github/ants-2.6.5-ubuntu-24.04.sha256` and cached; the command-line test against `antsApplyTransforms` runs on lavapipe. Also the `faults` suite of `ci/web-faults.mjs`, and a test of `install.ps1` on Windows PowerShell 5.1 and PowerShell 7. |
 | `web.yml` | Pushes to `main` and pull requests that change `crates/fastwarp-core`, `crates/fastwarp-reg`, `crates/fastwarp-gpu`, `crates/fastwarp-web`, `docs/_static/web`, the demo page or its build script, `docs/conf.py`, `docs/requirements.txt`, `Cargo.toml`, `Cargo.lock` or the toolchain, and by hand | The `start` suite of `ci/web-faults.mjs` in headless Chrome on SwiftShader (see [the browser demo in headless Chrome](#the-browser-demo-in-headless-chrome)). |
 | `docs.yml` | Pushes to `main` and pull requests that change the documentation or a file it reads, weekly, and by hand | The HTML build of the documentation with warnings as errors, as Read the Docs builds it (Python 3.13, `docs/requirements.txt` installed with `--require-hashes`). The HTML build fetches the intersphinx inventories of Python, NumPy and ANTsPy; the link check, which depends on every linked site, runs only weekly and by hand. |
 | `audit.yml` | When a lockfile, manifest or workflow changes, and weekly | `cargo deny` and `uv audit`. |
@@ -191,8 +198,8 @@ FASTWARP_BIN="$PWD/target/release/fastwarp" uv run --no-sync pytest tests -v -rs
   -n auto --durations=20
 ```
 
-The job `test` only reports whether both succeeded; it is the check that the ruleset of `main`
-requires, together with `lint`.
+The job `test` only reports whether the jobs `rust`, `python` and `wasm` succeeded; it is the
+check that the ruleset of `main` requires, together with `lint`.
 
 The `ci` nextest profile (`.config/nextest.toml`) of the `rust` job keeps going after a failure,
 prints the failures at the end, and starts two long GPU tests first.
@@ -207,7 +214,7 @@ registration take it from the session fixture `baseline` (`tests/conftest.py`), 
 per process.
 
 Hardware GPUs are not tested in CI: `ci.yml` runs the GPU tests on the lavapipe software
-driver. The hardware in [Performance](performance.md) was measured by hand, and the examples of
+driver. The [benchmark results](benchmarks.md#results) were measured by hand, and the examples of
 this documentation were run on an Intel Arc 140V laptop GPU.
 
 ## What the release workflow tests
@@ -243,10 +250,13 @@ uv run --frozen --only-group docs sphinx-build -W --keep-going -b html docs docs
 uv run --frozen --only-group docs sphinx-build -b linkcheck docs docs/_build/linkcheck
 ```
 
-Use `--only-group docs`; `--group docs` would also build the project. Read the Docs builds with
-Python 3.13 and installs `docs/requirements.txt`, a hash-pinned export of the lockfile, and treats
-warnings as errors; `docs.yml` builds the same way on pull requests. Regenerate the file after
-any change to the `docs` group or `uv.lock`:
+Use `--only-group docs`; `--group docs` would also build the project. The group needs Python 3.13 or
+later, because the Sphinx versions for older Pythons do not allow docutils 0.23.1, which fixes two
+security advisories.
+
+Read the Docs builds with Python 3.13 and installs `docs/requirements.txt`, a hash-pinned export of
+the lockfile, and treats warnings as errors; `docs.yml` builds the same way on pull requests.
+Regenerate the file after any change to the `docs` group or `uv.lock`:
 
 ```bash
 uv export --frozen --only-group docs --no-emit-project --format requirements-txt -o docs/requirements.txt

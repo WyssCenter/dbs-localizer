@@ -15,7 +15,8 @@ or run neuroimaging pipelines, for example to normalize brain MRI onto a templat
   channels such as T1w + T2w.
 - Rigid and affine fits of one image pair, several in a row on images prepared once.
 - Resampling and field composition like `antsApplyTransforms`, on the CPU.
-- Joint label fusion like `antsJointFusion`, on the CPU.
+- Joint label fusion like `antsJointFusion`, on the CPU by default, or largely on the GPU with
+  `mode="hybrid"` or `"gpu"`.
 - A command line, `fastwarp`, for the same steps on NIfTI files.
 - Runs on Vulkan (Linux, Windows), Metal (macOS) and DirectX 12 (Windows) through
   [wgpu](https://wgpu.rs). Before a normalization starts, it checks that a GPU is present and
@@ -41,7 +42,9 @@ The first line is for pip, the second for a uv project (`uv pip install fastwarp
 an existing environment). Wheels are published on PyPI and attached to each
 [GitHub release](https://github.com/WyssCenter/fastwarp/releases) for Linux (x86_64, aarch64),
 macOS (Apple silicon, Intel) and Windows (x86_64), for Python 3.11 and later. FastWarp needs
-NumPy 1.26 or later and a GPU; [ANTsPy](https://github.com/ANTsX/ANTsPy) (`pip install antspyx` or
+NumPy 1.26 or later and a GPU (or the opt-in
+[CPU engine](https://fastwarp.readthedocs.io/latest/guide/cpu.html));
+[ANTsPy](https://github.com/ANTsX/ANTsPy) (`pip install antspyx` or
 `uv add antspyx`; wheels for Python 3.11 to 3.13 on Linux x86_64, macOS and Windows) is optional.
 
 The command line `fastwarp` comes with the Python package. `uv tool install fastwarp` installs
@@ -101,7 +104,7 @@ example 4 for no usable GPU and 5 for a grid too large for the GPU. Reference:
 - [Quickstart](https://fastwarp.readthedocs.io/latest/quickstart.html): first registration, resampling and a rigid fit.
 - [User guide](https://fastwarp.readthedocs.io/latest/user-guide.html): images, output files, recipes, linear fits and GPU memory.
 - [API reference](https://fastwarp.readthedocs.io/latest/api.html) and [environment variables](https://fastwarp.readthedocs.io/latest/environment.html).
-- [Performance](https://fastwarp.readthedocs.io/latest/performance.html) and the [accuracy benchmark](https://fastwarp.readthedocs.io/latest/benchmarks.html): how speed and accuracy are measured against ANTs on public data. No benchmark results yet; earlier measurements on non-public data are on the Performance page, labelled as such.
+- [Speed and accuracy against ANTs](https://fastwarp.readthedocs.io/latest/benchmarks.html): how speed and accuracy are measured against ANTs on public data. On a run with ANTs 2.6.5 (RTX 4090, 1 mm grid, 50 registrations) no accuracy metric differs significantly from ANTs, and a registration takes 1.6 to 2.2 s against 125.5 to 219.0 s.
 - [Troubleshooting](https://fastwarp.readthedocs.io/latest/troubleshooting.html): no GPU found, too little GPU memory.
 
 ## Project

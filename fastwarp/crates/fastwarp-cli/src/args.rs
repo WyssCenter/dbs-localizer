@@ -35,7 +35,7 @@ pub enum Command {
     /// Resample an image onto a reference grid through transforms (antsApplyTransforms).
     Apply(ApplyArgs),
     /// Write transforms as one displacement field on a reference grid
-    /// (antsApplyTransforms --compose).
+    /// (antsApplyTransforms -o [field.nii.gz,1]).
     Compose(ComposeArgs),
     /// Print the default registration recipe as JSON.
     Recipe(RecipeArgs),
