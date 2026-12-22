@@ -1,24 +1,32 @@
-# Licences and third-party notices
+# Licence and third-party notices
 
-```{include} ../README.md
-:start-after: <!-- docs:license -->
-:end-before: <!-- /docs:license -->
-```
+FastWarp is licensed under the Apache License 2.0, reproduced below. Copyright 2026 Wyss Center
+for Bio and Neuroengineering.
 
-[`TRADEMARKS.md`](../TRADEMARKS.md) says what the trademarks mean for a modified version.
-Connectomes are downloaded or imported by you, under the terms each dataset owner sets; the
-[Connectomes](guide/connectomes.md) window shows them before any download. Every release package
-also carries `THIRD_PARTY_LICENSES.md` with the licences of the Rust libraries built into the
-programs.
+Parts of FastWarp are ports of [ITK](https://itk.org) and [ANTs](https://github.com/ANTsX/ANTs),
+which are licensed under the Apache License 2.0 as well. Each ported file keeps the upstream
+copyright line and says what was changed; [Third-party ports](THIRD_PARTY_PORTS.md) lists every
+such file with its upstream source and version. The sample-point generator derives from
+Mersenne Twister code under the BSD-3-Clause licence. The upstream notices are in the `NOTICE`
+file below, which is shipped in every wheel.
 
-## NOTICE
+Every file in the repository states its licence, in an SPDX header or through `REUSE.toml`,
+following the [REUSE](https://reuse.software/) specification. The Code of Conduct is adapted from
+the Contributor Covenant and licensed under CC BY 4.0.
 
-```{literalinclude} ../NOTICE
-:language: text
-```
+The figure on the home page shows the MNI ICBM 2009c template (Copyright 1993–2004 Louis
+Collins, McConnell Brain Imaging Centre, Montreal Neurological Institute, McGill University,
+distributed under its own permissive notice, `LICENSES/LicenseRef-MNI-ICBM2009.txt`) and a scan
+of the SNSX dataset (OpenNeuro ds004470, CC0 1.0). Neither image is part of the Python package.
 
 ## LICENSE
 
 ```{literalinclude} ../LICENSE
+:language: text
+```
+
+## NOTICE
+
+```{literalinclude} ../NOTICE
 :language: text
 ```

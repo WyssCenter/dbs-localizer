@@ -11,16 +11,14 @@ updates:
     cooldown:
       default-days: 7
   - package-ecosystem: cargo
-    directories:
-      - /
-      - /crates/dbsloc-web
+    directory: /
     multi-ecosystem-group: dependencies
     patterns: ["*"]
     cooldown:
       default-days: 7
     versioning-strategy: lockfile-only
   - package-ecosystem: uv
-    directory: /
+    directories: ["/", "/scripts/itk_fixtures"]
     multi-ecosystem-group: dependencies
     patterns: ["*"]
     cooldown:
