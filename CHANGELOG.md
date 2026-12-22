@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The registration engine is FastWarp 0.3.1. The bias-field correction on the graphics card and its processor reference now always count the brightest voxel, so its results change slightly and the two agree more closely. Deformable (SyN) registration no longer differs between graphics cards and the processor when the error of its internal field inversion equals the tolerance, so its results can change slightly too.
 - Every pop-out button now reads *Open in separate window* with a small square-and-arrow icon (it was *Open Viewer in separate window*, *Open Refine normalization in separate window*, *Separate window* and so on), and the separate window opens centred on the main window, on the same screen where the system allows it (Wayland ignores window positions, and a minimised main window leaves the position to the system), instead of wherever the system puts it. The browser client's review screen is headed *Registration review*.
 - In the guided run, opening *Refine normalization*, *Refine localization*, *Stimulation* or *Review now* no longer ends the guide for good: when you close the tool, the guide comes back at the step you left, and *Back to guided run* in the header returns to it at any time.
 - The option *Refine by hand after Normalize* is now called *Refine by hand after normalization* (its hover text and the hint in the registration review read the same way).
