@@ -26,8 +26,8 @@ use crate::outputs::{partial_of, Staged};
 use crate::protocol::{RunEvent, StageOutcome};
 use crate::reg_backend::{cancelled_or, RegBackend, RegChoice, RegEngine, Resolution};
 use crate::stage_impl::{
-    command_from, file_name_of, load_reg_volume_pair, log, require_3d, require_binary,
-    spawn_logged, stage_lock,
+    file_name_of, load_reg_volume_pair, log, require_3d, require_binary, run_tool, stage_lock,
+    ToolExec,
 };
 
 pub const PRECOREG_STAGE: &str = "precoreg";
@@ -40,8 +40,6 @@ const OFF_SFORM_CODE: usize = 254;
 const OFF_QUATERN: usize = 256;
 const OFF_QOFFSET: usize = 268;
 const OFF_SROW: usize = 280;
-
-type ToolExec<'a> = dyn FnMut(&[String]) -> PipelineResult<()> + 'a;
 
 pub fn precoreg_recipe() -> LinearRecipe {
     LinearRecipe {
@@ -106,8 +104,14 @@ pub(crate) fn rotation_to_acquired(precoreg: &Path, acquired: &Path) -> Option<M
 }
 
 pub(crate) fn rotation_angle_deg(m: &Mat3) -> f64 {
-    let trace = m[0][0] + m[1][1] + m[2][2];
-    ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees()
+    let cos = (m[0][0] + m[1][1] + m[2][2] - 1.0) / 2.0;
+    let sin = [m[2][1] - m[1][2], m[0][2] - m[2][0], m[1][0] - m[0][1]]
+        .iter()
+        .map(|v| v * v)
+        .sum::<f64>()
+        .sqrt()
+        / 2.0;
+    sin.atan2(cos).to_degrees()
 }
 
 pub fn reheadered_affine(a: &Mat4, m: &Mat4) -> Mat4 {
@@ -331,10 +335,7 @@ pub fn run_precoreg(
 ) -> PipelineResult<StageOutcome> {
     let reg = crate::reg_backend::choose_for_run(opts.backend_for(crate::stages::Stage::Precoreg))
         .map_err(|e| PipelineError::Message(format!("precoreg: {e}")))?;
-    let mut exec = |argv: &[String]| {
-        let mut cmd = command_from(argv, opts);
-        spawn_logged(&mut cmd, PRECOREG_STAGE, cancel, tx)
-    };
+    let mut exec = |argv: &[String]| run_tool(argv, opts, cancel, tx);
     precoreg_with_cancel(
         sub,
         opts,
