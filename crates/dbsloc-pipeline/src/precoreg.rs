@@ -10,6 +10,7 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 
 use fastwarp_core::{mat4_mul, Mat4};
+use fastwarp_reg::linalg::{mat3_inverse, mat3_mul, Mat3};
 use fastwarp_reg::linear::LinearRecipe;
 use fastwarp_reg::nifti_io::header_from_grid;
 use fastwarp_reg::register::write_linear_output;
@@ -84,6 +85,29 @@ pub fn ras_map_moving_to_fixed(fixed_to_moving_lps: &AffineTransform) -> Pipelin
         .inverse()
         .map_err(|e| PipelineError::Message(format!("precoreg: {e}")))?;
     Ok(lps_flip(&affine_as_mat4(&inverse)))
+}
+
+/// The rotation from the frame of the precoreg image back to the frame its scan was acquired in
+/// (LPS, fixed to moving), read from the two headers. `None` when the images do not share a voxel
+/// grid, so the header of one does not follow from the other.
+pub(crate) fn rotation_to_acquired(precoreg: &Path, acquired: &Path) -> Option<Mat3> {
+    let now = fastwarp_reg::nifti_io::read_grid(precoreg).ok()?;
+    let before = fastwarp_reg::nifti_io::read_grid(acquired).ok()?;
+    let same_spacing = now
+        .spacing()
+        .iter()
+        .zip(before.spacing())
+        .all(|(a, b)| (a - b).abs() < 1e-3);
+    if now.size() != before.size() || !same_spacing {
+        return None;
+    }
+    let to_index = mat3_inverse(&now.direction())?;
+    Some(mat3_mul(&before.direction(), &to_index))
+}
+
+pub(crate) fn rotation_angle_deg(m: &Mat3) -> f64 {
+    let trace = m[0][0] + m[1][1] + m[2][2];
+    ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees()
 }
 
 pub fn reheadered_affine(a: &Mat4, m: &Mat4) -> Mat4 {

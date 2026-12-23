@@ -14,6 +14,8 @@ use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
 use fastwarp_reg::apply::{apply_chain, apply_nifti, Interpolation};
+use fastwarp_reg::init::{initial_transform, InitFeature};
+use fastwarp_reg::linalg::Mat3;
 use fastwarp_reg::linear::{LinearRecipe, LinearStageResult};
 use fastwarp_reg::register::{write_linear_output, write_outputs, LinearPlan};
 use fastwarp_reg::stages::{LinearCheck, StagePlan, StagesOutput};
@@ -65,6 +67,19 @@ fn cancelled(cancel: Option<&AtomicBool>) -> PipelineResult<()> {
     } else {
         Ok(())
     }
+}
+
+/// The start of the T2w to anchor registration (`specs/04` §5.2 step 2): `rotation` about the
+/// centre of mass of the anchor, which maps to the centre of mass of the T2w.
+pub(crate) fn t2_start(
+    anchor: &Volume<f64>,
+    t2: &Volume<f64>,
+    rotation: &Mat3,
+) -> PipelineResult<AffineTransform> {
+    let com = initial_transform(anchor, t2, InitFeature::CentreOfMass).map_err(|e| {
+        PipelineError::Message(format!("normalize: start of the T2w registration: {e}"))
+    })?;
+    Ok(AffineTransform::new(*rotation, com.translation, com.center))
 }
 
 fn reg_failed(engine: &dyn RegEngine, what: &str, e: &dyn std::fmt::Display) -> PipelineError {
@@ -599,18 +614,24 @@ fn run_inner(
                     *affine
                 }
                 None => {
-                    let rigid = engine
-                        .rigid_cancellable(
-                            &LinearRecipe::cohort_rigid(),
+                    let recipe = LinearRecipe::cohort_rigid();
+                    let rigid = match &t2.start_rotation {
+                        Some(rotation) => engine.rigid_from_cancellable(
+                            &recipe,
                             &moving[0],
                             &t2_volume,
+                            t2_start(&moving[0], &t2_volume, rotation)?,
                             job.cancel,
-                        )
-                        .map_err(|e| {
-                            cancelled_or(e, |e| {
-                                reg_failed(engine, "the T2w to anchor rigid registration", e)
-                            })
-                        })?;
+                        ),
+                        None => {
+                            engine.rigid_cancellable(&recipe, &moving[0], &t2_volume, job.cancel)
+                        }
+                    }
+                    .map_err(|e| {
+                        cancelled_or(e, |e| {
+                            reg_failed(engine, "the T2w to anchor rigid registration", e)
+                        })
+                    })?;
                     log_linear_warnings(
                         tx,
                         "normalize",
@@ -657,6 +678,7 @@ fn run_inner(
             );
             if let Some((path, _)) = &injected {
                 extra.insert("reg_t2_coreg_from".into(), json!(path.to_string_lossy()));
+                extra.insert("t2_coreg_start_rotation_deg".into(), Value::Null);
             }
             fixed.push(t2_template);
             moving.push(warped_f64);

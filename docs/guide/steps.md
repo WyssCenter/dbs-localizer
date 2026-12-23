@@ -31,6 +31,12 @@ orientation; only the image header changes. Once its image exists, it is the anc
 coregistration, the normalization, the registration review and everything after. It needs the
 template, like the normalization. It runs automatically before *Coregister* or *Normalize*;
 `--no-coreg` drops it together with the coregistration.
+
+The orientation it finds can differ by several degrees when the step runs again on a slightly
+changed image, for example after an update that changes the bias-field correction. Coordinates in
+the subject's own space (`native`) then change too, but the electrode keeps its place in the
+brain. Compare `native` coordinates only between results that use the same aligned scan; use the
+template coordinates to compare separate runs.
 Specification: [`specs/02_preprocessing.md`](../../specs/02_preprocessing.md) §6.
 
 ## Coregistration

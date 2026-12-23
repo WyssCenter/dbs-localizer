@@ -157,9 +157,10 @@ pub fn build_ants_mr_coreg_argv(
     moving: &Path,
     fixed: &Path,
     out_prefix: &Path,
+    init: Option<&Path>,
     extra: &[String],
 ) -> Vec<String> {
-    build_ants_ct_coreg_argv(ants_bin, moving, fixed, out_prefix, None, None, extra)
+    build_ants_ct_coreg_argv(ants_bin, moving, fixed, out_prefix, init, None, extra)
 }
 
 pub const PRECOREG_CONVERGENCE: &str = "[1000x500x250,1e-6,10]";
@@ -816,6 +817,7 @@ mod tests {
             &p("/raw/sub-1_ses-preop_T2w.nii.gz"),
             &p("/pre/sub-1_ses-preop_T1w_N4.nii.gz"),
             &p("/c/sub-1_T2w_to_T1w"),
+            None,
             &strs(&["--float", "1"]),
         );
         let want = strs(&[
@@ -942,7 +944,7 @@ mod tests {
             build_ants_ct_coreg_argv(&bin, &x, &x, &p("pfx"), None, None, &[]),
             build_ants_ct_coarse_argv(&bin, &x, &x, &p("w"), &x, &[]),
             build_ants_syn_argv(&bin, &x, &x, &p("pfx"), &[]),
-            build_ants_mr_coreg_argv(&bin, &x, &x, &p("pfx"), &[]),
+            build_ants_mr_coreg_argv(&bin, &x, &x, &p("pfx"), None, &[]),
             build_ants_syn_multispectral_argv(&bin, &x, &x, &x, &x, &p("pfx"), &[]),
         ] {
             let i = argv

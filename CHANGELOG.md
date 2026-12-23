@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The registration review says what it shows: a line under the heading explains that the grey image is the one that was moved and that the red lines are the outlines of the reference image drawn on top, and that in a good registration the red lines follow the edges in the grey image. The browser client shows the same line.
 - The abbreviation "QC" is no longer used in text you read: window titles are now *Coregistration review*, *Normalization review*, *Brain shift review* and *Registration review*, the browser client says *Open registration review* and *awaiting review*, and the messages read "review not approved", "review rejected" and "awaiting review".
 
+### Fixed
+
+- The registration of the pre-operative T2w to the T1w could end far from the right position when the alignment to the template (the *precoreg* step) had turned the T1w by a large angle, because the T2w did not get the same turn. The registration now starts from that turn. In 45 test runs on nine subjects with a T2w, one registration was wrong before the change and none after it; the mean localization error against expert localizations stayed the same (1.040 mm). The normalization record notes the angle (`t2_coreg_start_rotation_deg`).
+
 ## [0.3.0] - 2026-12-10
 
 ### Added
