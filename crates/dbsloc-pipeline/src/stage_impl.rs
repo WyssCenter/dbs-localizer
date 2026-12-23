@@ -35,8 +35,8 @@ use fastwarp_reg::transform::{
 use fastwarp_reg::{MaskVolume, Volume};
 
 use crate::ants_argv::{
-    build_ants_apply_transforms_argv, build_ants_ct_coarse_argv, build_ants_ct_coreg_argv,
-    build_ants_mr_coreg_argv, build_ants_normalize_argv, build_n4_argv,
+    asks_for_verbose, build_ants_apply_transforms_argv, build_ants_ct_coarse_argv,
+    build_ants_ct_coreg_argv, build_ants_normalize_argv, build_n4_argv, configured_levels,
 };
 use crate::bids::Subject;
 use crate::bundled_bin::find_binary;
@@ -44,8 +44,8 @@ use crate::coreg_multistart::{
     ct_head_centroid_lps, fixed_head_centroid_lps, fixed_mask_path, fixed_registration_mask,
     load_volume, load_volume_with_header, multistart_record, multistart_work_paths,
     pitch_rotation_lps, select_best_start, write_fixed_mask, write_itk_affine_text,
-    write_multistart_record, DiagnosticTracker, MultistartError, MultistartInit, StartPaths,
-    PITCH_STARTS_DEG,
+    write_multistart_record, DiagnosticTracker, FinalLevelTracker, MultistartError, MultistartInit,
+    StartPaths, PITCH_STARTS_DEG,
 };
 use crate::ct_recon::{
     reconstruct_ct, CtMethod, CtReconError, CtReconRequest, WarpRoute, ORIENTATION_UNRESOLVED,
@@ -65,6 +65,10 @@ use crate::outputs::{unlink_outputs, write_replacing, Staged};
 use crate::paths::{absolute, gui_binary, py_float};
 use crate::protocol::{RunEvent, StageOutcome};
 use crate::reg_backend::{RegBackend, RegChoice, RegEngine, Resolution};
+use crate::rigid_starts::{
+    insert_starts, rigid_ants, rigid_native, AntsRigid, RigidJob, StartsRecord,
+    MIN_START_ROTATION_DEG,
+};
 
 fn exit_code(status: &ExitStatus) -> i32 {
     #[cfg(unix)]
@@ -90,33 +94,18 @@ fn cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::SeqCst))
 }
 
-fn pump_lines<R: std::io::Read>(
-    reader: R,
-    tx: mpsc::Sender<RunEvent>,
-    tail: Option<std::sync::Arc<std::sync::Mutex<String>>>,
-) {
+fn pump_lines<R: std::io::Read>(reader: R, mut on_line: impl FnMut(String)) {
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
     loop {
         buf.clear();
         match reader.read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let line = String::from_utf8_lossy(&buf)
+            Ok(_) => on_line(
+                String::from_utf8_lossy(&buf)
                     .trim_end_matches(['\r', '\n'])
-                    .to_owned();
-                if let Some(t) = tail.as_ref() {
-                    let mut t = t.lock().unwrap_or_else(|p| p.into_inner());
-                    t.push_str(&line);
-                    t.push('\n');
-                    if t.len() > 4 * STDERR_TAIL_CHARS {
-                        let cut = t.len() - 2 * STDERR_TAIL_CHARS;
-                        let cut = (cut..t.len()).find(|&i| t.is_char_boundary(i)).unwrap_or(0);
-                        t.drain(..cut);
-                    }
-                }
-                let _ = tx.send(RunEvent::LogLine { line });
-            }
+                    .to_owned(),
+            ),
         }
     }
 }
@@ -133,6 +122,17 @@ fn tail_of(s: &str) -> String {
     s[start..].to_owned()
 }
 
+fn push_tail(tail: &std::sync::Mutex<String>, line: &str) {
+    let mut t = tail.lock().unwrap_or_else(|p| p.into_inner());
+    t.push_str(line);
+    t.push('\n');
+    if t.len() > 4 * STDERR_TAIL_CHARS {
+        let cut = t.len() - 2 * STDERR_TAIL_CHARS;
+        let cut = (cut..t.len()).find(|&i| t.is_char_boundary(i)).unwrap_or(0);
+        t.drain(..cut);
+    }
+}
+
 /// Spawn `cmd`, stream stdout/stderr as `RunEvent::LogLine`, respect cancellation.
 pub(crate) fn spawn_logged(
     cmd: &mut Command,
@@ -140,6 +140,31 @@ pub(crate) fn spawn_logged(
     cancel: Option<&AtomicBool>,
     tx: Option<&mpsc::Sender<RunEvent>>,
 ) -> PipelineResult<()> {
+    spawn_scored(cmd, 1, true, cancel, tx).map(|_| ())
+}
+
+/// Runs one ANTs program for a [`ToolExec`]. The detailed output that only the program itself
+/// asked for, to read the metric, stays out of the log.
+pub(crate) fn run_tool(
+    argv: &[String],
+    opts: &RunOptions,
+    cancel: Option<&AtomicBool>,
+    tx: Option<&mpsc::Sender<RunEvent>>,
+) -> PipelineResult<Option<f64>> {
+    let quiet = asks_for_verbose(argv) && !asks_for_verbose(&opts.ants_extra);
+    let levels = configured_levels(argv);
+    spawn_scored(&mut command_from(argv, opts), levels, !quiet, cancel, tx)
+}
+
+/// Runs a program with its stderr, and with `log_stdout` its stdout, copied to the log. Returns
+/// the final metric of an `antsRegistration` run with `levels` levels ([`FinalLevelTracker`]).
+fn spawn_scored(
+    cmd: &mut Command,
+    levels: usize,
+    log_stdout: bool,
+    cancel: Option<&AtomicBool>,
+    tx: Option<&mpsc::Sender<RunEvent>>,
+) -> PipelineResult<Option<f64>> {
     let (mut shortened, _aliases) = crate::outputs::shorten_long_inputs(cmd);
     let cmd = &mut shortened;
     let tool = tool_name(cmd);
@@ -174,10 +199,24 @@ pub(crate) fn spawn_logged(
         .ok_or_else(|| PipelineError::Io("missing stderr".into()))?;
     let tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let tx_out = sink.clone();
-    let out_handle = thread::spawn(move || pump_lines(stdout, tx_out, None));
+    let out_handle = thread::spawn(move || {
+        let mut tracker = FinalLevelTracker::new(levels);
+        pump_lines(stdout, |line| {
+            tracker.push_line(&line);
+            if log_stdout {
+                let _ = tx_out.send(RunEvent::LogLine { line });
+            }
+        });
+        tracker.finish()
+    });
     let tx_err = sink.clone();
     let tail_err = std::sync::Arc::clone(&tail);
-    let err_handle = thread::spawn(move || pump_lines(stderr, tx_err, Some(tail_err)));
+    let err_handle = thread::spawn(move || {
+        pump_lines(stderr, |line| {
+            push_tail(&tail_err, &line);
+            let _ = tx_err.send(RunEvent::LogLine { line });
+        });
+    });
     drop(sink);
     let finish_drain = |d: Option<thread::JoinHandle<()>>| {
         if let Some(h) = d {
@@ -207,7 +246,7 @@ pub(crate) fn spawn_logged(
             }
         }
     };
-    let _ = out_handle.join();
+    let metric = out_handle.join().ok().flatten();
     let _ = err_handle.join();
     finish_drain(drain);
 
@@ -222,7 +261,7 @@ pub(crate) fn spawn_logged(
             stderr_tail,
         });
     }
-    Ok(())
+    Ok(metric)
 }
 
 pub(crate) fn log(tx: Option<&mpsc::Sender<RunEvent>>, line: impl Into<String>) {
@@ -340,10 +379,7 @@ pub fn run_preprocess(
         threads: opts.ants_max_threads,
         cancel,
     };
-    let mut exec = |argv: &[String]| {
-        let mut cmd = command_from(argv, opts);
-        spawn_logged(&mut cmd, "preprocess", cancel, tx)
-    };
+    let mut exec = |argv: &[String]| run_tool(argv, opts, cancel, tx);
     preprocess_with(sub, &tools, &mut exec, tx)
 }
 
@@ -749,7 +785,13 @@ pub fn run_coregister(
 
 type CtJob<'a> = dyn FnMut(&mut RegChoice, &Path, &Path, &Staged) -> PipelineResult<String> + 'a;
 type MrJob<'a> =
-    dyn FnMut(&mut RegChoice, &str, &Path, &Path, &Staged) -> PipelineResult<String> + 'a;
+    dyn FnMut(&mut RegChoice, &str, &Path, &Path, &Staged) -> PipelineResult<MrResult> + 'a;
+
+#[derive(Debug)]
+pub(crate) struct MrResult {
+    pub token: String,
+    pub starts: Option<StartsRecord>,
+}
 
 type CoregInputs<'a> = (Option<&'a Path>, Vec<(&'static str, &'a Path)>, PathBuf);
 
@@ -850,17 +892,21 @@ fn coregister_with(
             approval.insert(derivatives::CT_KEY.into(), json!(0));
         }
         for (key, moving) in &mr_images {
-            let name = mr_job(&mut reg, key, moving, &fixed, &staged)?;
-            token.get_or_insert(name);
-            images.insert(
-                (*key).to_owned(),
-                json!({
-                    "method": COREG_METHOD_MR,
-                    "backend": reg.resolution.as_str(),
-                    "image": file_name_of(&derivatives::coreg_mr_image(sub, key)),
-                    "transform": file_name_of(&derivatives::coreg_mr_affine(sub, key)),
-                }),
+            let result = mr_job(&mut reg, key, moving, &fixed, &staged)?;
+            token.get_or_insert(result.token);
+            let mut entry = Map::new();
+            entry.insert("method".into(), json!(COREG_METHOD_MR));
+            entry.insert("backend".into(), json!(reg.resolution.as_str()));
+            entry.insert(
+                "image".into(),
+                json!(file_name_of(&derivatives::coreg_mr_image(sub, key))),
             );
+            entry.insert(
+                "transform".into(),
+                json!(file_name_of(&derivatives::coreg_mr_affine(sub, key))),
+            );
+            insert_starts(&mut entry, "", result.starts.as_ref());
+            images.insert((*key).to_owned(), Value::Object(entry));
             approval.insert((*key).to_owned(), json!(0));
         }
         let mut log = method_log_base(
@@ -998,11 +1044,8 @@ fn coregister_mr(
     staged: &Staged,
     cancel: Option<&AtomicBool>,
     tx: Option<&mpsc::Sender<RunEvent>>,
-) -> PipelineResult<String> {
-    let mut exec = |argv: &[String]| {
-        let mut cmd = command_from(argv, opts);
-        spawn_logged(&mut cmd, "coregister", cancel, tx)
-    };
+) -> PipelineResult<MrResult> {
+    let mut exec = |argv: &[String]| run_tool(argv, opts, cancel, tx);
     coregister_mr_staged(
         sub,
         opts,
@@ -1031,7 +1074,7 @@ pub(crate) fn coregister_mr_with(
     exec: &mut ToolExec<'_>,
     cancel: Option<&AtomicBool>,
     tx: Option<&mpsc::Sender<RunEvent>>,
-) -> PipelineResult<String> {
+) -> PipelineResult<MrResult> {
     std::fs::create_dir_all(&sub.coreg_dir)?;
     std::fs::create_dir_all(derivatives::coreg_transform_dir(sub))?;
     let staged = Staged::mapped(mr_targets(sub, key))?;
@@ -1054,37 +1097,47 @@ fn coregister_mr_staged(
     staged: &Staged,
     cancel: Option<&AtomicBool>,
     tx: Option<&mpsc::Sender<RunEvent>>,
-) -> PipelineResult<String> {
+) -> PipelineResult<MrResult> {
     let warped = derivatives::coreg_mr_image(sub, key);
     let tmp_prefix = coreg_work_prefix(sub, key);
     let tmp_warped = staged.tmp(&warped);
+    let rotation = precoreg_start_rotation(sub);
+    let image = format!("post-op MR {key}");
+    note_centre_of_mass_only(sub, "coreg", &image, tx);
+    let job = RigidJob {
+        stage: "coreg",
+        log_tag: "[coregister]",
+        image: &image,
+        rotation: rotation.as_ref(),
+        cancel,
+        tx,
+    };
 
     let native = reg.engine.as_deref().map(|engine| {
         coregister_mr_native(
             engine,
+            &job,
             key,
             moving,
             fixed,
             &tmp_prefix,
             &tmp_warped,
             opts.ants_max_threads,
-            cancel,
-            tx,
         )
     });
-    match native {
+    let starts = match native {
         None => coregister_mr_ants(
             find_ants,
             exec,
+            &job,
             key,
             moving,
             fixed,
             &tmp_prefix,
             &tmp_warped,
             opts,
-            tx,
         )?,
-        Some(Ok(())) => {}
+        Some(Ok(starts)) => starts,
         Some(Err(PipelineError::Cancelled)) => return Err(PipelineError::Cancelled),
         Some(Err(e)) if reg.requested == RegBackend::Auto => {
             log(
@@ -1105,19 +1158,22 @@ fn coregister_mr_staged(
             coregister_mr_ants(
                 find_ants,
                 exec,
+                &job,
                 key,
                 moving,
                 fixed,
                 &tmp_prefix,
                 &tmp_warped,
                 opts,
-                tx,
-            )?;
+            )?
         }
         Some(Err(e)) => return Err(e),
-    }
+    };
     log(tx, format!("[coregister] done: {}", file_name_of(&warped)));
-    Ok(image_token(&warped))
+    Ok(MrResult {
+        token: image_token(&warped),
+        starts: Some(starts),
+    })
 }
 
 fn empty_warp(what: &str) -> PipelineError {
@@ -1138,46 +1194,56 @@ fn check_warped_mr(path: &Path, key: &str) -> PipelineResult<()> {
 fn coregister_mr_ants(
     find_ants: &dyn Fn() -> PipelineResult<PathBuf>,
     exec: &mut ToolExec<'_>,
+    job: &RigidJob<'_>,
     key: &str,
     moving: &Path,
     fixed: &Path,
     tmp_prefix: &Path,
     tmp_warped: &Path,
     opts: &RunOptions,
-    tx: Option<&mpsc::Sender<RunEvent>>,
-) -> PipelineResult<()> {
+) -> PipelineResult<StartsRecord> {
     let ants = find_ants()?;
     log(
-        tx,
+        job.tx,
         format!(
             "[coregister] antsRegistration rigid {} → {} ({key})",
             moving.display(),
             fixed.display()
         ),
     );
-    let argv = build_ants_mr_coreg_argv(&ants, moving, fixed, tmp_prefix, None, &opts.ants_extra);
-    exec(&argv)?;
+    let starts = rigid_ants(
+        job,
+        &AntsRigid {
+            ants: &ants,
+            moving,
+            fixed,
+            out_prefix: tmp_prefix,
+            extra: &opts.ants_extra,
+            check_warped: &|warped| check_warped_mr(warped, key),
+        },
+        exec,
+    )?;
     if !tmp_warped.is_file() {
         return Err(PipelineError::Message(format!(
             "coreg: antsRegistration wrote no warped {key}"
         )));
     }
-    check_warped_mr(tmp_warped, key)
+    Ok(starts)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn coregister_mr_native(
     engine: &dyn RegEngine,
+    job: &RigidJob<'_>,
     key: &str,
     moving: &Path,
     fixed: &Path,
     tmp_prefix: &Path,
     tmp_warped: &Path,
     threads: Option<u32>,
-    cancel: Option<&AtomicBool>,
-    tx: Option<&mpsc::Sender<RunEvent>>,
-) -> PipelineResult<()> {
-    if cancelled(cancel) {
+) -> PipelineResult<StartsRecord> {
+    let tx = job.tx;
+    if cancelled(job.cancel) {
         return Err(PipelineError::Cancelled);
     }
     log(
@@ -1187,21 +1253,12 @@ fn coregister_mr_native(
             engine.label()
         ),
     );
-    let work = || -> PipelineResult<()> {
+    let work = || -> PipelineResult<StartsRecord> {
         let (fixed_vol, moving_vol) =
             load_reg_volume_pair((fixed, "anchor image"), (moving, "post-op MR"), "coreg")?;
-        let out = engine
-            .rigid_cancellable(
-                &LinearRecipe::cohort_rigid(),
-                &fixed_vol,
-                &moving_vol,
-                cancel,
-            )
-            .map_err(|e| {
-                crate::reg_backend::cancelled_or(e, |e| {
-                    native_coreg_err(engine, "the post-op MR rigid registration", e)
-                })
-            })?;
+        let (out, starts) = rigid_native(job, engine, &fixed_vol, &moving_vol, &|e| {
+            native_coreg_err(engine, "the post-op MR rigid registration", e)
+        })?;
         log_linear_warnings(
             tx,
             "coreg",
@@ -1227,7 +1284,8 @@ fn coregister_mr_native(
         Volume::from_vec(*fixed_vol.grid(), data)
             .map_err(|e| native_coreg_err(engine, "resampling the post-op MR", &e))?
             .save_nifti(tmp_warped)
-            .map_err(|e| native_coreg_err(engine, "writing the warped post-op MR", &e))
+            .map_err(|e| native_coreg_err(engine, "writing the warped post-op MR", &e))?;
+        Ok(starts)
     };
     crate::reg_backend::with_worker_threads(threads, work)
         .map_err(|e| PipelineError::Message(format!("coreg: {e}")))?
@@ -1980,7 +2038,7 @@ fn read_tail<R: std::io::Read>(reader: R) -> String {
 
 const FAILURE_REASON_CHARS: usize = 300;
 
-fn short_reason(stderr: &str) -> String {
+pub(crate) fn short_reason(stderr: &str) -> String {
     let lines: Vec<&str> = stderr
         .lines()
         .map(str::trim)
@@ -2085,7 +2143,7 @@ fn run_coarse_start(
     }
 }
 
-fn oom_hint(tool: &str) -> String {
+pub(crate) fn oom_hint(tool: &str) -> String {
     if tool == "antsApplyTransforms" {
         "antsApplyTransforms killed (signal 9, often OOM). Same mitigations as \
          antsRegistration: coarser --norm-isotropic-mm, etc."
@@ -2159,16 +2217,41 @@ pub fn plan_norm_channels(sub: &Subject, opts: &RunOptions) -> PipelineResult<No
         transform: derivatives::coreg_t2_affine(sub),
         warped: derivatives::coreg_t2_image(sub),
         work_prefix: coreg_work_prefix(sub, NORM_T2_CHANNEL),
-        start_rotation: t2_start_rotation(sub).map(Box::new),
+        start_rotation: precoreg_start_rotation(sub).map(Box::new),
     }))
 }
 
-fn t2_start_rotation(sub: &Subject) -> Option<fastwarp_reg::Mat3> {
+/// The rotation from the precoreg image back to the frame its scan was acquired in; `None` without
+/// a precoreg image or when it does not match the voxel grid of its source.
+fn precoreg_rotation(sub: &Subject) -> Option<fastwarp_reg::Mat3> {
     let precoreg = derivatives::precoreg_image(sub);
     if !precoreg.is_file() {
         return None;
     }
     crate::precoreg::rotation_to_acquired(&precoreg, sub.anchor_best()?)
+}
+
+/// [`precoreg_rotation`], `None` when it is too small to give a second start.
+fn precoreg_start_rotation(sub: &Subject) -> Option<fastwarp_reg::Mat3> {
+    precoreg_rotation(sub)
+        .filter(|r| crate::precoreg::rotation_angle_deg(r) >= MIN_START_ROTATION_DEG)
+}
+
+fn note_centre_of_mass_only(
+    sub: &Subject,
+    stage: &str,
+    image: &str,
+    tx: Option<&mpsc::Sender<RunEvent>>,
+) {
+    if derivatives::precoreg_image(sub).is_file() && precoreg_rotation(sub).is_none() {
+        log(
+            tx,
+            format!(
+                "dbsloc: note: {stage}: the precoreg image does not match its source image; the \
+                 {image} registration starts from the centres of mass only"
+            ),
+        );
+    }
 }
 
 pub(crate) struct NormTools<'a> {
@@ -2180,7 +2263,8 @@ pub(crate) struct NormTools<'a> {
     pub scrf: Option<ScrfMask>,
 }
 
-type ToolExec<'a> = dyn FnMut(&[String]) -> PipelineResult<()> + 'a;
+/// Runs one external program and returns the final registration metric it printed, if any.
+pub(crate) type ToolExec<'a> = dyn FnMut(&[String]) -> PipelineResult<Option<f64>> + 'a;
 
 /// SyN anchor → template, then apply the composite to the post-op CT.
 ///
@@ -2256,10 +2340,7 @@ pub fn run_normalize(
         cancel,
         scrf,
     };
-    let mut exec = |argv: &[String]| {
-        let mut cmd = command_from(argv, opts);
-        spawn_logged(&mut cmd, "normalize", cancel, tx)
-    };
+    let mut exec = |argv: &[String]| run_tool(argv, opts, cancel, tx);
     let outcome = normalize_with(sub, opts, &tools, &mut exec, tx)?;
     if let Some(template) = opts.normalization_template.as_deref() {
         match crate::space_bridge::ensure_bridge(template, opts, cancel, tx) {
@@ -2405,22 +2486,6 @@ fn resample_for_ants(src: &Path, out: &Path, mm: f64) -> PipelineResult<PathBuf>
         .map_err(|e| PipelineError::Message(format!("normalize: resample for ANTs: {e}")))
 }
 
-fn write_t2_start(
-    work: &Path,
-    anchor: &Path,
-    t2: &Path,
-    rotation: &fastwarp_reg::Mat3,
-) -> PipelineResult<PathBuf> {
-    let (anchor, t2) =
-        load_reg_volume_pair((anchor, "anchor image"), (t2, "T2w image"), "normalize")?;
-    let start = crate::norm_native::t2_start(&anchor, &t2, rotation)?;
-    std::fs::create_dir_all(work)?;
-    let prefix = work.join("t2_start_");
-    write_linear_output(&prefix, &start)
-        .map_err(|e| PipelineError::Message(format!("normalize: {e}")))?;
-    Ok(suffixed(&prefix, ANTS_AFFINE_SUFFIX))
-}
-
 fn path_json(p: &Path) -> Value {
     json!(absolute(p).to_string_lossy())
 }
@@ -2466,13 +2531,6 @@ fn norm_channels_json(
             m.insert("t2_source".into(), path_json(&t2.source));
             m.insert("t2_coreg_transform".into(), path_json(&t2.transform));
             m.insert("t2_coreg_warped".into(), path_json(&t2.warped));
-            m.insert(
-                "t2_coreg_start_rotation_deg".into(),
-                json!(t2
-                    .start_rotation
-                    .as_deref()
-                    .map(crate::precoreg::rotation_angle_deg)),
-            );
         }
         NormChannels::T1Only(reason) => {
             m.insert("channels".into(), json!([sub.anchor_modality]));
@@ -2482,10 +2540,10 @@ fn norm_channels_json(
             m.insert("t2_source".into(), Value::Null);
             m.insert("t2_coreg_transform".into(), Value::Null);
             m.insert("t2_coreg_warped".into(), Value::Null);
-            m.insert("t2_coreg_start_rotation_deg".into(), Value::Null);
             m.insert("note".into(), json!(reason));
         }
     }
+    insert_starts(&mut m, "t2_coreg_", None);
     m.insert("norm_isotropic_mm".into(), json!(grid.mm));
     m.insert("norm_grid_source".into(), json!(grid.source.as_str()));
     m.insert("norm_grid_note".into(), json!(grid.note));
@@ -3236,25 +3294,8 @@ pub(crate) fn normalize_with(
         let tmp = crate::outputs::partial_of(&t);
         pairs.push((t, tmp));
     }
-    if let NormChannels::Multispectral(t2) = &channels {
-        if let Some(rotation) = &t2.start_rotation {
-            log(
-                tx,
-                format!(
-                    "[normalize] {NORM_T2_CHANNEL} registration starts from the precoreg rotation \
-                     ({:.1} degrees)",
-                    crate::precoreg::rotation_angle_deg(rotation)
-                ),
-            );
-        } else if derivatives::precoreg_image(sub).is_file() {
-            log(
-                tx,
-                format!(
-                    "dbsloc: note: normalize: the precoreg image does not match its source image; \
-                     the {NORM_T2_CHANNEL} registration starts from the centres of mass only"
-                ),
-            );
-        }
+    if let NormChannels::Multispectral(_) = &channels {
+        note_centre_of_mass_only(sub, "normalize", NORM_T2_CHANNEL, tx);
         std::fs::create_dir_all(&sub.coreg_dir)?;
         std::fs::create_dir_all(derivatives::coreg_transform_dir(sub))?;
     }
@@ -3321,6 +3362,7 @@ pub(crate) fn normalize_with(
         let ants = tools.ants.as_deref().ok_or_else(|| {
             PipelineError::Message("normalize: antsRegistration not found (bundled or PATH)".into())
         })?;
+        let mut extra = Map::new();
         let t2_moving = match &channels {
             NormChannels::Multispectral(t2) => {
                 log(
@@ -3331,21 +3373,27 @@ pub(crate) fn normalize_with(
                         moving.display()
                     ),
                 );
-                let start = match &t2.start_rotation {
-                    Some(rotation) => {
-                        Some(write_t2_start(&resample_dir, moving, &t2.source, rotation)?)
-                    }
-                    None => None,
-                };
-                let argv = build_ants_mr_coreg_argv(
-                    ants,
-                    &t2.source,
-                    moving,
-                    &t2.work_prefix,
-                    start.as_deref(),
-                    &opts.ants_extra,
-                );
-                exec(&argv).map_err(with_oom_hint)?;
+                let starts = rigid_ants(
+                    &RigidJob {
+                        stage: "normalize",
+                        log_tag: "[normalize]",
+                        image: NORM_T2_CHANNEL,
+                        rotation: t2.start_rotation.as_deref(),
+                        cancel: tools.cancel,
+                        tx,
+                    },
+                    &AntsRigid {
+                        ants,
+                        moving: &t2.source,
+                        fixed: moving,
+                        out_prefix: &t2.work_prefix,
+                        extra: &opts.ants_extra,
+                        check_warped: &|_| Ok(()),
+                    },
+                    exec,
+                )
+                .map_err(with_oom_hint)?;
+                insert_starts(&mut extra, "t2_coreg_", Some(&starts));
                 let warped = staged.tmp(&t2.warped);
                 if !warped.is_file() {
                     return Err(PipelineError::Message(format!(
@@ -3425,7 +3473,7 @@ pub(crate) fn normalize_with(
             scrf,
             syn.preset,
             None,
-            Some(&reg_record(&tools.reg, None)),
+            Some(&reg_record(&tools.reg, Some(extra))),
         );
         stage_norm_affines(&staged, &transforms, &linear, &mut rec)?;
         let text = serde_json::to_string_pretty(&rec)?;
@@ -3511,7 +3559,7 @@ fn apply_postop_to_template(
         composite,
         &opts.ants_extra,
     );
-    exec(&argv)
+    exec(&argv).map(|_| ())
 }
 
 const NO_ELECTRODE_MSG: &str = "no electrode model set; pass el_model in RunOptions (CLI \
@@ -4745,7 +4793,9 @@ fn launch_scene3d(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ants_argv::{build_ants_syn_argv, build_ants_syn_multispectral_argv};
+    use crate::ants_argv::{
+        build_ants_mr_coreg_argv, build_ants_syn_argv, build_ants_syn_multispectral_argv,
+    };
 
     fn scratch(name: &str) -> (PathBuf, Subject) {
         let d = std::env::temp_dir().join(format!("dbsloc_stage_{name}_{}", std::process::id()));
@@ -5388,12 +5438,12 @@ mod tests {
         calls: &mut Vec<Vec<String>>,
         image: PathBuf,
         fail_syn: bool,
-    ) -> impl FnMut(&[String]) -> PipelineResult<()> + '_ {
+    ) -> impl FnMut(&[String]) -> PipelineResult<Option<f64>> + '_ {
         move |argv: &[String]| {
             calls.push(argv.to_vec());
             if argv[0] == "antsApplyTransforms" {
                 std::fs::copy(&image, arg_after(argv, "-o")).unwrap();
-                return Ok(());
+                return Ok(None);
             }
             let syn = argv.iter().any(|a| a.starts_with("SyN["));
             if syn && fail_syn {
@@ -5416,7 +5466,7 @@ mod tests {
             } else {
                 std::fs::write(format!("{pfx}0GenericAffine.mat"), b"tx").unwrap();
             }
-            Ok(())
+            Ok(None)
         }
     }
 
@@ -5517,6 +5567,12 @@ mod tests {
             path_json(&derivatives::coreg_t2_affine(sub))
         );
         assert_eq!(rec["template"][1], path_json(&case.t2_tpl));
+        assert!(rec["t2_coreg_start_rotation_deg"].is_null());
+        assert_eq!(
+            rec["t2_coreg_starts"],
+            json!([{"start": "centre_of_mass", "metric": null}])
+        );
+        assert_eq!(rec["t2_coreg_start"], json!("centre_of_mass"));
         assert!(rec.get("note").is_none());
         let fwd_affine = derivatives::norm_forward_affine(sub, &space);
         let inv_affine = derivatives::norm_inverse_affine(sub, &space);
@@ -5611,6 +5667,13 @@ mod tests {
         assert_eq!(rec["norm_isotropic_mm"], json!(1.0));
         assert_eq!(rec["norm_grid_source"], json!("template"));
         assert!(rec["t2_source"].is_null());
+        for key in [
+            "t2_coreg_start_rotation_deg",
+            "t2_coreg_starts",
+            "t2_coreg_start",
+        ] {
+            assert_eq!(rec.get(key), Some(&Value::Null), "{key}");
+        }
         assert!(
             rec["note"].as_str().unwrap().contains("no pre-op T2w"),
             "{rec}"
@@ -6959,7 +7022,7 @@ mod tests {
         }
     }
 
-    fn never_exec(_: &[String]) -> PipelineResult<()> {
+    fn never_exec(_: &[String]) -> PipelineResult<Option<f64>> {
         panic!("no external program may run on the wgpu backend");
     }
 
@@ -7655,10 +7718,10 @@ mod tests {
             threads: None,
             cancel: None,
         };
-        let mut exec = |argv: &[String]| -> PipelineResult<()> {
+        let mut exec = |argv: &[String]| -> PipelineResult<Option<f64>> {
             let at = argv.iter().position(|a| a == "-o").unwrap();
             std::fs::write(&argv[at + 1], b"n4").unwrap();
-            Ok(())
+            Ok(None)
         };
         let out = preprocess_with(&sub, &tools, &mut exec, None).unwrap();
         assert!(matches!(out, StageOutcome::Completed(_)));
@@ -8190,7 +8253,7 @@ mod tests {
         calls: &mut Vec<Vec<String>>,
         image: PathBuf,
         t: [f64; 3],
-    ) -> impl FnMut(&[String]) -> PipelineResult<()> + '_ {
+    ) -> impl FnMut(&[String]) -> PipelineResult<Option<f64>> + '_ {
         move |argv: &[String]| {
             calls.push(argv.to_vec());
             let out = arg_after(argv, "--output");
@@ -8203,7 +8266,14 @@ mod tests {
             if let Some(w) = warped {
                 std::fs::copy(&image, w).unwrap();
             }
-            Ok(())
+            Ok(None)
+        }
+    }
+
+    fn mr_token(key: &str) -> MrResult {
+        MrResult {
+            token: format!("mr-{key}"),
+            starts: None,
         }
     }
 
@@ -8388,7 +8458,7 @@ mod tests {
         let sub = &case.sub;
         let precoreg = sub.anchor_in_use().unwrap();
         let mut calls = Vec::new();
-        let mut start = None;
+        let mut start: Option<TransformChain> = None;
         {
             let mut fake = fake_ants(&mut calls, precoreg.clone(), false);
             let mut exec = |argv: &[String]| {
@@ -8460,17 +8530,590 @@ mod tests {
         };
         let diff = fastwarp_reg::linalg::mat3_max_abs_diff(&got.matrix, &want);
         assert!(diff < 0.03, "{diff}: {got:?}");
+        let rec = read_record(&case);
+        assert_eq!(rec["t2_coreg_start"], json!("precoreg_rotation"));
+        assert!((rec["t2_coreg_start_rotation_deg"].as_f64().unwrap() - 60.0).abs() < 1e-3);
+        let metric = |i: usize| rec["t2_coreg_starts"][i]["metric"].as_f64().unwrap();
+        assert!(metric(0) < metric(1), "{rec}");
         let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Start {
+        Metric(f64),
+        Silent,
+        Exit(i32),
+    }
+
+    fn starts_from_centres(argv: &[String]) -> bool {
+        arg_after(argv, "--initial-moving-transform").starts_with('[')
+    }
+
+    fn two_start_ants<'a>(
+        calls: &'a mut Vec<Vec<String>>,
+        rotation: (Start, PathBuf),
+        centre: (Start, PathBuf),
+    ) -> impl FnMut(&[String]) -> PipelineResult<Option<f64>> + 'a {
+        move |argv: &[String]| {
+            if !argv.iter().any(|a| a == "--initial-moving-transform")
+                || argv.iter().any(|a| a.starts_with("SyN["))
+            {
+                return fake_ants(calls, rotation.1.clone(), false)(argv);
+            }
+            let (centred, (start, image)) = if starts_from_centres(argv) {
+                (true, &centre)
+            } else {
+                let init = arg_after(argv, "--initial-moving-transform");
+                assert!(Path::new(&init).is_file(), "{init}");
+                (false, &rotation)
+            };
+            let shift = if centred { 2.0 } else { 1.0 };
+            fake_rigid_ants(calls, image.clone(), [shift, 0.0, 0.0])(argv)?;
+            match *start {
+                Start::Metric(m) => Ok(Some(m)),
+                Start::Silent => Ok(None),
+                Start::Exit(code) => Err(PipelineError::ToolFailed {
+                    tool: "antsRegistration".into(),
+                    code,
+                    stderr_tail: "ITK ERROR: boom".into(),
+                }),
+            }
+        }
+    }
+
+    fn shift_of(transform: &Path) -> f64 {
+        read_transform_file(transform).unwrap().apply([0.0; 3])[0]
+    }
+
+    fn no_coreg_partials(sub: &Subject) -> bool {
+        no_partials(&sub.coreg_dir) && no_partials(&derivatives::coreg_transform_dir(sub))
+    }
+
+    #[test]
+    fn the_better_of_the_two_t2_starts_on_ants_is_committed() {
+        for (n, rotation, centre, winner) in [
+            (
+                0,
+                Start::Metric(-0.5),
+                Start::Metric(-0.3),
+                "precoreg_rotation",
+            ),
+            (
+                1,
+                Start::Metric(-0.3),
+                Start::Metric(-0.5),
+                "centre_of_mass",
+            ),
+            (
+                2,
+                Start::Metric(-0.4),
+                Start::Metric(-0.4),
+                "precoreg_rotation",
+            ),
+            (3, Start::Exit(1), Start::Metric(-0.1), "centre_of_mass"),
+            (4, Start::Metric(-0.1), Start::Exit(1), "precoreg_rotation"),
+            (5, Start::Silent, Start::Metric(-0.1), "centre_of_mass"),
+            (6, Start::Silent, Start::Silent, "precoreg_rotation"),
+            (7, Start::Exit(1), Start::Silent, "centre_of_mass"),
+        ] {
+            let (mut case, _) = turned_precoreg_case(&format!("t2_two_{n}"), 25.0);
+            if n == 1 {
+                case.opts.ants_extra = ["--verbose", "0", "--float", "1"]
+                    .map(str::to_owned)
+                    .to_vec();
+            }
+            let sub = &case.sub;
+            let precoreg = sub.anchor_in_use().unwrap();
+            let t2 = sub.preop_t2_nonanchor().unwrap().to_path_buf();
+            let mut calls = Vec::new();
+            {
+                let mut exec = two_start_ants(
+                    &mut calls,
+                    (rotation, precoreg.clone()),
+                    (centre, t2.clone()),
+                );
+                normalize_with(sub, &case.opts, &tools(), &mut exec, None).unwrap();
+            }
+            assert_eq!(calls.len(), 3, "{calls:#?}");
+            assert!(!starts_from_centres(&calls[0]));
+            assert!(starts_from_centres(&calls[1]));
+            for argv in &calls[..2] {
+                assert_eq!(argv.iter().filter(|a| *a == "--verbose").count(), 1);
+                assert_eq!(arg_after(argv, "--verbose"), "1");
+            }
+            let names = staged_argv_names(&calls);
+            assert!(names.iter().all(|f| f.len() <= 32), "{names:?}");
+            let centred = winner == "centre_of_mass";
+            assert_eq!(
+                shift_of(&derivatives::coreg_t2_affine(sub)),
+                if centred { 2.0 } else { 1.0 },
+                "case {n}"
+            );
+            let image = if centred { &t2 } else { &precoreg };
+            assert_eq!(
+                std::fs::read(derivatives::coreg_t2_image(sub)).unwrap(),
+                std::fs::read(image).unwrap(),
+                "case {n}"
+            );
+            let rec = read_norm_channels(sub).unwrap();
+            assert_eq!(rec["t2_coreg_start"], json!(winner), "case {n}");
+            let metric = |s: Start| match s {
+                Start::Metric(m) => json!(m),
+                _ => Value::Null,
+            };
+            assert_eq!(
+                rec["t2_coreg_starts"],
+                json!([
+                    {"start": "precoreg_rotation", "metric": metric(rotation)},
+                    {"start": "centre_of_mass", "metric": metric(centre)},
+                ])
+            );
+            assert!(no_coreg_partials(sub));
+            let _ = std::fs::remove_dir_all(&case.root);
+        }
+    }
+
+    #[test]
+    fn two_failing_t2_starts_on_ants_keep_the_previous_outputs() {
+        for (n, codes, want) in [
+            (0, [1, 2], "antsRegistration failed with 2"),
+            (1, [-9, 1], "often OOM"),
+            (2, [1, -9], "often OOM"),
+        ] {
+            let (case, _) = turned_precoreg_case(&format!("t2_both_fail_{n}"), 25.0);
+            let sub = &case.sub;
+            let previous = [
+                derivatives::coreg_t2_affine(sub),
+                derivatives::coreg_t2_image(sub),
+            ];
+            for p in &previous {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, b"previous").unwrap();
+            }
+            let image = sub.anchor_in_use().unwrap();
+            let mut calls = Vec::new();
+            let (tx, rx) = mpsc::channel();
+            let e = {
+                let mut exec = two_start_ants(
+                    &mut calls,
+                    (Start::Exit(codes[0]), image.clone()),
+                    (Start::Exit(codes[1]), image),
+                );
+                normalize_with(sub, &case.opts, &tools(), &mut exec, Some(&tx)).unwrap_err()
+            };
+            assert!(e.to_string().contains(want), "{e}");
+            assert_eq!(calls.len(), 2);
+            let reasons = rx
+                .try_iter()
+                .filter(|ev| {
+                    matches!(ev, RunEvent::LogLine { line }
+                        if line.starts_with("[normalize] T2w start")
+                            && line.contains("ITK ERROR: boom"))
+                })
+                .count();
+            assert_eq!(reasons, 2);
+            for p in &previous {
+                assert_eq!(std::fs::read(p).unwrap(), b"previous");
+            }
+            assert!(no_coreg_partials(sub));
+            let _ = std::fs::remove_dir_all(&case.root);
+        }
+    }
+
+    #[test]
+    fn a_cancel_in_the_second_ants_start_leaves_no_work_files() {
+        let (case, _) = turned_precoreg_case("t2_two_cancel", 25.0);
+        let sub = &case.sub;
+        let image = sub.anchor_in_use().unwrap();
+        let mut calls = Vec::new();
+        let e = {
+            let mut fake = two_start_ants(
+                &mut calls,
+                (Start::Metric(-0.5), image.clone()),
+                (Start::Metric(-0.3), image),
+            );
+            let mut exec = |argv: &[String]| {
+                let metric = fake(argv)?;
+                if starts_from_centres(argv) {
+                    return Err(PipelineError::Cancelled);
+                }
+                Ok(metric)
+            };
+            normalize_with(sub, &case.opts, &tools(), &mut exec, None).unwrap_err()
+        };
+        assert!(matches!(e, PipelineError::Cancelled), "{e}");
+        assert_eq!(calls.len(), 2);
+        assert!(!derivatives::coreg_t2_affine(sub).exists());
+        assert!(no_coreg_partials(sub));
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    fn coregister_mr_logged(
+        case: &NormCase,
+        reg: RegChoice,
+        exec: &mut ToolExec<'_>,
+    ) -> PipelineResult<Value> {
+        coregister_with(
+            &case.sub,
+            reg,
+            &mut |_, _, _, _| panic!("no CT in this subject"),
+            &mut |reg, key, moving, fixed, staged| {
+                coregister_mr_staged(
+                    &case.sub,
+                    &case.opts,
+                    reg,
+                    key,
+                    moving,
+                    fixed,
+                    &fake_ants_path,
+                    exec,
+                    staged,
+                    None,
+                    None,
+                )
+            },
+        )?;
+        let log = std::fs::read_to_string(derivatives::coreg_method_log(&case.sub))?;
+        Ok(serde_json::from_str(&log)?)
+    }
+
+    #[test]
+    fn the_better_of_the_two_post_op_mr_starts_on_ants_is_committed_and_recorded() {
+        for (fallback, rotation, centre, winner) in [
+            (false, -0.5, -0.3, "precoreg_rotation"),
+            (false, -0.3, -0.5, "centre_of_mass"),
+            (true, -0.3, -0.5, "centre_of_mass"),
+        ] {
+            let (mut case, _) = turned_precoreg_case("mr_two", 25.0);
+            add_postop_mr(&mut case, "acq-ax_T1w", blob);
+            let sub = &case.sub;
+            let precoreg = sub.anchor_in_use().unwrap();
+            let moving = sub.postop_mr_images()[0].1.to_path_buf();
+            let reg = if fallback {
+                RegChoice {
+                    requested: RegBackend::Auto,
+                    resolution: Resolution::Wgpu,
+                    engine: Some(Box::new(RigidFailingEngine)),
+                }
+            } else {
+                RegChoice::ants(RegBackend::Ants)
+            };
+            let mut calls = Vec::new();
+            let log = {
+                let mut exec = two_start_ants(
+                    &mut calls,
+                    (Start::Metric(rotation), precoreg.clone()),
+                    (Start::Metric(centre), moving.clone()),
+                );
+                coregister_mr_logged(&case, reg, &mut exec).unwrap()
+            };
+            assert_eq!(calls.len(), 2);
+            let entry = &log["ax_MRI"];
+            assert_eq!(entry["backend"], json!("ants"));
+            assert_eq!(entry["start"], json!(winner));
+            assert!((entry["start_rotation_deg"].as_f64().unwrap() - 25.0).abs() < 1e-3);
+            assert_eq!(
+                entry["starts"],
+                json!([
+                    {"start": "precoreg_rotation", "metric": rotation},
+                    {"start": "centre_of_mass", "metric": centre},
+                ])
+            );
+            let centred = winner == "centre_of_mass";
+            assert_eq!(
+                shift_of(&derivatives::coreg_mr_affine(sub, "ax_MRI")),
+                if centred { 2.0 } else { 1.0 }
+            );
+            assert_eq!(
+                std::fs::read(derivatives::coreg_mr_image(sub, "ax_MRI")).unwrap(),
+                std::fs::read(if centred { &moving } else { &precoreg }).unwrap()
+            );
+            assert!(no_coreg_partials(sub));
+            let _ = std::fs::remove_dir_all(&case.root);
+        }
+    }
+
+    #[test]
+    fn the_post_op_mr_record_without_a_precoreg_image_names_one_start() {
+        let mut case = norm_case("mr_one_start", false, false);
+        add_postop_mr(&mut case, "acq-ax_T1w", nii);
+        let moving = case.sub.postop_mr_images()[0].1.to_path_buf();
+        let mut calls = Vec::new();
+        let log = {
+            let mut exec = fake_rigid_ants(&mut calls, moving, [0.0; 3]);
+            coregister_mr_logged(&case, RegChoice::ants(RegBackend::Ants), &mut exec).unwrap()
+        };
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].iter().any(|a| a == "--verbose"));
+        let entry = &log["ax_MRI"];
+        assert_eq!(entry.get("start_rotation_deg"), Some(&Value::Null));
+        assert_eq!(
+            entry["starts"],
+            json!([{"start": "centre_of_mass", "metric": null}])
+        );
+        assert_eq!(entry["start"], json!("centre_of_mass"));
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    fn affine_matrix(transform: &Path) -> fastwarp_reg::Mat3 {
+        let chain = read_transform_file(transform).unwrap();
+        let [TransformElem::Affine(got)] = chain.queue() else {
+            panic!("{} is not one affine", transform.display());
+        };
+        got.matrix
+    }
+
+    #[test]
+    fn the_native_post_op_mr_registration_keeps_the_better_start() {
+        for (name, follows_precoreg) in [("mr_rot_wins", false), ("mr_com_wins", true)] {
+            let (mut case, back) = turned_precoreg_case(name, 60.0);
+            add_postop_mr(&mut case, "acq-ax_T1w", blob);
+            let sub = &case.sub;
+            let fixed = sub.anchor_in_use().unwrap();
+            let moving = sub.postop_mr_images()[0].1.to_path_buf();
+            if follows_precoreg {
+                std::fs::copy(&fixed, &moving).unwrap();
+            }
+            let mut exec = never_exec;
+            let log = coregister_mr_logged(&case, native_reg(), &mut exec).unwrap();
+            let (winner, want) = if follows_precoreg {
+                ("centre_of_mass", fastwarp_reg::linalg::IDENTITY3)
+            } else {
+                ("precoreg_rotation", back)
+            };
+            let entry = &log["ax_MRI"];
+            assert_eq!(entry["start"], json!(winner), "{entry}");
+            assert_eq!(entry["backend"], json!("wgpu"));
+            let got = affine_matrix(&derivatives::coreg_mr_affine(sub, "ax_MRI"));
+            let diff = fastwarp_reg::linalg::mat3_max_abs_diff(&got, &want);
+            assert!(diff < 0.03, "{name}: {diff}: {got:?}");
+            assert!(no_coreg_partials(sub));
+            let _ = std::fs::remove_dir_all(&case.root);
+        }
+    }
+
+    #[test]
+    fn a_cancel_inside_the_first_native_start_is_not_treated_as_a_failed_start() {
+        let (mut case, _) = turned_precoreg_case("mr_two_cancel", 25.0);
+        add_postop_mr(&mut case, "acq-ax_T1w", blob);
+        let reg = RegChoice {
+            requested: RegBackend::Auto,
+            resolution: Resolution::Wgpu,
+            engine: Some(Box::new(CancelInCall { masked_only: false })),
+        };
+        let mut exec = never_exec;
+        let e = coregister_mr_logged(&case, reg, &mut exec).unwrap_err();
+        assert!(matches!(e, PipelineError::Cancelled), "{e}");
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    #[test]
+    fn a_scored_run_returns_the_last_metric_and_can_keep_stdout_out_of_the_log() {
+        let (root, _sub) = scratch("scored_run");
+        let printed = root.join("stdout.txt");
+        std::fs::write(
+            &printed,
+            "DIAGNOSTIC,Iteration,metricValue\n 2DIAGNOSTIC, 1, -0.75, 1.0\n\
+             DIAGNOSTIC,Iteration,metricValue\n 2DIAGNOSTIC, 1, -0.25, 0.5\ndone\n",
+        )
+        .unwrap();
+        for (log_stdout, levels, want) in [(true, 2, Some(-0.25)), (false, 3, None)] {
+            let mut cmd = if cfg!(windows) {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg("type");
+                c
+            } else {
+                Command::new("cat")
+            };
+            cmd.arg(&printed);
+            let (tx, rx) = mpsc::channel();
+            let metric = spawn_scored(&mut cmd, levels, log_stdout, None, Some(&tx)).unwrap();
+            assert_eq!(metric, want);
+            assert_eq!(rx.try_iter().count(), if log_stdout { 5 } else { 0 });
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_precoreg_rotation_below_a_tenth_of_a_degree_is_no_second_start() {
+        for (degrees, starts) in [(0.09, 1), (0.11, 2)] {
+            let (case, _) = turned_precoreg_case("t2_small_turn", degrees);
+            let sub = &case.sub;
+            let precoreg = sub.anchor_in_use().unwrap();
+            let t2 = sub.preop_t2_nonanchor().unwrap();
+            let mut calls = Vec::new();
+            let (tx, rx) = mpsc::channel();
+            {
+                let mut exec = fake_ants(&mut calls, precoreg.clone(), false);
+                normalize_with(sub, &case.opts, &tools(), &mut exec, Some(&tx)).unwrap();
+            }
+            assert_eq!(calls.len(), starts + 1, "{degrees}");
+            let rec = read_norm_channels(sub).unwrap();
+            assert_eq!(rec["t2_coreg_starts"].as_array().unwrap().len(), starts);
+            assert_eq!(rec["t2_coreg_start_rotation_deg"].is_null(), starts == 1);
+            assert!(!rx.try_iter().any(|e| matches!(&e,
+                RunEvent::LogLine { line } if line.contains("does not match its source"))));
+            if starts == 1 {
+                assert_eq!(
+                    calls[0],
+                    build_ants_mr_coreg_argv(
+                        Path::new("antsRegistration"),
+                        t2,
+                        &precoreg,
+                        &coreg_work_prefix(sub, NORM_T2_CHANNEL),
+                        None,
+                        &[],
+                    )
+                );
+            }
+            let _ = std::fs::remove_dir_all(&case.root);
+        }
+    }
+
+    #[test]
+    fn an_empty_warped_post_op_mr_loses_only_its_own_start() {
+        for (name, empty) in [
+            ("mr_one_empty", [true, false]),
+            ("mr_both_empty", [true, true]),
+        ] {
+            let (mut case, _) = turned_precoreg_case(name, 25.0);
+            add_postop_mr(&mut case, "acq-ax_T1w", blob);
+            let sub = &case.sub;
+            let moving = sub.postop_mr_images()[0].1.to_path_buf();
+            let blank = case.root.join("blank.nii.gz");
+            let zeros = ndarray::Array3::<u8>::zeros((6, 6, 6));
+            crate::nifti_io::write_u8_3d(&blank, &zeros, &IDENT).unwrap();
+            let image = |i: usize| {
+                if empty[i] {
+                    blank.clone()
+                } else {
+                    moving.clone()
+                }
+            };
+            let mut calls = Vec::new();
+            let res = {
+                let mut exec = two_start_ants(
+                    &mut calls,
+                    (Start::Metric(-0.9), image(0)),
+                    (Start::Metric(-0.1), image(1)),
+                );
+                coregister_mr_logged(&case, RegChoice::ants(RegBackend::Ants), &mut exec)
+            };
+            assert_eq!(calls.len(), 2);
+            if empty[1] {
+                let e = res.unwrap_err().to_string();
+                assert!(e.starts_with("coreg: warped ax_MRI is empty"), "{e}");
+            } else {
+                let entry = &res.unwrap()["ax_MRI"];
+                assert_eq!(entry["start"], json!("centre_of_mass"));
+                assert_eq!(entry["starts"][0]["metric"], Value::Null);
+            }
+            assert!(no_coreg_partials(sub));
+            let _ = std::fs::remove_dir_all(&case.root);
+        }
+    }
+
+    #[test]
+    fn a_killed_ants_start_leaves_the_memory_hint_in_the_log_note() {
+        let (case, _) = turned_precoreg_case("t2_one_killed", 25.0);
+        let image = case.sub.anchor_in_use().unwrap();
+        let mut calls = Vec::new();
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut exec = two_start_ants(
+                &mut calls,
+                (Start::Exit(-9), image.clone()),
+                (Start::Metric(-0.3), image),
+            );
+            normalize_with(&case.sub, &case.opts, &tools(), &mut exec, Some(&tx)).unwrap();
+        }
+        assert!(rx.try_iter().any(|e| matches!(&e,
+            RunEvent::LogLine { line } if line.starts_with("dbsloc: note: normalize:")
+                && line.contains("often OOM"))));
+        let _ = std::fs::remove_dir_all(&case.root);
+    }
+
+    struct RotationStartFails;
+
+    impl crate::reg_backend::RegEngine for RotationStartFails {
+        fn describe(&self) -> Value {
+            json!({"name": "rotation start fails"})
+        }
+        fn label(&self) -> String {
+            "Rotation start fails test engine (test, Cpu)".to_owned()
+        }
+        fn register(
+            &self,
+            plan: &fastwarp_reg::register::LinearPlan,
+            recipe: &fastwarp_reg::recipe::SynRecipe,
+            fixed: &[fastwarp_reg::Volume<f64>],
+            moving: &[fastwarp_reg::Volume<f64>],
+            iso: Option<f64>,
+        ) -> fastwarp_reg::Result<fastwarp_reg::register::RegisterOutput> {
+            crate::reg_backend::CpuReferenceEngine.register(plan, recipe, fixed, moving, iso)
+        }
+        fn rigid(
+            &self,
+            r: &fastwarp_reg::linear::LinearRecipe,
+            f: &fastwarp_reg::Volume<f64>,
+            m: &fastwarp_reg::Volume<f64>,
+        ) -> fastwarp_reg::Result<fastwarp_reg::linear::RigidRegistrationResult> {
+            crate::reg_backend::CpuReferenceEngine.rigid(r, f, m)
+        }
+        fn rigid_from(
+            &self,
+            _: &fastwarp_reg::linear::LinearRecipe,
+            _: &fastwarp_reg::Volume<f64>,
+            _: &fastwarp_reg::Volume<f64>,
+            _: fastwarp_reg::transform::AffineTransform,
+        ) -> fastwarp_reg::Result<fastwarp_reg::linear::RigidRegistrationResult> {
+            Err(fastwarp_reg::RegError::Invalid {
+                what: "test",
+                message: "device lost".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn an_engine_error_in_one_native_start_goes_to_the_ants_fallback() {
+        for requested in [RegBackend::Auto, RegBackend::Wgpu] {
+            let (mut case, _) = turned_precoreg_case("mr_engine_error", 25.0);
+            add_postop_mr(&mut case, "acq-ax_T1w", blob);
+            let moving = case.sub.postop_mr_images()[0].1.to_path_buf();
+            let reg = RegChoice {
+                requested,
+                resolution: Resolution::Wgpu,
+                engine: Some(Box::new(RotationStartFails)),
+            };
+            let mut calls = Vec::new();
+            let res = {
+                let mut exec = two_start_ants(
+                    &mut calls,
+                    (Start::Metric(-0.5), moving.clone()),
+                    (Start::Metric(-0.3), moving),
+                );
+                coregister_mr_logged(&case, reg, &mut exec)
+            };
+            if requested == RegBackend::Auto {
+                assert_eq!(res.unwrap()["ax_MRI"]["backend"], json!("ants"));
+                assert_eq!(calls.len(), 2);
+            } else {
+                let e = res.unwrap_err().to_string();
+                assert!(e.contains("device lost"), "{e}");
+                assert!(calls.is_empty());
+            }
+            let _ = std::fs::remove_dir_all(&case.root);
+        }
     }
 
     #[test]
     fn a_precoreg_image_on_another_grid_gives_no_t2_start_rotation() {
         let (case, _) = turned_precoreg_case("t2_start_grid", 25.0);
-        assert!(t2_start_rotation(&case.sub).is_some());
+        assert!(precoreg_start_rotation(&case.sub).is_some());
         nii(&derivatives::precoreg_image(&case.sub));
-        assert!(t2_start_rotation(&case.sub).is_none());
+        assert!(precoreg_start_rotation(&case.sub).is_none());
         std::fs::remove_file(derivatives::precoreg_image(&case.sub)).unwrap();
-        assert!(t2_start_rotation(&case.sub).is_none());
+        assert!(precoreg_start_rotation(&case.sub).is_none());
         let _ = std::fs::remove_dir_all(&case.root);
     }
 
@@ -8556,9 +9199,10 @@ mod tests {
         }
         .unwrap();
         assert_eq!(
-            name,
+            name.token,
             "sub-1_ses-postop_acq-ax_space-anchorNative_desc-preproc_T1w"
         );
+        assert_eq!(calls.len(), 1);
         assert_eq!(
             calls[0],
             build_ants_mr_coreg_argv(
@@ -8603,7 +9247,7 @@ mod tests {
                 },
                 &mut |_, key, _, fixed, _| {
                     seen.borrow_mut().push((key.into(), fixed.to_path_buf()));
-                    Ok(format!("mr-{key}"))
+                    Ok(mr_token(key))
                 },
             )
         };
@@ -8701,7 +9345,7 @@ mod tests {
                 sub,
                 RegChoice::ants(RegBackend::Ants),
                 &mut |_, _, _, _| Ok("ct".into()),
-                &mut |_, key, _, _, _| Ok(format!("mr-{key}")),
+                &mut |_, key, _, _, _| Ok(mr_token(key)),
             )
             .unwrap()
         };
@@ -8937,7 +9581,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            name,
+            name.token,
             "sub-1_ses-postop_acq-ax_space-anchorNative_desc-preproc_T1w"
         );
         let warped = derivatives::coreg_mr_image(sub, "ax_MRI");

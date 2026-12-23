@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The registration of the pre-operative T2w to the T1w could end far from the right position when the alignment to the template (the *precoreg* step) had turned the T1w by a large angle, because the T2w did not get the same turn. The registration now starts from that turn. In 45 test runs on nine subjects with a T2w, one registration was wrong before the change and none after it; the mean localization error against expert localizations stayed the same (1.040 mm). The normalization record notes the angle (`t2_coreg_start_rotation_deg`).
+- The registration of the pre-operative T2w and of a post-operative MRI to the T1w could end far from the right position when the alignment to the template (the *precoreg* step) had turned the T1w by a large angle, because the other scan did not get the same turn. The registration now runs twice, once from that turn and once from the centres of mass as before, and keeps the result with the better final similarity value, on the graphics card and with ANTs. In 45 test runs on nine subjects with a T2w, one T2w registration was wrong before the change and none after it; the mean localization error against expert localizations stayed the same (1.040 mm before, 1.041 mm after). The post-operative MRI was tested with simulated head positions only, not with a real post-operative scan. The normalization record notes the angle, both results and the one used (`t2_coreg_start_rotation_deg`, `t2_coreg_starts`, `t2_coreg_start`), and so does the coregistration record for each post-operative MRI (`start_rotation_deg`, `starts`, `start`).
 
 ## [0.3.0] - 2026-12-10
 

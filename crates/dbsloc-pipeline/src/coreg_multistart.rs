@@ -310,6 +310,49 @@ impl DiagnosticTracker {
     }
 }
 
+/// Final metric of a whole `antsRegistration --verbose 1` run: the last `DIAGNOSTIC` value of the
+/// last level. `None` when fewer levels than configured reported a value or a stage was dropped,
+/// because the value then belongs to a coarser level.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FinalLevelTracker {
+    expected_levels: usize,
+    reported_levels: usize,
+    level: DiagnosticTracker,
+    dropped: bool,
+}
+
+impl FinalLevelTracker {
+    pub(crate) fn new(expected_levels: usize) -> Self {
+        FinalLevelTracker {
+            expected_levels,
+            reported_levels: 0,
+            level: DiagnosticTracker::default(),
+            dropped: false,
+        }
+    }
+
+    pub(crate) fn push_line(&mut self, line: &str) {
+        if line.contains("DIAGNOSTIC,Iteration") {
+            self.level = DiagnosticTracker::default();
+        } else if line.starts_with("Exception caught") {
+            self.dropped = true;
+        } else {
+            let first = self.level.last.is_none();
+            self.level.push_line(line);
+            if first && self.level.last.is_some() {
+                self.reported_levels += 1;
+            }
+        }
+    }
+
+    pub(crate) fn finish(&self) -> Option<f64> {
+        if self.dropped || self.reported_levels < self.expected_levels {
+            return None;
+        }
+        self.level.finish()
+    }
+}
+
 /// Metric on the last `DIAGNOSTIC` iteration line of `antsRegistration --verbose 1`.
 #[cfg(test)]
 fn parse_last_diagnostic_metric(stdout: &str) -> Option<f64> {
@@ -608,6 +651,63 @@ DIAGNOSTIC,Iteration,metricValue,convergenceValue,ITERATION_TIME_INDEX,SINCE_LAS
         assert_eq!(r[0], [1.0, 0.0, 0.0]);
         assert!((r[1][1] - t.cos()).abs() < 1e-15 && (r[1][2] + t.sin()).abs() < 1e-15);
         assert!((r[2][1] - t.sin()).abs() < 1e-15 && (r[2][2] - t.cos()).abs() < 1e-15);
+    }
+
+    #[test]
+    fn the_final_metric_must_come_from_the_last_configured_level() {
+        const HEADER: &str =
+            "DIAGNOSTIC,Iteration,metricValue,convergenceValue,ITERATION_TIME_INDEX,SINCE_LAST";
+        let levels = [
+            [
+                " 2DIAGNOSTIC,     1, -6.660714988204e-01, 1.797693134862e+308, 4.5345e-01, 4.5345e-01, ",
+                " 2DIAGNOSTIC,    53, -8.111247949814e-01, 1.229165090018e-05, 8.9471e-01, 4.3890e-03, ",
+            ],
+            [
+                " 2DIAGNOSTIC,    15, -7.192485908519e-01, 1.561240993837e-04, 2.1288e+00, 4.8932e-02, ",
+                " 2DIAGNOSTIC,    16, -7.192084089800e-01, 6.099328275393e-05, 2.1795e+00, 5.0727e-02, ",
+            ],
+            [
+                " 2DIAGNOSTIC,    28, -6.425914937173e-01, 1.165335245197e-06, 1.0272e+01, 2.1178e-01, ",
+                " 2DIAGNOSTIC,    29, -6.425917758267e-01, 1.045360144836e-06, 1.0511e+01, 2.3889e-01, ",
+            ],
+            [
+                " 2DIAGNOSTIC,    28, -5.379105055726e-01, 1.189979902415e-06, 4.6112e+01, 1.2755e+00, ",
+                " 2DIAGNOSTIC,    29, -5.379105763456e-01, 1.031538217698e-06, 4.7451e+01, 1.3389e+00, ",
+            ],
+        ];
+        let mut log = vec!["*** Running Euler3DTransform registration ***", ""];
+        for rows in &levels {
+            log.push(HEADER);
+            log.extend(rows);
+        }
+        let read = |lines: &[&str]| {
+            let mut t = FinalLevelTracker::new(4);
+            for line in lines {
+                t.push_line(line);
+            }
+            t.finish()
+        };
+        let end = "  Elapsed time (stage 0): 4.8325e+01";
+        assert_eq!(
+            read(&[&log[..], &[end]].concat()),
+            Some(-5.379105763456e-01)
+        );
+        assert_eq!(read(&log[..11]), None, "three of four levels");
+        assert_eq!(read(&log[..12]), None, "the last level has no iteration");
+        let skipped: Vec<&str> = [&log[..6], &log[8..]].concat();
+        assert_eq!(read(&skipped), None, "a level without iterations");
+        let dropped = [
+            &log[..],
+            &["Exception caught: ", "itk::ExceptionObject"],
+            &[end],
+        ]
+        .concat();
+        assert_eq!(read(&dropped), None, "a dropped stage");
+        let path = ["  fixed image: /data/exceptional/anchor.nii.gz"];
+        assert_eq!(
+            read(&[&path[..], &log[..]].concat()),
+            Some(-5.379105763456e-01)
+        );
     }
 
     #[test]

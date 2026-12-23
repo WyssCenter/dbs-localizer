@@ -67,6 +67,7 @@ pub(crate) mod reco_remap;
 pub mod reg_backend;
 pub mod reports;
 pub mod resample;
+pub(crate) mod rigid_starts;
 pub mod sha1;
 pub mod sha256;
 pub mod space_bridge;

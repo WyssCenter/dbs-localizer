@@ -163,6 +163,52 @@ pub fn build_ants_mr_coreg_argv(
     build_ants_ct_coreg_argv(ants_bin, moving, fixed, out_prefix, init, None, extra)
 }
 
+fn is_verbose_flag(token: &str) -> bool {
+    token == "--verbose" || token == "-v" || token.starts_with("--verbose=")
+}
+
+/// Whether these ANTs arguments ask for the detailed output.
+pub(crate) fn asks_for_verbose(args: &[String]) -> bool {
+    let Some(i) = args.iter().position(|a| is_verbose_flag(a)) else {
+        return false;
+    };
+    let value = match args[i].split_once('=') {
+        Some((_, v)) => Some(v),
+        None => args
+            .get(i + 1)
+            .map(String::as_str)
+            .filter(|v| !v.starts_with('-')),
+    };
+    value != Some("0")
+}
+
+/// The pass-through list with exactly one `--verbose 1`, so that `antsRegistration` prints the
+/// `DIAGNOSTIC` lines carrying the metric.
+pub(crate) fn diagnostic_extra(extra: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(extra.len() + 2);
+    let mut after_flag = false;
+    for token in extra {
+        if is_verbose_flag(token) {
+            after_flag = !token.contains('=');
+            continue;
+        }
+        if std::mem::take(&mut after_flag) && !token.starts_with('-') {
+            continue;
+        }
+        out.push(token.clone());
+    }
+    out.extend(["--verbose".to_owned(), "1".to_owned()]);
+    out
+}
+
+/// The number of levels over all stages of these `antsRegistration` arguments.
+pub(crate) fn configured_levels(argv: &[String]) -> usize {
+    argv.windows(2)
+        .filter(|w| w[0] == "--shrink-factors")
+        .map(|w| w[1].split('x').count())
+        .sum()
+}
+
 pub const PRECOREG_CONVERGENCE: &str = "[1000x500x250,1e-6,10]";
 pub const PRECOREG_SHRINK_FACTORS: &str = "4x2x1";
 pub const PRECOREG_SMOOTHING_SIGMAS: &str = "2x1x0vox";
@@ -555,6 +601,37 @@ mod tests {
 
     fn p(x: &str) -> PathBuf {
         PathBuf::from(x)
+    }
+
+    #[test]
+    fn the_diagnostic_list_asks_for_the_detailed_output_exactly_once() {
+        for (extra, asks, want) in [
+            (vec![], false, vec!["--verbose", "1"]),
+            (
+                vec!["--verbose", "1", "--float", "1"],
+                true,
+                vec!["--float", "1", "--verbose", "1"],
+            ),
+            (
+                vec!["--float", "1", "--verbose", "0"],
+                false,
+                vec!["--float", "1", "--verbose", "1"],
+            ),
+            (
+                vec!["--verbose=1", "--float", "1"],
+                true,
+                vec!["--float", "1", "--verbose", "1"],
+            ),
+            (
+                vec!["--verbose", "--float", "1"],
+                true,
+                vec!["--float", "1", "--verbose", "1"],
+            ),
+        ] {
+            let extra = strs(&extra);
+            assert_eq!(asks_for_verbose(&extra), asks, "{extra:?}");
+            assert_eq!(diagnostic_extra(&extra), strs(&want), "{extra:?}");
+        }
     }
 
     fn strs(v: &[&str]) -> Vec<String> {
